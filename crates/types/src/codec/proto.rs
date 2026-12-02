@@ -15,7 +15,8 @@
 // limitations under the License.
 
 use bytes::Bytes;
-use prost::Message;
+use prost::encoding::{decode_key, skip_field, DecodeContext, WireType};
+use prost::{decode_length_delimiter, Message};
 
 use malachitebft_app::engine::util::streaming::{StreamContent, StreamId, StreamMessage};
 use malachitebft_core_consensus::{LivenessMsg, ProposedValue, SignedConsensusMsg};
@@ -27,6 +28,7 @@ use malachitebft_core_types::{
 use malachitebft_proto::{Error as ProtoError, Protobuf};
 use malachitebft_signing_ed25519::Signature;
 use malachitebft_sync::{self as sync, PeerId};
+use tracing::debug;
 
 use crate::{decode_votetype, encode_votetype, proto, StoredCommitCertificate};
 use crate::{
@@ -38,10 +40,145 @@ use super::{Codec, HasEncodedLen};
 
 /// Upper bound on signatures per certificate. Well above any realistic validator set size,
 /// but prevents unbounded allocation from a malicious peer sending inflated repeated fields.
-const MAX_SIGNATURES_PER_CERTIFICATE: usize = 1_000;
+pub const MAX_SIGNATURES_PER_CERTIFICATE: usize = 1_000;
 
 /// Upper bound on values in a single sync response.
 const MAX_SYNC_VALUES: usize = 1_000;
+
+/// Length of the random salt in an encoded stream message. The gossip message ID hashes
+/// the message in 8-byte words, and any 16 contiguous bytes cover one full word.
+pub(crate) const STREAM_MESSAGE_SALT_LEN: usize = 16;
+
+// Field numbers from `crates/types/proto`, used to count repeated elements on the wire.
+const LIVENESS_POLKA_CERTIFICATE_TAG: u32 = 2;
+const LIVENESS_ROUND_CERTIFICATE_TAG: u32 = 3;
+const SYNC_RESPONSE_VALUE_RESPONSE_TAG: u32 = 1;
+const VALUE_RESPONSE_VALUES_TAG: u32 = 2;
+const SYNCED_VALUE_CERTIFICATE_TAG: u32 = 2;
+const CERTIFICATE_SIGNATURES_TAG: u32 = 4;
+
+const POLKA_CERTIFICATE_SIGNATURES: RepeatedFieldLimit = RepeatedFieldLimit::new(
+    "PolkaCertificate signature count",
+    MAX_SIGNATURES_PER_CERTIFICATE,
+);
+const ROUND_CERTIFICATE_SIGNATURES: RepeatedFieldLimit = RepeatedFieldLimit::new(
+    "RoundCertificate signature count",
+    MAX_SIGNATURES_PER_CERTIFICATE,
+);
+const SYNC_RESPONSE_VALUES: RepeatedFieldLimit =
+    RepeatedFieldLimit::new("ValueResponse value count", MAX_SYNC_VALUES);
+const EXTENDED_COMMIT_CERTIFICATE_SIGNATURES: RepeatedFieldLimit = RepeatedFieldLimit::new(
+    "ExtendedCommitCertificate signature count",
+    MAX_SIGNATURES_PER_CERTIFICATE,
+);
+
+/// Counts a repeated field on the wire, before `prost` materialises its elements. One counter
+/// spans every occurrence of the parent field, since `prost` merges repeated message fields.
+struct RepeatedFieldLimit {
+    name: &'static str,
+    max: usize,
+    remaining: usize,
+}
+
+impl RepeatedFieldLimit {
+    const fn new(name: &'static str, max: usize) -> Self {
+        Self {
+            name,
+            max,
+            remaining: max,
+        }
+    }
+
+    fn take_one(&mut self) -> Result<(), ProtoError> {
+        self.remaining = self.remaining.checked_sub(1).ok_or_else(|| {
+            ProtoError::Other(format!("{} exceeds maximum {}", self.name, self.max))
+        })?;
+        Ok(())
+    }
+
+    /// Counts the occurrences of field `tag` in `buf`, stopping at the first one past the limit.
+    fn take_field(&mut self, buf: &[u8], tag: u32) -> Result<(), ProtoError> {
+        for_each_message_field(buf, |field_tag, _| {
+            if field_tag == tag {
+                self.take_one()
+            } else {
+                Ok(())
+            }
+        })
+    }
+}
+
+/// Calls `visit` with the tag and payload of every length-delimited field in `buf`, skipping
+/// all other fields. Nothing is decoded or allocated.
+fn for_each_message_field(
+    mut buf: &[u8],
+    mut visit: impl FnMut(u32, &[u8]) -> Result<(), ProtoError>,
+) -> Result<(), ProtoError> {
+    while !buf.is_empty() {
+        let (tag, wire_type) = decode_key(&mut buf)?;
+        if wire_type != WireType::LengthDelimited {
+            skip_field(wire_type, tag, &mut buf, DecodeContext::default())?;
+            continue;
+        }
+
+        let len = decode_length_delimiter(&mut buf)?;
+        let Some((payload, rest)) = buf.split_at_checked(len) else {
+            return Err(ProtoError::Other(format!(
+                "length-delimited field {tag} is truncated"
+            )));
+        };
+        visit(tag, payload)?;
+        buf = rest;
+    }
+
+    Ok(())
+}
+
+fn check_liveness_message_limits(bytes: &[u8]) -> Result<(), ProtoError> {
+    let mut polka_signatures = POLKA_CERTIFICATE_SIGNATURES;
+    let mut round_signatures = ROUND_CERTIFICATE_SIGNATURES;
+
+    for_each_message_field(bytes, |tag, certificate| match tag {
+        LIVENESS_POLKA_CERTIFICATE_TAG => {
+            polka_signatures.take_field(certificate, CERTIFICATE_SIGNATURES_TAG)
+        }
+        LIVENESS_ROUND_CERTIFICATE_TAG => {
+            round_signatures.take_field(certificate, CERTIFICATE_SIGNATURES_TAG)
+        }
+        _ => Ok(()),
+    })
+}
+
+fn check_polka_certificate_limits(bytes: &[u8]) -> Result<(), ProtoError> {
+    let mut signatures = POLKA_CERTIFICATE_SIGNATURES;
+    signatures.take_field(bytes, CERTIFICATE_SIGNATURES_TAG)
+}
+
+fn check_sync_response_limits(bytes: &[u8]) -> Result<(), ProtoError> {
+    let mut values = SYNC_RESPONSE_VALUES;
+
+    for_each_message_field(bytes, |tag, value_response| {
+        if tag != SYNC_RESPONSE_VALUE_RESPONSE_TAG {
+            return Ok(());
+        }
+
+        for_each_message_field(value_response, |tag, synced_value| {
+            if tag != VALUE_RESPONSE_VALUES_TAG {
+                return Ok(());
+            }
+            values.take_one()?;
+
+            let mut signatures = EXTENDED_COMMIT_CERTIFICATE_SIGNATURES;
+            for_each_message_field(synced_value, |tag, certificate| {
+                if tag == SYNCED_VALUE_CERTIFICATE_TAG {
+                    signatures.take_field(certificate, CERTIFICATE_SIGNATURES_TAG)
+                } else {
+                    Ok(())
+                }
+            })
+        })
+    })
+}
 
 #[derive(Copy, Clone, Debug)]
 pub struct ProtobufCodec;
@@ -231,6 +368,7 @@ impl Codec<LivenessMsg<ArcContext>> for ProtobufCodec {
     type Error = ProtoError;
 
     fn decode(&self, bytes: Bytes) -> Result<LivenessMsg<ArcContext>, Self::Error> {
+        check_liveness_message_limits(&bytes)?;
         let msg = proto::LivenessMessage::decode(bytes.as_ref())?;
         match msg.message {
             Some(proto::liveness_message::Message::Vote(vote)) => {
@@ -318,12 +456,16 @@ impl Codec<StreamMessage<ProposalPart>> for ProtobufCodec {
                 }
                 StreamContent::Fin => Some(proto::stream_message::Content::Fin(true)),
             },
+            salt: Bytes::copy_from_slice(&rand::random::<[u8; STREAM_MESSAGE_SALT_LEN]>()),
         };
 
         Ok(Bytes::from(proto.encode_to_vec()))
     }
 }
 
+// The codec is the one layer that still reads and writes the deprecated `valid_round`
+// wire field; the deprecation targets its consumers.
+#[allow(deprecated)]
 impl Codec<ProposedValue<ArcContext>> for ProtobufCodec {
     type Error = ProtoError;
 
@@ -338,10 +480,20 @@ impl Codec<ProposedValue<ArcContext>> for ProtobufCodec {
             .value
             .ok_or_else(|| ProtoError::missing_field::<proto::ProposedValue>("value"))?;
 
+        let height = Height::new(proto.height);
+        let round = Round::new(proto.round);
+
+        if let Some(valid_round) = proto.valid_round {
+            debug!(
+                %height, %round, valid_round,
+                "Unexpected non-nil deprecated valid_round field on proposed value",
+            );
+        }
+
         Ok(ProposedValue {
-            height: Height::new(proto.height),
-            round: Round::new(proto.round),
-            valid_round: proto.valid_round.map(Round::new).unwrap_or(Round::Nil),
+            height,
+            round,
+            valid_round: Round::Nil,
             proposer: Address::from_proto(proposer)?,
             value: Value::from_proto(value)?,
             validity: Validity::from_bool(proto.validity),
@@ -369,6 +521,7 @@ impl Codec<PolkaCertificate<ArcContext>> for ProtobufCodec {
     type Error = ProtoError;
 
     fn decode(&self, bytes: Bytes) -> Result<PolkaCertificate<ArcContext>, Self::Error> {
+        check_polka_certificate_limits(&bytes)?;
         let proto = proto::PolkaCertificate::decode(bytes.as_ref())?;
         decode_polka_certificate(proto)
     }
@@ -446,6 +599,7 @@ impl Codec<sync::Response<ArcContext>> for ProtobufCodec {
     type Error = ProtoError;
 
     fn decode(&self, bytes: Bytes) -> Result<sync::Response<ArcContext>, Self::Error> {
+        check_sync_response_limits(&bytes)?;
         decode_sync_response(proto::SyncResponse::decode(bytes)?)
     }
 
@@ -1348,5 +1502,420 @@ mod tests {
         };
 
         assert!(decode_sync_response(proto_response).is_ok());
+    }
+
+    #[test]
+    #[allow(deprecated)] // exercises the deprecated valid_round wire field on purpose
+    fn proposed_value_decode_pins_valid_round_to_nil() {
+        let codec = ProtobufCodec;
+
+        for valid_round in [None, Some(0), Some(1), Some(u32::MAX)] {
+            let proto_value = proto::ProposedValue {
+                height: 4,
+                round: 2,
+                valid_round,
+                proposer: Some(Address::new([1u8; 20]).to_proto().unwrap()),
+                value: Some(Value::new(BlockHash::from([2u8; 32])).to_proto().unwrap()),
+                validity: true,
+            };
+
+            let bytes = Bytes::from(proto_value.encode_to_vec());
+            let decoded: ProposedValue<ArcContext> = codec.decode(bytes).unwrap();
+
+            assert_eq!(
+                decoded.valid_round,
+                Round::Nil,
+                "valid_round {valid_round:?} must decode as nil"
+            );
+            assert_eq!(decoded.round, Round::new(2));
+        }
+    }
+
+    #[test]
+    #[allow(deprecated)] // asserts the deprecated valid_round wire field stays unset
+    fn proposed_value_encode_omits_valid_round() {
+        let codec = ProtobufCodec;
+
+        let value = ProposedValue::<ArcContext> {
+            height: Height::new(4),
+            round: Round::new(2),
+            valid_round: Round::Nil,
+            proposer: Address::new([1u8; 20]),
+            value: Value::new(BlockHash::from([2u8; 32])),
+            validity: Validity::Valid,
+        };
+
+        let bytes = codec.encode(&value).unwrap();
+        let proto_value = proto::ProposedValue::decode(bytes.as_ref()).unwrap();
+
+        assert_eq!(proto_value.valid_round, None);
+    }
+
+    /// Each empty element encodes as 2 bytes (key + zero length), so this fills ~4 MiB,
+    /// the gossip message cap.
+    const OVERSIZED_ELEMENT_COUNT: usize = 2 * 1024 * 1024;
+
+    /// A key with wire type 7, which no protobuf decoder accepts.
+    const CORRUPT_KEY: u8 = 0x07;
+
+    /// A repeated field that is bounded on the wire, with the codec entry point guarding it.
+    struct BoundedField {
+        case: &'static str,
+        limit: RepeatedFieldLimit,
+        /// Encodes a message whose bounded field holds `n` valid elements.
+        encode: fn(usize) -> Bytes,
+        /// Encodes a message far over the limit that ends in a corrupt key.
+        encode_oversized: fn() -> Bytes,
+        /// Encodes `n` elements as two halves that `prost` merges into one field.
+        encode_merged: fn(usize) -> Bytes,
+        /// Counts the bounded field's elements after a plain `prost` decode.
+        decoded_len: fn(&[u8]) -> usize,
+        check_limits: fn(&[u8]) -> Result<(), ProtoError>,
+        decode: fn(Bytes) -> Result<(), ProtoError>,
+    }
+
+    const BOUNDED_FIELDS: &[BoundedField] = &[
+        BoundedField {
+            case: "liveness polka certificate",
+            limit: POLKA_CERTIFICATE_SIGNATURES,
+            encode: liveness_polka_certificate,
+            encode_oversized: oversized_liveness_polka_certificate,
+            encode_merged: |n| merged(liveness_polka_certificate, n),
+            decoded_len: liveness_certificate_len,
+            check_limits: check_liveness_message_limits,
+            decode: decode_liveness_message,
+        },
+        BoundedField {
+            case: "liveness round certificate",
+            limit: ROUND_CERTIFICATE_SIGNATURES,
+            encode: liveness_round_certificate,
+            encode_oversized: oversized_liveness_round_certificate,
+            encode_merged: |n| merged(liveness_round_certificate, n),
+            decoded_len: liveness_certificate_len,
+            check_limits: check_liveness_message_limits,
+            decode: decode_liveness_message,
+        },
+        BoundedField {
+            case: "standalone polka certificate",
+            limit: POLKA_CERTIFICATE_SIGNATURES,
+            encode: standalone_polka_certificate,
+            encode_oversized: oversized_standalone_polka_certificate,
+            encode_merged: |n| merged(standalone_polka_certificate, n),
+            decoded_len: standalone_polka_certificate_len,
+            check_limits: check_polka_certificate_limits,
+            decode: decode_standalone_polka_certificate,
+        },
+        BoundedField {
+            case: "sync response values",
+            limit: SYNC_RESPONSE_VALUES,
+            encode: sync_response_values,
+            encode_oversized: oversized_sync_response_values,
+            encode_merged: |n| merged(sync_response_values, n),
+            decoded_len: sync_response_values_len,
+            check_limits: check_sync_response_limits,
+            decode: decode_sync_response_bytes,
+        },
+        BoundedField {
+            case: "sync response extended commit certificate",
+            limit: EXTENDED_COMMIT_CERTIFICATE_SIGNATURES,
+            encode: sync_response_commit_signatures,
+            encode_oversized: oversized_sync_response_commit_signatures,
+            encode_merged: merged_sync_response_commit_signatures,
+            decoded_len: sync_response_commit_signatures_len,
+            check_limits: check_sync_response_limits,
+            decode: decode_sync_response_bytes,
+        },
+    ];
+
+    fn proto_address() -> proto::Address {
+        proto::Address {
+            value: Bytes::from(vec![0u8; 20]),
+        }
+    }
+
+    fn proto_signature() -> proto::Signature {
+        proto::Signature {
+            bytes: Bytes::from(vec![0u8; 64]),
+        }
+    }
+
+    fn proto_value_id() -> proto::ValueId {
+        proto::ValueId {
+            block_hash: Bytes::from(vec![0u8; 32]),
+        }
+    }
+
+    fn polka_certificate(signatures: usize) -> proto::PolkaCertificate {
+        let signature = proto::PolkaSignature {
+            validator_address: Some(proto_address()),
+            signature: Some(proto_signature()),
+        };
+        proto::PolkaCertificate {
+            height: 1,
+            round: 0,
+            value_id: Some(proto_value_id()),
+            signatures: vec![signature; signatures],
+        }
+    }
+
+    fn round_certificate(signatures: usize) -> proto::RoundCertificate {
+        let signature = proto::RoundSignature {
+            vote_type: 0,
+            validator_address: Some(proto_address()),
+            signature: Some(proto_signature()),
+            value_id: None,
+        };
+        proto::RoundCertificate {
+            height: 1,
+            round: 0,
+            cert_type: 0,
+            signatures: vec![signature; signatures],
+        }
+    }
+
+    fn liveness_message(message: proto::liveness_message::Message) -> Bytes {
+        proto::LivenessMessage {
+            message: Some(message),
+        }
+        .encode_to_vec()
+        .into()
+    }
+
+    fn liveness_polka_certificate(signatures: usize) -> Bytes {
+        liveness_message(proto::liveness_message::Message::PolkaCertificate(
+            polka_certificate(signatures),
+        ))
+    }
+
+    fn liveness_round_certificate(signatures: usize) -> Bytes {
+        liveness_message(proto::liveness_message::Message::RoundCertificate(
+            round_certificate(signatures),
+        ))
+    }
+
+    fn standalone_polka_certificate(signatures: usize) -> Bytes {
+        polka_certificate(signatures).encode_to_vec().into()
+    }
+
+    fn synced_value(signatures: usize) -> proto::SyncedValue {
+        let signature = proto::sync::CommitSignature {
+            validator_address: Some(proto_address()),
+            signature: Some(proto_signature()),
+            extension: None,
+        };
+        proto::SyncedValue {
+            value_bytes: Bytes::new(),
+            certificate: Some(proto::sync::CommitCertificate {
+                height: 1,
+                round: 0,
+                value_id: Some(proto_value_id()),
+                signatures: vec![signature; signatures],
+            }),
+        }
+    }
+
+    fn sync_response(values: Vec<proto::SyncedValue>) -> Bytes {
+        proto::SyncResponse {
+            response: Some(proto::sync_response::Response::ValueResponse(
+                proto::ValueResponse {
+                    start_height: 1,
+                    values,
+                },
+            )),
+        }
+        .encode_to_vec()
+        .into()
+    }
+
+    fn sync_response_values(values: usize) -> Bytes {
+        sync_response(vec![synced_value(0); values])
+    }
+
+    fn sync_response_commit_signatures(signatures: usize) -> Bytes {
+        sync_response(vec![synced_value(signatures)])
+    }
+
+    fn length_delimited(tag: u32, payload: &[u8]) -> Vec<u8> {
+        let mut buf = Vec::new();
+        prost::encoding::encode_key(tag, WireType::LengthDelimited, &mut buf);
+        prost::encode_length_delimiter(payload.len(), &mut buf).unwrap();
+        buf.extend_from_slice(payload);
+        buf
+    }
+
+    /// Empty elements of field `tag` followed by a corrupt key, so a walk that runs past the
+    /// limit fails on the key rather than on the limit.
+    fn oversized_repeated_field(tag: u32) -> Vec<u8> {
+        let mut buf = length_delimited(tag, &[]).repeat(OVERSIZED_ELEMENT_COUNT);
+        buf.push(CORRUPT_KEY);
+        buf
+    }
+
+    fn oversized_liveness_polka_certificate() -> Bytes {
+        length_delimited(
+            LIVENESS_POLKA_CERTIFICATE_TAG,
+            &oversized_repeated_field(CERTIFICATE_SIGNATURES_TAG),
+        )
+        .into()
+    }
+
+    fn oversized_liveness_round_certificate() -> Bytes {
+        length_delimited(
+            LIVENESS_ROUND_CERTIFICATE_TAG,
+            &oversized_repeated_field(CERTIFICATE_SIGNATURES_TAG),
+        )
+        .into()
+    }
+
+    fn oversized_standalone_polka_certificate() -> Bytes {
+        oversized_repeated_field(CERTIFICATE_SIGNATURES_TAG).into()
+    }
+
+    fn oversized_sync_response_values() -> Bytes {
+        length_delimited(
+            SYNC_RESPONSE_VALUE_RESPONSE_TAG,
+            &oversized_repeated_field(VALUE_RESPONSE_VALUES_TAG),
+        )
+        .into()
+    }
+
+    fn oversized_sync_response_commit_signatures() -> Bytes {
+        let certificate = oversized_repeated_field(CERTIFICATE_SIGNATURES_TAG);
+        let synced_value = length_delimited(SYNCED_VALUE_CERTIFICATE_TAG, &certificate);
+        let value_response = length_delimited(VALUE_RESPONSE_VALUES_TAG, &synced_value);
+        length_delimited(SYNC_RESPONSE_VALUE_RESPONSE_TAG, &value_response).into()
+    }
+
+    /// Concatenates two encodings, which `prost` decodes as one merged message.
+    fn merged(encode: fn(usize) -> Bytes, n: usize) -> Bytes {
+        [encode(n / 2), encode(n.div_ceil(2))].concat().into()
+    }
+
+    /// One synced value whose certificate occurs twice, so `prost` merges the signatures.
+    fn merged_sync_response_commit_signatures(n: usize) -> Bytes {
+        let synced_value = [synced_value(n / 2), synced_value(n.div_ceil(2))]
+            .map(|value| value.encode_to_vec())
+            .concat();
+        let value_response = length_delimited(VALUE_RESPONSE_VALUES_TAG, &synced_value);
+        length_delimited(SYNC_RESPONSE_VALUE_RESPONSE_TAG, &value_response).into()
+    }
+
+    fn liveness_certificate_len(bytes: &[u8]) -> usize {
+        match proto::LivenessMessage::decode(bytes).unwrap().message {
+            Some(proto::liveness_message::Message::PolkaCertificate(certificate)) => {
+                certificate.signatures.len()
+            }
+            Some(proto::liveness_message::Message::RoundCertificate(certificate)) => {
+                certificate.signatures.len()
+            }
+            other => panic!("expected a certificate, got {other:?}"),
+        }
+    }
+
+    fn standalone_polka_certificate_len(bytes: &[u8]) -> usize {
+        proto::PolkaCertificate::decode(bytes)
+            .unwrap()
+            .signatures
+            .len()
+    }
+
+    fn decoded_synced_values(bytes: &[u8]) -> Vec<proto::SyncedValue> {
+        match proto::SyncResponse::decode(bytes).unwrap().response {
+            Some(proto::sync_response::Response::ValueResponse(response)) => response.values,
+            other => panic!("expected a value response, got {other:?}"),
+        }
+    }
+
+    fn sync_response_values_len(bytes: &[u8]) -> usize {
+        decoded_synced_values(bytes).len()
+    }
+
+    fn sync_response_commit_signatures_len(bytes: &[u8]) -> usize {
+        let values = decoded_synced_values(bytes);
+        let [value] = values.as_slice() else {
+            panic!("expected one synced value, got {}", values.len());
+        };
+        value.certificate.as_ref().unwrap().signatures.len()
+    }
+
+    fn decode_liveness_message(bytes: Bytes) -> Result<(), ProtoError> {
+        Codec::<LivenessMsg<ArcContext>>::decode(&ProtobufCodec, bytes).map(drop)
+    }
+
+    fn decode_standalone_polka_certificate(bytes: Bytes) -> Result<(), ProtoError> {
+        Codec::<PolkaCertificate<ArcContext>>::decode(&ProtobufCodec, bytes).map(drop)
+    }
+
+    fn decode_sync_response_bytes(bytes: Bytes) -> Result<(), ProtoError> {
+        Codec::<sync::Response<ArcContext>>::decode(&ProtobufCodec, bytes).map(drop)
+    }
+
+    /// Pins the error raised on the wire, which unlike the post-decode check carries no count.
+    fn assert_limit_exceeded(
+        case: &str,
+        limit: &RepeatedFieldLimit,
+        result: Result<(), ProtoError>,
+    ) {
+        let expected = format!("{} exceeds maximum {}", limit.name, limit.max);
+        match result {
+            Err(ProtoError::Other(message)) => assert_eq!(message, expected, "{case}"),
+            other => panic!("{case}: expected `{expected}`, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn bounded_fields_accept_messages_at_the_limit() {
+        for field in BOUNDED_FIELDS {
+            let bytes = (field.encode)(field.limit.max);
+            if let Err(e) = (field.check_limits)(&bytes) {
+                panic!("{}: wire check rejected the limit: {e}", field.case);
+            }
+            if let Err(e) = (field.decode)(bytes) {
+                panic!("{}: decode rejected the limit: {e}", field.case);
+            }
+        }
+    }
+
+    #[test]
+    fn bounded_fields_reject_one_over_the_limit_on_the_wire() {
+        for field in BOUNDED_FIELDS {
+            let bytes = (field.encode)(field.limit.max.checked_add(1).unwrap());
+            assert_limit_exceeded(field.case, &field.limit, (field.check_limits)(&bytes));
+            assert_limit_exceeded(field.case, &field.limit, (field.decode)(bytes));
+        }
+    }
+
+    #[test]
+    fn bounded_fields_stop_oversized_messages_at_the_limit() {
+        for field in BOUNDED_FIELDS {
+            // Walking on to the corrupt key would surface a decode error instead.
+            let result = (field.decode)((field.encode_oversized)());
+            assert_limit_exceeded(field.case, &field.limit, result);
+        }
+    }
+
+    #[test]
+    fn bounded_fields_accept_merged_occurrences_at_the_limit() {
+        for field in BOUNDED_FIELDS {
+            let bytes = (field.encode_merged)(field.limit.max);
+            if let Err(e) = (field.check_limits)(&bytes) {
+                panic!("{}: wire check rejected the merged limit: {e}", field.case);
+            }
+            if let Err(e) = (field.decode)(bytes) {
+                panic!("{}: decode rejected the merged limit: {e}", field.case);
+            }
+        }
+    }
+
+    #[test]
+    fn bounded_field_limits_span_merged_occurrences() {
+        for field in BOUNDED_FIELDS {
+            let over_limit = field.limit.max.checked_add(1).unwrap();
+            let bytes = (field.encode_merged)(over_limit);
+            // Each half fits the limit, but `prost` merges them into one field over it.
+            assert_eq!((field.decoded_len)(&bytes), over_limit, "{}", field.case);
+            assert_limit_exceeded(field.case, &field.limit, (field.check_limits)(&bytes));
+            assert_limit_exceeded(field.case, &field.limit, (field.decode)(bytes));
+        }
     }
 }

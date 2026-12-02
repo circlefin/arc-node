@@ -31,9 +31,11 @@ pub mod frame_result;
 pub mod handler;
 mod log;
 pub mod opcode;
+mod receipt;
 pub mod subcall;
 #[cfg(test)]
 mod subcall_test;
+pub(crate) mod validator_set;
 
 // Re-export commonly used types
-pub use evm::{ArcEvm, ArcEvmConfig, ArcEvmFactory};
+pub use evm::{ArcEvm, ArcEvmConfig, ArcEvmConfigError, ArcEvmFactory};

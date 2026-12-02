@@ -20,8 +20,8 @@ use super::{
     helpers::fmt_hash,
 };
 use crate::cli::PreparePayloadArgs;
+use crate::rpc::ethereum_rpc::EthereumRPC;
 use alloy_rpc_types_eth::BlockNumberOrTag;
-use arc_eth_engine::{engine::EthereumAPI, rpc::ethereum_rpc::EthereumRPC};
 use arc_execution_config::chainspec::ArcChainSpecParser;
 use eyre::{bail, Context};
 use reth_cli::chainspec::ChainSpecParser;
@@ -120,35 +120,33 @@ async fn write_payload_fixture(
         let block_numbers = (chunk_start..=chunk_end)
             .map(BlockNumberOrTag::Number)
             .collect::<Vec<_>>();
-        let chunk =
-            <EthereumRPC as EthereumAPI>::get_execution_payloads(source_rpc, &block_numbers)
-                .await
-                .wrap_err_with(|| {
-                    format!("failed to fetch source blocks {chunk_start}..={chunk_end}")
-                })?;
+        let chunk = source_rpc
+            .get_execution_payloads(&block_numbers)
+            .await
+            .wrap_err_with(|| {
+                format!("failed to fetch source blocks {chunk_start}..={chunk_end}")
+            })?;
 
         for (idx, maybe_payload) in chunk.into_iter().enumerate() {
             let expected_block = chunk_start + idx as u64;
             let payload = maybe_payload
                 .ok_or_else(|| eyre::eyre!("source block {expected_block} not found"))?;
-            let block = &payload.payload_inner.payload_inner;
-            if block.block_number != expected_block {
+            let block_number = payload.execution_block_number();
+            if block_number != expected_block {
                 bail!(
-                    "source payload sequence mismatch: expected block {expected_block}, got {}",
-                    block.block_number
+                    "source payload sequence mismatch: expected block {expected_block}, got {block_number}"
                 );
             }
-            if block.parent_hash != expected_parent_hash {
+            if payload.parent_hash() != expected_parent_hash {
                 bail!(
-                    "source payload parent hash mismatch for block {}: expected parent {}, got {}",
-                    block.block_number,
+                    "source payload parent hash mismatch for block {block_number}: expected parent {}, got {}",
                     fmt_hash(expected_parent_hash),
-                    fmt_hash(block.parent_hash),
+                    fmt_hash(payload.parent_hash()),
                 );
             }
 
             writer.write_payload(&payload)?;
-            expected_parent_hash = block.block_hash;
+            expected_parent_hash = payload.block_hash();
             payload_count = payload_count.saturating_add(1);
         }
     }

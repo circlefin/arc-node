@@ -6,7 +6,7 @@ set -euo pipefail
 
 # NOTE: if you make modifications to this script, please increment the version number.
 # WARNING: the SemVer pattern: major.minor.patch must be followed as we use it to determine if the script is up to date.
-ARCUP_INSTALLER_VERSION="0.2.0"
+ARCUP_INSTALLER_VERSION="0.3.1"
 
 REPO="${ARC_REPO:-circlefin/arc-node}"
 if [[ -n "${ARC_REPO:-}" ]] && [[ ! "$ARC_REPO" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; then
@@ -19,8 +19,21 @@ GPG_KEYSERVER="keyserver.ubuntu.com"
 ARC_DIR="${ARC_DIR:-${ARC_HOME:-$HOME/.arc}}"
 BIN_DIR="${ARC_BIN_DIR:-$ARC_DIR/bin}"
 # Self-update always uses the canonical repo to prevent hijack via ARC_REPO
-ARCUP_BIN_URL="https://raw.githubusercontent.com/circlefin/arc-node/main/arcup/arcup"
+ARCUP_RAW_BASE="https://raw.githubusercontent.com/circlefin/arc-node/main/arcup"
+ARCUP_BIN_URL="$ARCUP_RAW_BASE/arcup"
 ARCUP_BIN_PATH="$BIN_DIR/arcup"
+ARCUP_DOCTOR_PATH="$BIN_DIR/doctor.py"
+DOCTOR_RELPATHS=(
+    doctor.py
+    libdoctor/__init__.py
+    libdoctor/classify.py
+    libdoctor/cli.py
+    libdoctor/collect.py
+    libdoctor/engine.py
+    libdoctor/http.py
+    libdoctor/models.py
+    libdoctor/render.py
+)
 GITHUB_API_URL="${GITHUB_API_URL:-https://api.github.com}"
 case "$GITHUB_API_URL" in
     https://?*) GITHUB_API_URL="${GITHUB_API_URL%/}" ;;
@@ -30,6 +43,7 @@ case "$GITHUB_API_URL" in
         ;;
 esac
 CURL_RETRY_ARGS=(--retry 3 --retry-delay 2 --connect-timeout 15)
+CURL_MAX_TIME=300
 CURL_HEADERS=()
 if [ "${CURL_HEADER:-}" ]; then
     CURL_HEADERS=(-H "$CURL_HEADER")
@@ -429,6 +443,75 @@ check_installer_up_to_date() {
     fi
 }
 
+# Resolve the doctor companion next to this script, else the installed BIN_DIR copy.
+resolve_doctor_path() {
+    local script_dir
+    script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+    if [[ -f "$script_dir/doctor.py" && -d "$script_dir/libdoctor" ]]; then
+        printf '%s\n' "$script_dir/doctor.py"
+        return 0
+    fi
+    if [[ -f "$ARCUP_DOCTOR_PATH" && -d "$BIN_DIR/libdoctor" ]]; then
+        printf '%s\n' "$ARCUP_DOCTOR_PATH"
+        return 0
+    fi
+    return 1
+}
+
+require_python310() {
+    require_command python3 "python3 not found. arcup doctor requires Python 3.10+."
+    if ! python3 -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)'; then
+        error "arcup doctor requires Python 3.10+ (found $(python3 --version 2>&1))"
+    fi
+}
+
+install_file_from_url() {
+    local url="$1"
+    local dest="$2"
+    local tmp="$TMP_DIR/$(basename "$dest").$$"
+
+    mkdir -p "$(dirname "$dest")"
+    if ! curl_with_headers -fsSL --max-time "$CURL_MAX_TIME" -o "$tmp" "$url"; then
+        error "Failed to download '$url'"
+    fi
+    if cp "$tmp" "$dest" 2>/dev/null; then
+        chmod 755 "$dest"
+    else
+        error "Failed to install to '$dest' — ensure it is writable"
+    fi
+}
+
+# Install or refresh the Python doctor companion beside arcup.
+install_doctor_companion() {
+    require_command curl "curl not found. Please install curl."
+    mkdir -p "$BIN_DIR"
+    info "Downloading doctor companion..."
+    local staging rel
+    staging="$TMP_DIR/doctor-stage.$$"
+    mkdir -p "$staging"
+    for rel in "${DOCTOR_RELPATHS[@]}"; do
+        install_file_from_url "$ARCUP_RAW_BASE/$rel" "$staging/$rel"
+    done
+    for rel in "${DOCTOR_RELPATHS[@]}"; do
+        mkdir -p "$(dirname "$BIN_DIR/$rel")"
+        if cp "$staging/$rel" "$BIN_DIR/$rel" 2>/dev/null; then
+            chmod 755 "$BIN_DIR/$rel"
+        else
+            error "Failed to install to '$BIN_DIR/$rel' — ensure it is writable"
+        fi
+    done
+    info "Doctor companion installed to $ARCUP_DOCTOR_PATH"
+}
+
+run_doctor() {
+    require_python310
+    local doctor_path
+    if ! doctor_path="$(resolve_doctor_path)"; then
+        error "doctor.py not found beside arcup or in $BIN_DIR. Run 'arcup --self-update' to install it."
+    fi
+    exec python3 "$doctor_path" "$@"
+}
+
 # Update arcup itself
 update_arcup() {
     info "Updating arcup..."
@@ -438,7 +521,7 @@ update_arcup() {
     _ARCUP_TMP_FILE=$(mktemp)
 
     info "Downloading latest arcup..."
-    if ! curl_with_headers -fsSL -o "$_ARCUP_TMP_FILE" "$ARCUP_BIN_URL"; then
+    if ! curl_with_headers -fsSL --max-time "$CURL_MAX_TIME" -o "$_ARCUP_TMP_FILE" "$ARCUP_BIN_URL"; then
         error "Failed to download arcup update"
     fi
 
@@ -449,20 +532,23 @@ update_arcup() {
         error "Failed to determine remote version"
     fi
 
-    if ! version_gt "$remote_version" "$ARCUP_INSTALLER_VERSION"; then
+    if version_gt "$remote_version" "$ARCUP_INSTALLER_VERSION"; then
+        info "Updating from $ARCUP_INSTALLER_VERSION to $remote_version..."
+        if cp "$_ARCUP_TMP_FILE" "$ARCUP_BIN_PATH" 2>/dev/null; then
+            chmod 755 "$ARCUP_BIN_PATH"
+        else
+            error "Failed to update arcup at '$ARCUP_BIN_PATH' — ensure it is writable"
+        fi
+        info "Arcup updated successfully to version $remote_version"
+    else
         info "Arcup is already up to date (version $ARCUP_INSTALLER_VERSION)"
-        exit 0
     fi
 
-    info "Updating from $ARCUP_INSTALLER_VERSION to $remote_version..."
-    if cp "$_ARCUP_TMP_FILE" "$ARCUP_BIN_PATH" 2>/dev/null; then
-        chmod 755 "$ARCUP_BIN_PATH"
-    else
-        error "Failed to update arcup at '$ARCUP_BIN_PATH' — ensure it is writable"
-    fi
+    # Always refresh the doctor companion so older installs gain doctor support.
+    install_doctor_companion
 
     echo ""
-    info "Arcup updated successfully to version $remote_version"
+    info "Self-update complete."
     exit 0
 }
 
@@ -475,6 +561,8 @@ uninstall() {
         [[ -f "$BIN_DIR/$binary" ]] && items+=("  $BIN_DIR/$binary") && found=1
     done
     [[ -f "$ARCUP_BIN_PATH" ]] && items+=("  $ARCUP_BIN_PATH") && found=1
+    [[ -f "$ARCUP_DOCTOR_PATH" ]] && items+=("  $ARCUP_DOCTOR_PATH") && found=1
+    [[ -d "$BIN_DIR/libdoctor" ]] && items+=("  $BIN_DIR/libdoctor") && found=1
     [[ -f "$ARC_DIR/env" ]] && items+=("  $ARC_DIR/env") && found=1
     [[ -f "$ARC_DIR/env.fish" ]] && items+=("  $ARC_DIR/env.fish") && found=1
 
@@ -500,6 +588,8 @@ uninstall() {
         rm -f "$BIN_DIR/$binary"
     done
     rm -f "$ARCUP_BIN_PATH"
+    rm -f "$ARCUP_DOCTOR_PATH"
+    rm -rf "$BIN_DIR/libdoctor"
     rm -f "$ARC_DIR/env" "$ARC_DIR/env.fish"
 
     # Remove BIN_DIR only if empty
@@ -515,6 +605,10 @@ uninstall() {
 VERSION=""
 while [[ $# -gt 0 ]]; do
     case $1 in
+        doctor)
+            shift
+            run_doctor "$@"
+            ;;
         -v|--version)
             version
             ;;
@@ -532,14 +626,17 @@ while [[ $# -gt 0 ]]; do
             uninstall
             ;;
         -h|--help)
-            echo "Usage: arcup [OPTIONS]"
+            echo "Usage: arcup [OPTIONS] | arcup doctor [DOCTOR OPTIONS]"
             echo ""
             echo "Options:"
             echo "  -v, --version         Print arcup installer version"
             echo "  -i, --install <VER>   Install specific arc-node version (e.g., v1.0.0)"
-            echo "  -U, --self-update     Update arcup to the latest version"
-            echo "      --uninstall       Remove arc binaries and env files"
+            echo "  -U, --self-update     Update arcup (and doctor companion) to the latest version"
+            echo "      --uninstall       Remove arc binaries, doctor companion, and env files"
             echo "  -h, --help            Show this help message"
+            echo ""
+            echo "Commands:"
+            echo "  doctor                Run the read-only validator diagnostic (Python 3.10+)"
             echo ""
             echo "Examples:"
             echo "  arcup                   # Install latest release"
@@ -547,6 +644,8 @@ while [[ $# -gt 0 ]]; do
             echo "  arcup -v                # Print installer version"
             echo "  arcup --self-update     # Update arcup itself"
             echo "  arcup --uninstall       # Remove arc installation"
+            echo "  arcup doctor            # Diagnose local validator health"
+            echo "  arcup doctor --help     # Doctor-specific flags"
             exit 0
             ;;
         *)

@@ -18,17 +18,17 @@
 //!
 //! Maps RPC endpoints to malachite PeerIds. Each RPC endpoint is treated
 //! as a "peer" that malachite's sync actor can request blocks from.
-//! Peer heights are updated via WebSocket subscriptions (newHeads).
+//! Height updates travel as `NetworkEvent::Status` from the WebSocket
+//! subscription task; this map only resolves an endpoint to a peer id.
 
 use std::collections::HashMap;
 
 use multihash::Multihash;
 use sha3::{Digest, Keccak256};
-use tracing::{debug, info};
+use tracing::info;
 use url::Url;
 
 use arc_consensus_types::rpc_sync::SyncEndpointUrl;
-use arc_consensus_types::Height;
 use malachitebft_peer::PeerId;
 
 /// RPC peer information
@@ -36,16 +36,10 @@ use malachitebft_peer::PeerId;
 pub struct RpcPeer {
     /// HTTP RPC endpoint URL
     pub http_url: Url,
-    /// WebSocket RPC endpoint URL (derived from HTTP URL)
-    pub ws_url: Option<Url>,
     /// Derived PeerId for this endpoint
     pub peer_id: PeerId,
-    /// Current tip height (latest known block)
-    pub tip_height: Height,
-    /// Minimum height in history (RPC endpoints typically have full history)
-    pub history_min_height: Height,
-    /// Whether this peer is currently connected/reachable
-    pub connected: bool,
+    /// WebSocket RPC endpoint URL
+    pub ws_url: Url,
 }
 
 impl RpcPeer {
@@ -55,33 +49,8 @@ impl RpcPeer {
 
         Self {
             http_url: url.http().clone(),
-            ws_url: Some(url.websocket()),
             peer_id,
-            tip_height: Height::new(0),
-            history_min_height: Height::new(0), // Assumes RPC endpoint is an archive node with full history
-            connected: false,
-        }
-    }
-
-    /// Update the tip height for this peer
-    pub fn update_tip_height(&mut self, height: Height) {
-        if height > self.tip_height {
-            debug!(
-                peer_id = %self.peer_id,
-                old_height = %self.tip_height,
-                new_height = %height,
-                "RPC peer tip height updated"
-            );
-            self.tip_height = height;
-        }
-    }
-
-    /// Convert to malachite Status
-    pub fn to_status(&self) -> malachitebft_sync::Status<arc_consensus_types::ArcContext> {
-        malachitebft_sync::Status {
-            peer_id: self.peer_id,
-            tip_height: self.tip_height,
-            history_min_height: self.history_min_height,
+            ws_url: url.websocket(),
         }
     }
 }
@@ -91,8 +60,6 @@ impl RpcPeer {
 pub struct RpcPeers {
     /// Map from PeerId to RpcPeer
     peers: HashMap<PeerId, RpcPeer>,
-    /// List of endpoints in order (for iteration)
-    endpoints: Vec<SyncEndpointUrl>,
 }
 
 impl RpcPeers {
@@ -100,56 +67,18 @@ impl RpcPeers {
     pub fn new(endpoints: Vec<SyncEndpointUrl>) -> Self {
         let mut peers = HashMap::new();
 
-        for url in &endpoints {
-            let peer = RpcPeer::new(url.clone());
+        for url in endpoints {
+            let peer = RpcPeer::new(url);
             info!(
                 peer_id = %peer.peer_id,
                 http_url = %peer.http_url,
-                ws_url = ?peer.ws_url,
+                ws_url = %peer.ws_url,
                 "Added RPC peer"
             );
             peers.insert(peer.peer_id, peer);
         }
 
-        Self { peers, endpoints }
-    }
-
-    /// Get a peer by PeerId
-    pub fn get(&self, peer_id: &PeerId) -> Option<&RpcPeer> {
-        self.peers.get(peer_id)
-    }
-
-    /// Get a mutable peer by PeerId
-    pub fn get_mut(&mut self, peer_id: &PeerId) -> Option<&mut RpcPeer> {
-        self.peers.get_mut(peer_id)
-    }
-
-    /// Get a peer by HTTP URL
-    pub fn get_by_url(&self, url: &Url) -> Option<&RpcPeer> {
-        let peer_id = url_to_peer_id(url);
-        self.peers.get(&peer_id)
-    }
-
-    /// Update tip height for a peer identified by URL
-    pub fn update_tip_height_by_url(&mut self, url: &Url, height: Height) {
-        let peer_id = url_to_peer_id(url);
-        if let Some(peer) = self.peers.get_mut(&peer_id) {
-            peer.update_tip_height(height);
-        }
-    }
-
-    /// Update tip height for a peer
-    pub fn update_tip_height(&mut self, peer_id: &PeerId, height: Height) {
-        if let Some(peer) = self.peers.get_mut(peer_id) {
-            peer.update_tip_height(height);
-        }
-    }
-
-    /// Mark a peer as connected
-    pub fn set_connected(&mut self, peer_id: &PeerId, connected: bool) {
-        if let Some(peer) = self.peers.get_mut(peer_id) {
-            peer.connected = connected;
-        }
+        Self { peers }
     }
 
     /// Get all peers
@@ -157,43 +86,9 @@ impl RpcPeers {
         self.peers.values()
     }
 
-    /// Get all connected peers
-    pub fn connected(&self) -> impl Iterator<Item = &RpcPeer> {
-        self.peers.values().filter(|p| p.connected)
-    }
-
-    /// Get endpoint URLs in order
-    pub fn endpoints(&self) -> &[SyncEndpointUrl] {
-        &self.endpoints
-    }
-
-    /// Get the PeerId for an endpoint URL
-    pub fn peer_id_for_url(&self, url: &Url) -> PeerId {
-        url_to_peer_id(url)
-    }
-
     /// Get the HTTP URL for a PeerId
     pub fn url_for_peer(&self, peer_id: &PeerId) -> Option<&Url> {
         self.peers.get(peer_id).map(|p| &p.http_url)
-    }
-
-    /// Get the highest tip height among all connected peers
-    pub fn max_tip_height(&self) -> Height {
-        self.peers
-            .values()
-            .filter(|p| p.connected)
-            .map(|p| p.tip_height)
-            .max()
-            .unwrap_or(Height::new(0))
-    }
-
-    /// Convert to malachite peer statuses for the sync state machine
-    pub fn to_statuses(&self) -> Vec<malachitebft_sync::Status<arc_consensus_types::ArcContext>> {
-        self.peers
-            .values()
-            .filter(|p| p.connected)
-            .map(|p| p.to_status())
-            .collect()
     }
 }
 
@@ -241,12 +136,10 @@ mod tests {
         ];
         let peers = RpcPeers::new(endpoints.clone());
 
-        assert_eq!(peers.endpoints().len(), 2);
-        assert!(peers
-            .get_by_url(&"http://localhost:8545".parse().unwrap())
-            .is_some());
-        assert!(peers
-            .get_by_url(&"http://localhost:8546".parse().unwrap())
-            .is_some());
+        assert_eq!(peers.all().count(), 2);
+        for endpoint in &endpoints {
+            let peer_id = url_to_peer_id(endpoint.http());
+            assert_eq!(peers.url_for_peer(&peer_id), Some(endpoint.http()));
+        }
     }
 }

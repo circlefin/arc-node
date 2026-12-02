@@ -12,10 +12,13 @@ repository.workspace = true
 [features]
 
 [dependencies]
+alloy-consensus.workspace = true
+alloy-eips.workspace = true
 alloy-primitives.workspace = true
 arc-execution-config.workspace = true
 arc-execution-validation.workspace = true
 arc-precompiles.workspace = true
+arc-primitives.workspace = true
 arc-shared.workspace = true
 eyre.workspace = true
 metrics.workspace = true
@@ -27,23 +30,23 @@ reth-evm.workspace = true
 reth-node-api.workspace = true
 reth-node-builder.workspace = true
 reth-primitives-traits.workspace = true
-reth-provider = { workspace = true, features = ["test-utils"] }
+reth-provider.workspace = true
 reth-storage-api.workspace = true
 reth-tracing.workspace = true
-reth-transaction-pool = { workspace = true, features = ["test-utils"] }
+reth-transaction-pool.workspace = true
 schnellru.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
-alloy-consensus.workspace = true
-alloy-eips.workspace = true
 k256 = { workspace = true, features = ["ecdsa"] }
+metrics-util.workspace = true
 reth-evm-ethereum = { workspace = true, default-features = false, features = ["std"] }
 reth-provider = { workspace = true, features = ["test-utils"] }
 reth-transaction-pool = { workspace = true, features = ["test-utils"] }
 serial_test.workspace = true
 tokio.workspace = true
+tracing-test = "0.2"
 
 [lints]
 workspace = true

@@ -3,11 +3,6 @@
 [advisories]
 # Ignore specific advisories by ID
 ignore = [
-    # ring 0.16.20 - Some AES functions may panic when overflow checking is enabled
-    "RUSTSEC-2025-0009",
-    # ring 0.16.20 is unmaintained - waiting for libp2p to update dependencies
-    "RUSTSEC-2025-0010",
-
     # Transitive dependencies from reth/alloy that we cannot update directly:
     # bincode is unmaintained - used by reth-nippy-jar, reth-stages
     "RUSTSEC-2025-0141",
@@ -17,13 +12,6 @@ ignore = [
     "RUSTSEC-2024-0436",
     # rustls-pemfile is unmaintained - used by reqwest via reth
     "RUSTSEC-2025-0134",
-    # lru IterMut violates Stacked Borrows - used by discv5, reth-network
-    "RUSTSEC-2026-0002",
-
-    # rand 0.8.5 is unsound with a custom logger - no 0.8.x patch available; upgrading
-    # to 0.9+ requires a major-version API migration and transitive deps (yamux, libp2p)
-    # still require rand 0.8.x
-    "RUSTSEC-2026-0097",
 
     # hickory-proto 0.25.2 - NSEC3 closest-encloser proof unbounded loop; no fixed version
     # available yet. Transitive dependency via reth-dns-discovery (reth v1.11.3) and
@@ -33,11 +21,6 @@ ignore = [
     # Transitive dependency via reth-dns-discovery (reth v1.11.3) and libp2p-mdns
     # (libp2p 0.56.0) — both pin hickory-proto to 0.25.x; cannot update without bumping reth.
     "RUSTSEC-2026-0119",
-
-    # core2 0.4.0 is unmaintained and all versions yanked; no replacement available.
-    # Transitive dependency via multihash 0.19.3 → multiaddr → libp2p 0.56.0. Cannot update
-    # without bumping the malachite/libp2p dependency chain.
-    "RUSTSEC-2026-0105",
 
     # proc-macro-error2 2.0.1 is unmaintained; no newer version available in the 2.x series.
     # Transitive dependency via aquamarine → reth-transaction-pool (reth v1.11.3).
@@ -53,4 +36,34 @@ ignore = [
     # Transitive dependency via vergen-git2 9.1.0 → reth-node-core (reth v1.11.3).
     # Cannot update without bumping reth.
     "RUSTSEC-2026-0184",
+
+    # crypto-bigint 0.5.5 - timing variability in operations meant to be constant-time; fixed
+    # in >=0.7.6. No fixed 0.5.x exists. Transitive dependency via elliptic-curve 0.13.8 →
+    # k256, p256, ecdsa, alloy-signer 2.5.0. The elliptic-curve 0.13 line requires
+    # crypto-bigint ^0.5, so it cannot update without moving off elliptic-curve 0.13.
+    "RUSTSEC-2026-0387",
+
+    # hickory-proto / hickory-resolver 0.25.2 via libp2p-dns 0.44.0 → libp2p 0.56.0 →
+    # arc-malachitebft-*. Fixed by moving malachite to libp2p 0.57 (hickory 0.26).
+    # DNSSEC validation is not compiled in (no dnssec-* feature enabled):
+    "RUSTSEC-2026-0504",
+    "RUSTSEC-2026-0505",
+    "RUSTSEC-2026-0511",
+    "RUSTSEC-2026-0512",
+    "RUSTSEC-2026-0514",
+    # Zone-file and SVCB/HTTPS text parsing; the resolver only parses wire format:
+    "RUSTSEC-2026-0487",
+    "RUSTSEC-2026-0489",
+    "RUSTSEC-2026-0490",
+    # Memory amplification from header record counts; reachable only through DNS
+    # responses to operator-configured `/dns` peer addresses:
+    "RUSTSEC-2026-0491",
+
+    # curve25519-dalek 4.1.3 - incorrect scalar multiplication in the AVX-512 backend; fixed
+    # only in >=5.1.0, no fixed 4.x exists. Transitive via ed25519-dalek 2.2 → enr 0.13
+    # (reth-discv4/discv5/network) and libp2p-identity 0.2 (discv5); cannot update without
+    # bumping reth/discv5 to enr 0.14. 4.x compiles the AVX-512 backend only on a nightly
+    # rustc, and this workspace builds on stable (rust-toolchain.toml). The 5.x copy is
+    # already on 5.1.0. The ignore matches the ID, not the version: drop it once 4.1.3 is gone.
+    "RUSTSEC-2026-0620",
 ]

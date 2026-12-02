@@ -23,9 +23,9 @@ use color_eyre::eyre::Result;
 use reqwest::Method;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{
-    CallToolResult, Content, Implementation, ListResourcesResult, PaginatedRequestParams,
-    ReadResourceRequestParams, ReadResourceResult, Resource, ResourceContents, ResourcesCapability,
-    ServerCapabilities, ServerInfo, ToolsCapability,
+    CallToolResult, ContentBlock, Implementation, ListResourcesResult, PaginatedRequestParams,
+    ReadResourceRequestParams, ReadResourceResponse, ReadResourceResult, Resource,
+    ResourceContents, ResourcesCapability, ServerCapabilities, ServerConfig, ToolsCapability,
 };
 use rmcp::service::{RequestContext, RoleServer};
 use rmcp::tool;
@@ -130,7 +130,7 @@ impl QuakeMcpServer {
             )),
         }
 
-        Ok(CallToolResult::success(vec![Content::text(
+        Ok(CallToolResult::success(vec![ContentBlock::text(
             lines.join("\n"),
         )]))
     }
@@ -165,7 +165,7 @@ impl QuakeMcpServer {
             rmcp::ErrorData::internal_error(format!("Failed to serialize node list: {e}"), None)
         })?;
 
-        Ok(CallToolResult::success(vec![Content::text(output)]))
+        Ok(CallToolResult::success(vec![ContentBlock::text(output)]))
     }
 
     /// Returns the latest block height for each node in the testnet.
@@ -199,7 +199,7 @@ impl QuakeMcpServer {
             )),
         }
 
-        Ok(CallToolResult::success(vec![Content::text(
+        Ok(CallToolResult::success(vec![ContentBlock::text(
             lines.join("\n"),
         )]))
     }
@@ -245,7 +245,7 @@ impl QuakeMcpServer {
             )),
         }
 
-        Ok(CallToolResult::success(vec![Content::text(
+        Ok(CallToolResult::success(vec![ContentBlock::text(
             lines.join("\n"),
         )]))
     }
@@ -303,7 +303,7 @@ impl QuakeMcpServer {
             )),
         }
 
-        Ok(CallToolResult::success(vec![Content::text(
+        Ok(CallToolResult::success(vec![ContentBlock::text(
             lines.join("\n"),
         )]))
     }
@@ -321,7 +321,7 @@ impl QuakeMcpServer {
         let nodes_data =
             crate::mesh::parse_and_classify_metrics(&raw_metrics, &testnet.manifest.nodes);
         if nodes_data.is_empty() {
-            return Ok(CallToolResult::success(vec![Content::text(
+            return Ok(CallToolResult::success(vec![ContentBlock::text(
                 "No nodes responded to metrics requests. Is the testnet running?",
             )]));
         }
@@ -335,7 +335,7 @@ impl QuakeMcpServer {
             show_duplicates: false,
         };
         let report = crate::mesh::format_report(&analysis, &options);
-        Ok(CallToolResult::success(vec![Content::text(report)]))
+        Ok(CallToolResult::success(vec![ContentBlock::text(report)]))
     }
 
     /// Returns performance metrics (block latency and throughput) for all testnet nodes.
@@ -347,12 +347,12 @@ impl QuakeMcpServer {
     async fn get_perf(&self) -> Result<CallToolResult, rmcp::ErrorData> {
         let testnet = self.testnet.read().await;
         let metrics_urls = testnet.nodes_metadata.all_consensus_metrics_urls();
-        let raw_metrics = arc_checks::fetch_all_metrics(&metrics_urls).await;
+        let raw_metrics = arc_checks::fetch_all_text(&metrics_urls).await;
         let nodes =
             crate::util::parse_perf_metrics_with_groups(&raw_metrics, &testnet.manifest.nodes);
 
         if nodes.is_empty() {
-            return Ok(CallToolResult::success(vec![Content::text(
+            return Ok(CallToolResult::success(vec![ContentBlock::text(
                 "No nodes responded to metrics requests. Is the testnet running?",
             )]));
         }
@@ -363,7 +363,7 @@ impl QuakeMcpServer {
             &options,
             arc_checks::PerfReportKind::CumulativeSinceStart,
         );
-        Ok(CallToolResult::success(vec![Content::text(report)]))
+        Ok(CallToolResult::success(vec![ContentBlock::text(report)]))
     }
 
     /// Reports consensus health metrics: round breakdown (R0/R1/R>1), height restart counts,
@@ -375,11 +375,11 @@ impl QuakeMcpServer {
     async fn get_health(&self) -> Result<CallToolResult, rmcp::ErrorData> {
         let testnet = self.testnet.read().await;
         let metrics_urls = testnet.nodes_metadata.all_consensus_metrics_urls();
-        let raw_metrics = arc_checks::fetch_all_metrics(&metrics_urls).await;
+        let raw_metrics = arc_checks::fetch_all_text(&metrics_urls).await;
         let mut nodes_data = arc_checks::parse_all_health_metrics(&raw_metrics);
 
         if nodes_data.is_empty() {
-            return Ok(CallToolResult::success(vec![Content::text(
+            return Ok(CallToolResult::success(vec![ContentBlock::text(
                 "No nodes responded to metrics requests. Is the testnet running?",
             )]));
         }
@@ -392,7 +392,7 @@ impl QuakeMcpServer {
         );
 
         let report = arc_checks::format_health_report(&nodes_data);
-        Ok(CallToolResult::success(vec![Content::text(report)]))
+        Ok(CallToolResult::success(vec![ContentBlock::text(report)]))
     }
 
     // ── Lifecycle tools ─────────────────────────────────────────────────
@@ -419,7 +419,7 @@ impl QuakeMcpServer {
         testnet.start(names, monitoring).await.map_err(|e| {
             rmcp::ErrorData::internal_error(format!("Failed to start nodes: {e}"), None)
         })?;
-        Ok(CallToolResult::success(vec![Content::text(format!(
+        Ok(CallToolResult::success(vec![ContentBlock::text(format!(
             "Started: {label}"
         ))]))
     }
@@ -445,7 +445,7 @@ impl QuakeMcpServer {
         testnet.stop(names).await.map_err(|e| {
             rmcp::ErrorData::internal_error(format!("Failed to stop nodes: {e}"), None)
         })?;
-        Ok(CallToolResult::success(vec![Content::text(format!(
+        Ok(CallToolResult::success(vec![ContentBlock::text(format!(
             "Stopped: {label}"
         ))]))
     }
@@ -487,7 +487,7 @@ impl QuakeMcpServer {
         testnet.clean(scope).await.map_err(|e| {
             rmcp::ErrorData::internal_error(format!("Failed to clean testnet: {e}"), None)
         })?;
-        Ok(CallToolResult::success(vec![Content::text(format!(
+        Ok(CallToolResult::success(vec![ContentBlock::text(format!(
             "Best-effort cleanup attempted ({scope_description}). Review Quake logs for warnings about failed or skipped steps."
         ))]))
     }
@@ -525,7 +525,7 @@ impl QuakeMcpServer {
                 rmcp::ErrorData::internal_error(format!("Failed to start nodes: {e}"), None)
             })?;
         }
-        Ok(CallToolResult::success(vec![Content::text(format!(
+        Ok(CallToolResult::success(vec![ContentBlock::text(format!(
             "Restarted: {label}"
         ))]))
     }
@@ -657,7 +657,7 @@ impl QuakeMcpServer {
         } else {
             spec
         };
-        Ok(CallToolResult::success(vec![Content::text(format!(
+        Ok(CallToolResult::success(vec![ContentBlock::text(format!(
             "Tests completed{mode}: {filter}"
         ))]))
     }
@@ -695,7 +695,7 @@ impl QuakeMcpServer {
         } else {
             node_names.join(", ")
         };
-        Ok(CallToolResult::success(vec![Content::text(format!(
+        Ok(CallToolResult::success(vec![ContentBlock::text(format!(
             "Reached height {} on {nodes_label}",
             p.height
         ))]))
@@ -728,7 +728,7 @@ impl QuakeMcpServer {
                 rmcp::ErrorData::internal_error(format!("Wait for rounds failed: {e}"), None)
             })?;
 
-        Ok(CallToolResult::success(vec![Content::text(format!(
+        Ok(CallToolResult::success(vec![ContentBlock::text(format!(
             "Consensus rounds settled: {consecutive} consecutive blocks at round 0"
         ))]))
     }
@@ -763,7 +763,7 @@ impl QuakeMcpServer {
             rmcp::ErrorData::internal_error(format!("Validator set update failed: {e}"), None)
         })?;
 
-        Ok(CallToolResult::success(vec![Content::text(format!(
+        Ok(CallToolResult::success(vec![ContentBlock::text(format!(
             "Validator set updated: {}",
             summary.join(", ")
         ))]))
@@ -863,7 +863,7 @@ impl QuakeMcpServer {
             }
         };
 
-        Ok(CallToolResult::success(vec![Content::text(output)]))
+        Ok(CallToolResult::success(vec![ContentBlock::text(output)]))
     }
 
     /// Manages SSM port-forwarding tunnels to the Control Center server.
@@ -902,7 +902,7 @@ impl QuakeMcpServer {
                         None,
                     )
                 })?;
-                Ok(CallToolResult::success(vec![Content::text(
+                Ok(CallToolResult::success(vec![ContentBlock::text(
                     "SSM tunnels started",
                 )]))
             }
@@ -913,7 +913,7 @@ impl QuakeMcpServer {
                         None,
                     )
                 })?;
-                Ok(CallToolResult::success(vec![Content::text(
+                Ok(CallToolResult::success(vec![ContentBlock::text(
                     "SSM tunnels stopped",
                 )]))
             }
@@ -924,7 +924,7 @@ impl QuakeMcpServer {
                         None,
                     )
                 })?;
-                Ok(CallToolResult::success(vec![Content::text(output)]))
+                Ok(CallToolResult::success(vec![ContentBlock::text(output)]))
             }
         }
     }
@@ -958,7 +958,7 @@ impl QuakeMcpServer {
                 rmcp::ErrorData::internal_error(format!("Provisioning failed: {e}"), None)
             })?;
 
-        Ok(CallToolResult::success(vec![Content::text(
+        Ok(CallToolResult::success(vec![ContentBlock::text(
             "Testnet files provisioned to Control Center",
         )]))
     }
@@ -1016,7 +1016,7 @@ impl QuakeMcpServer {
                 None,
             )
         })?;
-        Ok(CallToolResult::success(vec![Content::text(text)]))
+        Ok(CallToolResult::success(vec![ContentBlock::text(text)]))
     }
 
     /// Sends a JSON-RPC call to one or more EL (Reth) nodes in parallel.
@@ -1130,7 +1130,7 @@ fn fanout_tool_result(
 ) -> Result<CallToolResult, rmcp::ErrorData> {
     let all_failed = !outputs.is_empty() && outputs.iter().all(|(_, result)| result.is_err());
     let text = format_fanout_results(outputs)?;
-    let content = vec![Content::text(text)];
+    let content = vec![ContentBlock::text(text)];
     Ok(if all_failed {
         CallToolResult::error(content)
     } else {
@@ -1373,51 +1373,65 @@ impl QuakeMcpServer {
                 )
             })?;
 
-        Ok(CallToolResult::success(vec![Content::text(format!(
+        Ok(CallToolResult::success(vec![ContentBlock::text(format!(
             "Perturbation applied: {label}"
         ))]))
     }
 }
 
+fn server_capabilities() -> ServerCapabilities {
+    // Both capability structs are `#[non_exhaustive]`, so they can't be built with literals.
+    let mut resources = ResourcesCapability::default();
+    resources.list_changed = Some(false);
+    let mut tools = ToolsCapability::default();
+    tools.list_changed = Some(false);
+
+    ServerCapabilities::builder()
+        .enable_resources_with(resources)
+        .enable_tools_with(tools)
+        .build()
+}
+
+fn resources() -> Vec<Resource> {
+    vec![
+        Resource::new("quake://manifest", "Testnet manifest")
+            .with_description("Current testnet manifest (TOML configuration)")
+            .with_mime_type("application/toml"),
+        Resource::new("quake://nodes", "Node metadata")
+            .with_description("All node metadata as JSON")
+            .with_mime_type("application/json"),
+    ]
+}
+
 #[rmcp::tool_handler]
 impl ServerHandler for QuakeMcpServer {
-    fn get_info(&self) -> ServerInfo {
-        ServerInfo::new(
-            ServerCapabilities::builder()
-                .enable_resources_with(ResourcesCapability {
-                    subscribe: None,
-                    list_changed: Some(false),
-                })
-                .enable_tools_with(ToolsCapability {
-                    list_changed: Some(false),
-                })
-                .build(),
-        )
-        .with_server_info(
-            Implementation::new("quake-mcp-server", arc_version::SHORT_VERSION).with_description(
-                "MCP server for observing and managing Arc testnet state via Quake",
-            ),
-        )
-        .with_instructions(
-                "This server provides tools for observing and managing a running Arc testnet via Quake.\n\n\
-                 Observability: testnet_status (overview), list_nodes (node details), get_block_heights \
-                 (chain heights), get_mempool (transaction pool), get_peers (network connectivity), \
-                 get_mesh (gossipsub mesh analysis), get_perf (block latency and throughput), \
-                 get_health (consensus health metrics).\n\n\
-                 Lifecycle: start_nodes, stop_nodes, restart_testnet, clean_testnet.\n\n\
-                 Perturbations: perturb_disconnect (network partition), perturb_kill (force stop/restart), \
-                 perturb_pause (freeze/unpause), perturb_restart (clean restart), perturb_upgrade \
-                 (upgrade to new image).\n\n\
-                 Testing: run_tests (E2E tests), wait_height (wait for block height), \
-                 valset_update (update validator voting power).\n\n\
-                 RPC fan-out: rpc_list (discover CL endpoints and EL docs link), \
-                 rpc_el (call any Reth JSON-RPC method on one or more nodes), \
-                 rpc_cl (call any Malachite REST endpoint on one or more nodes).\n\n\
-                 Remote: remote_ssh (run a command on a node or CC via SSH), \
-                 remote_ssm (manage SSM tunnels: start/stop/list), \
-                 remote_provision (upload config files to CC). Remote testnets only.\n\n\
-                 Resources: quake://manifest (testnet TOML config), quake://nodes (node metadata JSON)."
-        )
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(server_capabilities())
+            .with_server_info(
+                Implementation::new("quake-mcp-server", arc_version::SHORT_VERSION).with_description(
+                    "MCP server for observing and managing Arc testnet state via Quake",
+                ),
+            )
+            .with_instructions(
+                    "This server provides tools for observing and managing a running Arc testnet via Quake.\n\n\
+                     Observability: testnet_status (overview), list_nodes (node details), get_block_heights \
+                     (chain heights), get_mempool (transaction pool), get_peers (network connectivity), \
+                     get_mesh (gossipsub mesh analysis), get_perf (block latency and throughput), \
+                     get_health (consensus health metrics).\n\n\
+                     Lifecycle: start_nodes, stop_nodes, restart_testnet, clean_testnet.\n\n\
+                     Perturbations: perturb_disconnect (network partition), perturb_kill (force stop/restart), \
+                     perturb_pause (freeze/unpause), perturb_restart (clean restart), perturb_upgrade \
+                     (upgrade to new image).\n\n\
+                     Testing: run_tests (E2E tests), wait_height (wait for block height), \
+                     valset_update (update validator voting power).\n\n\
+                     RPC fan-out: rpc_list (discover CL endpoints and EL docs link), \
+                     rpc_el (call any Reth JSON-RPC method on one or more nodes), \
+                     rpc_cl (call any Malachite REST endpoint on one or more nodes).\n\n\
+                     Remote: remote_ssh (run a command on a node or CC via SSH), \
+                     remote_ssm (manage SSM tunnels: start/stop/list), \
+                     remote_provision (upload config files to CC). Remote testnets only.\n\n\
+                     Resources: quake://manifest (testnet TOML config), quake://nodes (node metadata JSON)."
+            )
     }
 
     fn list_resources(
@@ -1426,30 +1440,14 @@ impl ServerHandler for QuakeMcpServer {
         _context: RequestContext<RoleServer>,
     ) -> impl std::future::Future<Output = Result<ListResourcesResult, rmcp::ErrorData>> + Send + '_
     {
-        let manifest_resource = {
-            let mut r = rmcp::model::RawResource::new("quake://manifest", "Testnet manifest");
-            r.description = Some("Current testnet manifest (TOML configuration)".to_string());
-            r.mime_type = Some("application/toml".to_string());
-            Resource::new(r, None)
-        };
-        let nodes_resource = {
-            let mut r = rmcp::model::RawResource::new("quake://nodes", "Node metadata");
-            r.description = Some("All node metadata as JSON".to_string());
-            r.mime_type = Some("application/json".to_string());
-            Resource::new(r, None)
-        };
-        std::future::ready(Ok(ListResourcesResult {
-            meta: None,
-            resources: vec![manifest_resource, nodes_resource],
-            next_cursor: None,
-        }))
+        std::future::ready(Ok(ListResourcesResult::with_all_items(resources())))
     }
 
     async fn read_resource(
         &self,
         request: ReadResourceRequestParams,
         _context: RequestContext<RoleServer>,
-    ) -> Result<ReadResourceResult, rmcp::ErrorData> {
+    ) -> Result<ReadResourceResponse, rmcp::ErrorData> {
         let testnet = self.testnet.read().await;
 
         match request.uri.as_str() {
@@ -1473,7 +1471,8 @@ impl ServerHandler for QuakeMcpServer {
                 Ok(ReadResourceResult::new(vec![ResourceContents::text(
                     manifest_toml,
                     "quake://manifest",
-                )]))
+                )])
+                .into())
             }
             "quake://nodes" => {
                 let nodes_json =
@@ -1486,7 +1485,8 @@ impl ServerHandler for QuakeMcpServer {
                 Ok(ReadResourceResult::new(vec![ResourceContents::text(
                     nodes_json,
                     "quake://nodes",
-                )]))
+                )])
+                .into())
             }
             other => Err(rmcp::ErrorData::invalid_params(
                 format!("Unknown resource URI: {other}"),
@@ -1569,5 +1569,41 @@ mod tests {
         let result = fanout_tool_result(outputs).unwrap();
 
         assert_eq!(result.is_error, Some(true));
+    }
+
+    #[test]
+    fn server_capabilities_advertise_resources_and_tools_without_list_changed() {
+        let capabilities = serde_json::to_value(server_capabilities()).unwrap();
+
+        assert_eq!(
+            capabilities,
+            json!({
+                "resources": {"listChanged": false},
+                "tools": {"listChanged": false},
+            })
+        );
+    }
+
+    #[test]
+    fn resources_list_manifest_and_nodes() {
+        let resources = serde_json::to_value(resources()).unwrap();
+
+        assert_eq!(
+            resources,
+            json!([
+                {
+                    "uri": "quake://manifest",
+                    "name": "Testnet manifest",
+                    "description": "Current testnet manifest (TOML configuration)",
+                    "mimeType": "application/toml",
+                },
+                {
+                    "uri": "quake://nodes",
+                    "name": "Node metadata",
+                    "description": "All node metadata as JSON",
+                    "mimeType": "application/json",
+                },
+            ])
+        );
     }
 }

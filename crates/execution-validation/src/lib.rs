@@ -18,4 +18,7 @@ mod consensus;
 pub mod denylist;
 
 pub use consensus::ArcConsensus;
-pub use denylist::{is_denylisted, DenylistError, DenylistStorageReader};
+pub use denylist::{
+    is_denylisted, probe_denylist_availability, DenylistAvailability, DenylistError, DenylistProbe,
+    DenylistStorageReader,
+};

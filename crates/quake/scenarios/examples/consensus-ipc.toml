@@ -1,0 +1,23 @@
+# Dedicated consensus IPC socket (`consensus_ipc`).
+#
+# validator1, validator2 and full1 run their CL on the EL's consensus socket
+# (`--consensus-ipcpath=/sockets/consensus.ipc`); validator3 and validator4 keep the
+# shared `--ipcpath` socket. Both kinds of node must reach consensus together and
+# recover from EL and CL restarts.
+#
+#   quake -f crates/quake/scenarios/examples/consensus-ipc.toml start
+#
+# Every EL image the nodes run must support `--consensus-ipcpath`.
+
+[nodes.validator1]
+consensus_ipc = true
+
+[nodes.validator2]
+consensus_ipc = true
+
+[nodes.validator3]
+
+[nodes.validator4]
+
+[nodes.full1]
+consensus_ipc = true

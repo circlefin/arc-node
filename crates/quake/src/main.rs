@@ -33,7 +33,8 @@ use tracing_subscriber::EnvFilter;
 
 use crate::infra::export;
 use crate::infra::{BuildProfile, INFRA_DATA_FILENAME};
-use crate::manifest::{generate_manifests, EngineApiConnection};
+use crate::manifest::generate_manifests;
+use crate::mempool::InfoMempoolSubcommand;
 use crate::perturb::{PERTURB_MAX_TIME_OFF, PERTURB_MIN_TIME_OFF};
 use crate::valset::ValidatorPowerUpdate;
 
@@ -50,6 +51,7 @@ mod latency;
 mod load;
 mod manifest;
 mod mcp;
+mod mempool;
 mod mesh;
 mod metrics;
 mod monitor;
@@ -265,12 +267,13 @@ enum Commands {
     /// IMPORTANT: Quote patterns to prevent shell expansion, e.g., 'n*:*peer*'
     ///
     /// Examples:
-    ///   quake test                       - Run all tests (except excluded groups: validation, health, validator_set, perf, infra)
+    ///   quake test                       - Run all tests except the default-excluded ones
     ///   quake test probe                 - Run all tests in probe group
     ///   quake test 'n*'                  - Run tests in groups starting with n
     ///   quake test 'n*:*peer*'           - Run tests containing 'peer' in groups starting with n
     ///   quake test probe:connectivity    - Run specific test
-    ///   quake test --dry-run             - List all tests without running
+    ///   quake test --dry-run             - List the default-run tests without running
+    ///   quake test '*:*' --dry-run       - List every registered test, excluded ones included
     ///   quake test probe --dry-run       - List tests in probe group
     #[command(verbatim_doc_comment)]
     Test {
@@ -408,9 +411,6 @@ struct SetupArgs {
     /// Force the creation of the testnet files even if they already exist
     #[clap(long, default_value = "false")]
     force: bool,
-    /// Use auth RPC connection between Consensus Layer (CL) and Execution Layer (EL) instead of IPC
-    #[clap(long, default_value = "false")]
-    rpc: bool,
     /// Number of extra pre-funded accounts to generate in the genesis file (for sending transaction load)
     #[clap(short = 'e', long, default_value_t = DEFAULT_NUM_EXTRA_PREFUNDED_ACCOUNTS)]
     num_extra_accounts: usize,
@@ -611,9 +611,16 @@ pub(crate) enum InfoSubcommand {
         #[clap(short = 'n', long, default_value = "0")]
         number: u32,
     },
-    /// Show number of pending and queued transactions in the mempool of each node
-    #[clap(alias = "pools")]
-    Mempool,
+    /// Inspect the transaction pool of each node.
+    ///
+    /// With no subcommand, runs the live pending/queued dashboard on all nodes
+    /// (same as `quake info mempool watch`). See subcommands for one-shot
+    /// `txpool_*` / `eth_getTransactionCount` JSON-RPC helpers.
+    #[clap(alias = "pools", verbatim_doc_comment)]
+    Mempool {
+        #[command(subcommand)]
+        command: Option<InfoMempoolSubcommand>,
+    },
     /// Show detailed information about the peers of each node
     Peers {
         /// Show all information about the peers
@@ -783,7 +790,9 @@ pub(crate) enum DownloadKindSubcommand {
         #[clap(long)]
         to: Option<CliTimestamp>,
         /// Query resolution — interval between data points (e.g. 30s, 1m, 5m).
-        /// Defaults to ceil((end-start)/10000) to stay within Prometheus' 11 000-point limit.
+        /// Defaults to the coarser of ceil((end-start)/10000) and Prometheus' scrape
+        /// interval, so an omitted step never samples finer than the data exists.
+        /// A step finer than the scrape interval logs a Control Center load warning.
         #[clap(long)]
         step: Option<String>,
         /// Metric names to download (pass after `--`; downloads every metric Prometheus knows about by default)
@@ -874,7 +883,9 @@ pub(crate) enum DownloadSubcommand {
         #[clap(long)]
         to: Option<CliTimestamp>,
         /// Query resolution — interval between data points (e.g. 30s, 1m, 5m).
-        /// Defaults to ceil((end-start)/10000) to stay within Prometheus' 11,000-point limit.
+        /// Defaults to the coarser of ceil((end-start)/10000) and Prometheus' scrape
+        /// interval, so an omitted step never samples finer than the data exists.
+        /// A step finer than the scrape interval logs a Control Center load warning.
         #[clap(long)]
         step: Option<String>,
         /// Metric names to download (all metrics if not specified)
@@ -1007,21 +1018,12 @@ async fn main() -> Result<()> {
 
     let mut testnet = testnet_result?;
 
-    // Use the manifest to determine if we should use RPC for the Engine API
-    // connection, unless overridden by the command line
-    let rpc_manifest = matches!(
-        testnet.manifest.engine_api_connection,
-        Some(EngineApiConnection::Rpc)
-    );
-
     match cli.command {
         Commands::Setup { args } => {
-            let rpc = args.rpc || rpc_manifest;
             testnet
                 .with_seed(cli.seed)
                 .setup(
                     args.force,
-                    rpc,
                     args.num_extra_accounts,
                     args.extra_account_balance,
                     args.block_gas_limit,
@@ -1035,14 +1037,7 @@ async fn main() -> Result<()> {
             testnet.build(args.profile).await?
         }
         Commands::Start { start_args } => {
-            pre_start(
-                &mut testnet,
-                &start_args,
-                &cli.manifest_file,
-                cli.seed,
-                rpc_manifest,
-            )
-            .await?;
+            pre_start(&mut testnet, &start_args, &cli.manifest_file, cli.seed).await?;
             testnet
                 .start(start_args.nodes_or_containers, start_args.monitoring)
                 .await?
@@ -1056,14 +1051,7 @@ async fn main() -> Result<()> {
             start_args,
         } => {
             testnet.clean(clean_args.scope()).await?;
-            pre_start(
-                &mut testnet,
-                &start_args,
-                &cli.manifest_file,
-                cli.seed,
-                rpc_manifest,
-            )
-            .await?;
+            pre_start(&mut testnet, &start_args, &cli.manifest_file, cli.seed).await?;
             testnet
                 .start(start_args.nodes_or_containers, start_args.monitoring)
                 .await?;
@@ -1265,7 +1253,6 @@ async fn pre_start(
     args: &StartArgs,
     manifest_file: &Option<PathBuf>,
     seed: Option<u64>,
-    rpc_manifest: bool,
 ) -> Result<()> {
     // Warn if sizing fields are set in the manifest but we're running locally — they are ignored.
     if !args.remote {
@@ -1342,13 +1329,11 @@ async fn pre_start(
         .nodes_metadata
         .expand_to_nodes_list(&args.nodes_or_containers)?;
     if let Err(err) = testnet.infra.is_setup(&nodes) {
-        let rpc = setup_args.rpc || rpc_manifest;
         warn!("Testnet not set up: {err}; Running setup...");
         testnet
             .with_seed(seed)
             .setup(
                 setup_args.force,
-                rpc,
                 setup_args.num_extra_accounts,
                 setup_args.extra_account_balance,
                 setup_args.block_gas_limit,
@@ -1411,6 +1396,22 @@ mod cli_tests {
 
         assert_eq!(err.kind(), ErrorKind::UnknownArgument);
         assert!(err.to_string().contains("validator1"));
+    }
+
+    #[test]
+    fn cli_rejects_zero_max_chaos_targets() {
+        let err = match Cli::try_parse_from(["quake", "perturb", "chaos", "--max-targets", "0"]) {
+            Ok(_) => panic!("zero max targets must be rejected"),
+            Err(err) => err,
+        };
+
+        assert_eq!(err.kind(), ErrorKind::ValueValidation);
+    }
+
+    #[test]
+    fn cli_accepts_positive_max_chaos_targets() {
+        Cli::try_parse_from(["quake", "perturb", "chaos", "--max-targets", "1"])
+            .expect("positive max targets must be accepted");
     }
 
     #[test]

@@ -25,6 +25,8 @@ pub enum ArcTransactionValidatorError {
     BlocklistedError,
     #[error("Transaction in invalid tx list")]
     InvalidTxError,
+    #[error("System transactions cannot be submitted to the txpool")]
+    SystemTransactionError,
     #[error("Address {0} is denylisted")]
     DenylistedAddressError(Address),
     #[error("Too many EIP-7702 authorizations: {count}, limit {limit}")]
@@ -34,8 +36,11 @@ pub enum ArcTransactionValidatorError {
 impl PoolTransactionError for ArcTransactionValidatorError {
     fn is_bad_transaction(&self) -> bool {
         match self {
-            Self::BlocklistedError => true,
-            Self::InvalidTxError => true,
+            // Blocklist state can change after the sender admitted the tx
+            Self::BlocklistedError => false,
+            // Node-local quarantine — never gossiped, so peers can't know it
+            Self::InvalidTxError => false,
+            Self::SystemTransactionError => true,
             // Node-local policy — peers can't know our denylist config
             Self::DenylistedAddressError(_) => false,
             // Tunable Arc-side constant, not a cross-client protocol invariant
@@ -51,22 +56,66 @@ impl PoolTransactionError for ArcTransactionValidatorError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloy_primitives::TxHash;
+    use reth_transaction_pool::error::{InvalidPoolTransactionError, PoolError, PoolErrorKind};
 
     #[test]
-    fn invalid_tx_variant_is_bad_transaction() {
+    fn invalid_tx_variant_is_not_bad_transaction() {
         let err = ArcTransactionValidatorError::InvalidTxError;
         assert!(
-            err.is_bad_transaction(),
-            "InvalidTxError must be classified as bad transaction"
+            !err.is_bad_transaction(),
+            "InvalidTxError must not be classified as bad transaction — the invalid-tx list is node-local"
         );
     }
 
     #[test]
-    fn blocklisted_variant_is_bad_transaction() {
+    fn blocklisted_variant_is_not_bad_transaction() {
         let err = ArcTransactionValidatorError::BlocklistedError;
         assert!(
+            !err.is_bad_transaction(),
+            "BlocklistedError must not be classified as bad transaction — blocklist state can change after admission"
+        );
+    }
+
+    /// Reth's network layer penalizes the delivering peer based on `PoolError::is_bad_transaction`.
+    #[test]
+    fn pool_error_penalizes_only_system_transactions() {
+        let cases = [
+            (ArcTransactionValidatorError::BlocklistedError, false),
+            (ArcTransactionValidatorError::InvalidTxError, false),
+            (ArcTransactionValidatorError::SystemTransactionError, true),
+            (
+                ArcTransactionValidatorError::DenylistedAddressError(Address::ZERO),
+                false,
+            ),
+            (
+                ArcTransactionValidatorError::TooManyAuthorizations {
+                    count: 200,
+                    limit: 100,
+                },
+                false,
+            ),
+        ];
+        for (err, expected) in cases {
+            let label = err.to_string();
+            let pool_err = PoolError::new(
+                TxHash::ZERO,
+                PoolErrorKind::InvalidTransaction(InvalidPoolTransactionError::other(err)),
+            );
+            assert_eq!(pool_err.is_bad_transaction(), expected, "{label}");
+        }
+    }
+
+    #[test]
+    fn system_transaction_variant_is_bad_transaction() {
+        let err = ArcTransactionValidatorError::SystemTransactionError;
+        assert!(
             err.is_bad_transaction(),
-            "BlocklistedError must be classified as bad transaction"
+            "SystemTransactionError must be classified as bad transaction"
+        );
+        assert_eq!(
+            err.to_string(),
+            "System transactions cannot be submitted to the txpool"
         );
     }
 

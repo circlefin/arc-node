@@ -17,7 +17,7 @@
 //! Hardfork transition e2e tests for Arc Chain.
 //!
 //! These tests verify that block production works correctly across
-//! hardfork boundaries for Zero4, Zero5, Zero6, Zero7, and Zero8 hardforks.
+//! hardfork boundaries for Zero4, Zero5, Zero6, Zero7, Zero8, and Zero9 hardforks.
 
 use alloy_rpc_types_eth::BlockNumberOrTag;
 use arc_execution_config::hardforks::{is_arc_fork_active, ArcHardfork};
@@ -40,6 +40,7 @@ async fn test_hardfork_active_at_genesis() -> Result<()> {
         ArcHardfork::Zero6,
         ArcHardfork::Zero7,
         ArcHardfork::Zero8,
+        ArcHardfork::Zero9,
     ] {
         assert!(is_arc_fork_active(
             chain_spec.as_ref(),
@@ -63,6 +64,7 @@ async fn test_sequential_hardfork_transitions() -> Result<()> {
         (ArcHardfork::Zero6, 8),
         (ArcHardfork::Zero7, 10),
         (ArcHardfork::Zero8, 12),
+        (ArcHardfork::Zero9, 14),
     ];
     let hardfork_conditions =
         hardforks.map(|(hardfork, block_number)| (hardfork, ForkCondition::Block(block_number)));

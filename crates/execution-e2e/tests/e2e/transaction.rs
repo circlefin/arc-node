@@ -19,13 +19,39 @@
 //! Transaction sending e2e tests for Arc Chain.
 
 use super::helpers::utils::{fee, send_and_mine};
+use alloy_network::{eip2718::Encodable2718, ReceiptResponse};
 use alloy_primitives::{address, bytes, Address, U256};
 use alloy_rpc_types_eth::{TransactionInput, TransactionRequest};
 use arc_execution_e2e::{ArcSetup, ArcTestNode, TxKind};
+use arc_primitives::ArcTxEnvelope;
 use eyre::Result;
 
 /// Recipient with zero balance in genesis.
 const RECIPIENT: Address = address!("0x000000000000000000000000000000000000bEEF");
+
+/// Test that protocol-injected system transactions cannot enter txpool.
+#[tokio::test]
+async fn test_rejects_raw_system_transaction() -> Result<()> {
+    reth_tracing::init_test_tracing();
+
+    let node = ArcTestNode::start(ArcSetup::new()).await?;
+    let transaction =
+        ArcTxEnvelope::new_system_tx(1337, 0, TxKind::Call(Address::ZERO), Default::default());
+
+    let error = node
+        .send_raw_tx(transaction.encoded_2718().into())
+        .await
+        .expect_err("raw system transaction must be rejected");
+
+    assert!(
+        error
+            .to_string()
+            .contains("failed to decode signed transaction"),
+        "unexpected RPC error: {error:#}"
+    );
+
+    Ok(())
+}
 
 /// Test sending multiple transactions in a single block.
 #[tokio::test]

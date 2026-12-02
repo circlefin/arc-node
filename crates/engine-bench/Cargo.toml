@@ -12,18 +12,24 @@ name = "arc-engine-bench"
 path = "src/main.rs"
 
 [dependencies]
+alloy-consensus = { workspace = true }
 alloy-genesis = { workspace = true }
 alloy-primitives = { workspace = true }
+alloy-rpc-types = { workspace = true }
 alloy-rpc-types-engine = { workspace = true, features = ["jwt", "serde"] }
 alloy-rpc-types-eth = { workspace = true }
+arc-consensus-types = { workspace = true }
 arc-eth-engine = { workspace = true }
 arc-execution-config = { workspace = true }
 arc-version = { workspace = true }
+async-trait = { workspace = true }
+backon = { workspace = true }
 chrono = { workspace = true }
 clap = { workspace = true, features = ["derive", "env"] }
 color-eyre = { workspace = true }
 csv = { workspace = true }
 eyre = { workspace = true }
+jsonwebtoken = { workspace = true }
 reqwest = { workspace = true, features = ["json", "rustls", "native-tls-vendored"] }
 reth-cli = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
@@ -31,9 +37,13 @@ serde_json = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true, features = ["env-filter", "fmt"] }
+uuid = { workspace = true, features = ["v4"] }
 
 [dev-dependencies]
+alloy-eips = { workspace = true }
+arc-shared = { workspace = true, features = ["test-utils"] }
 tempfile = { workspace = true }
+wiremock = { workspace = true }
 
 [lints]
 workspace = true

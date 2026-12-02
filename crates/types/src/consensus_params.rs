@@ -69,15 +69,26 @@ pub mod bounds {
         range: Duration::from_secs(0)..=Duration::from_secs(1),
         default: Duration::from_millis(500),
     };
+
+    /// Bounds and default for the per-round timeout cap
+    pub const timeout_max: Bounds = Bounds {
+        range: Duration::from_secs(5)..=Duration::from_secs(120),
+        default: Duration::from_secs(60),
+    };
 }
 
 /// Consensus parameters.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ConsensusParams {
-    /// The target block time is used to pause briefly after finalizing a block
-    /// before starting the next height, to regulate block production speed.
+    /// Optional target duration of a height.
+    /// When set, if the height is decided before the target duration is elapsed,
+    /// then block finalization is held until the target duration is reached. Does
+    /// not apply to nodes that are catching up and to heights decided via the
+    /// sync protocol. In these cases, finalization comes just after decision.
     ///
-    /// If set to None, the block time control mechanism is disabled.
+    /// `None` disables block time control. A target below the millisecond a header
+    /// timestamp can express is normalised to `None`, so that "disabled" has a
+    /// single representation.
     target_block_time: Option<Duration>,
 
     /// Timeouts for consensus steps.
@@ -124,6 +135,12 @@ impl ConsensusParams {
             );
         }
 
+        // A target the header cannot express has no schedule and paces nothing, which is what
+        // `None` already means; collapse the two so "disabled" has a single representation.
+        if self.target_block_time.is_some_and(|t| t.as_millis() == 0) {
+            self.target_block_time = None;
+        }
+
         adjust(
             "timeout_propose",
             &mut self.timeouts.propose,
@@ -159,6 +176,12 @@ impl ConsensusParams {
             "precommit_delta",
             &mut self.timeouts.precommit_delta,
             &bounds::timeout_delta,
+        );
+
+        adjust(
+            "max_timeout",
+            &mut self.timeouts.max_timeout,
+            &bounds::timeout_max,
         );
     }
 }
@@ -238,6 +261,22 @@ mod tests {
     }
 
     #[test]
+    fn a_sub_millisecond_target_block_time_is_normalised_to_none() {
+        // Such a target has no schedule and paces nothing, which is what `None` already means.
+        for target in [Duration::ZERO, Duration::from_micros(500)] {
+            let params = ConsensusParams::new(Some(target), LinearTimeouts::default());
+
+            assert_eq!(params.target_block_time(), None, "{target:?}");
+        }
+
+        // A target the header can express is kept.
+        let params =
+            ConsensusParams::new(Some(Duration::from_millis(1)), LinearTimeouts::default());
+
+        assert_eq!(params.target_block_time(), Some(Duration::from_millis(1)));
+    }
+
+    #[test]
     fn test_bounds_enforcement_timeouts_below_minimum() {
         // All timeouts below minimum (1s) should be reset to defaults
         let params = ConsensusParams::new(
@@ -304,6 +343,36 @@ mod tests {
     }
 
     #[test]
+    fn test_bounds_enforcement_max_timeout() {
+        let below = ConsensusParams::new(
+            None,
+            LinearTimeouts {
+                max_timeout: Duration::from_secs(1),
+                ..LinearTimeouts::default()
+            },
+        );
+        assert_eq!(below.timeouts().max_timeout, bounds::timeout_max.default);
+
+        let above = ConsensusParams::new(
+            None,
+            LinearTimeouts {
+                max_timeout: Duration::from_secs(600),
+                ..LinearTimeouts::default()
+            },
+        );
+        assert_eq!(above.timeouts().max_timeout, bounds::timeout_max.default);
+
+        let in_range = ConsensusParams::new(
+            None,
+            LinearTimeouts {
+                max_timeout: Duration::from_secs(90),
+                ..LinearTimeouts::default()
+            },
+        );
+        assert_eq!(in_range.timeouts().max_timeout, Duration::from_secs(90));
+    }
+
+    #[test]
     fn test_bounds_enforcement_target_block_time_out_of_bounds() {
         // Target block time above maximum (1s) should be reset to default (500ms)
         let params = ConsensusParams::new(
@@ -324,26 +393,6 @@ mod tests {
             params.target_block_time(),
             Some(bounds::target_block_time.default)
         );
-    }
-
-    #[test]
-    fn test_bounds_enforcement_target_block_time_at_zero() {
-        // Target block time at 0s is within bounds (0s..=1s)
-        let params = ConsensusParams::new(
-            Some(Duration::ZERO),
-            LinearTimeouts {
-                propose: Duration::from_secs(3),
-                propose_delta: Duration::from_millis(500),
-                prevote: Duration::from_secs(1),
-                prevote_delta: Duration::from_millis(500),
-                precommit: Duration::from_secs(1),
-                precommit_delta: Duration::from_millis(500),
-                rebroadcast: Duration::from_secs(5),
-                ..LinearTimeouts::default()
-            },
-        );
-
-        assert_eq!(params.target_block_time(), Some(Duration::ZERO));
     }
 
     #[test]

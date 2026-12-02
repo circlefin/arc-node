@@ -74,6 +74,7 @@ impl SubcallPrecompile for SubcallTestPrecompile {
             caller: inputs.caller,
             return_memory_offset: 0..0,
             reservoir: 0,
+            charged_new_account_state_gas: false,
         });
 
         Ok(SubcallInitResult {
@@ -215,6 +216,7 @@ impl SubcallPrecompile for FailingCompleteSubcallPrecompile {
                 caller: inputs.caller,
                 return_memory_offset: 0..0,
                 reservoir: 0,
+                charged_new_account_state_gas: false,
             }),
             continuation_data: SubcallContinuationData {
                 state: Box::new(()),
@@ -275,6 +277,7 @@ impl SubcallPrecompile for RejectingCompleteSubcallPrecompile {
                 caller: inputs.caller,
                 return_memory_offset: 0..0,
                 reservoir: 0,
+                charged_new_account_state_gas: false,
             }),
             continuation_data: SubcallContinuationData {
                 state: Box::new(()),

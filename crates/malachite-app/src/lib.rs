@@ -19,6 +19,7 @@
     allow(clippy::arithmetic_side_effects, clippy::cast_possible_truncation)
 )]
 
+mod admission;
 mod app;
 mod block;
 mod config;
@@ -28,9 +29,11 @@ mod handlers;
 mod metrics;
 mod payload;
 mod proposal_parts;
+mod schedule;
 mod state;
 mod stats;
 mod streaming;
+mod telemetry;
 pub mod utils;
 mod validator_proof;
 

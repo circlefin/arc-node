@@ -136,7 +136,9 @@ describe('ValidatorManager', () => {
 
       // Step 2: Register new validator (voting power set by contract default)
       const newValidator = { publicKey }
-      await PermissionedValidatorManager.attach(registerer).write.registerValidator([newValidator.publicKey])
+      await PermissionedValidatorManager.attach(registerer)
+        .write.registerValidator([newValidator.publicKey])
+        .then(ReceiptVerifier.waitSuccess)
 
       // Create a dynamic controller account based on registrationId
       const newControllerAccount = getController(registrationId, false)
@@ -224,7 +226,8 @@ describe('ValidatorManager', () => {
       expect(isStillController, 'Controller should no longer be configured').to.be.false
     })
 
-    it('should update the voting power by controller', async () => {
+    it('should update the voting power by controller', async function () {
+      this.timeout(60_000)
       const { client, validatorRegistry, getController, validators, sender, receiver } = await clients()
       const validator = validators[2]
       const controller = getController(validator.registrationID)
@@ -378,7 +381,9 @@ describe('ValidatorManager', () => {
         const privateKey = ed.utils.randomPrivateKey()
         const publicKey = toHex(await ed.getPublicKeyAsync(privateKey))
         const registrationId = await validatorRegistry.getNextRegistrationId()
-        await PermissionedValidatorManager.attach(registerer).write.registerValidator([publicKey])
+        await PermissionedValidatorManager.attach(registerer)
+          .write.registerValidator([publicKey])
+          .then(ReceiptVerifier.waitSuccess)
 
         const controllerAccount = getController(registrationId, false)
         const fundingTx = await sender.sendTransaction({

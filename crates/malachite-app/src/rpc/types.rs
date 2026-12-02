@@ -29,7 +29,9 @@ use tracing::error;
 
 use arc_consensus_types::{
     commit_http::HttpCommitCertificate,
-    evidence::{DoubleProposal, DoubleVote, StoredMisbehaviorEvidence, ValidatorEvidence},
+    evidence::{
+        key_derives, DoubleProposal, DoubleVote, StoredMisbehaviorEvidence, ValidatorEvidence,
+    },
     signing::PublicKey,
     Address, ArcContext, BlockHash, Height, Validator, ValidatorSet, Value, ValueId,
 };
@@ -42,16 +44,16 @@ use malachitebft_app_channel::ConsensusRequest;
 use malachitebft_app_channel::ConsensusRequestError;
 use malachitebft_app_channel::NetworkRequest;
 use malachitebft_core_state_machine::state::{RoundValue, State as MState};
-use malachitebft_core_types::{NilOrVal, VoteType};
+use malachitebft_core_types::{NilOrVal, SignedProposal, SignedVote, VoteType};
 use malachitebft_network::PersistentPeerError;
 
 use crate::metrics::AppMetrics;
 use crate::request::{AppRequestError, CommitCertificateInfo, Status, TxAppReq};
 use crate::utils::sync_state::SyncState;
-use alloy_rpc_types_engine::ExecutionPayloadV3;
 
 use arc_consensus_db::invalid_payloads::{InvalidPayload, StoredInvalidPayloads};
 use arc_consensus_db::RangeFailureReason;
+use arc_consensus_types::payload::ArcPayload;
 use arc_consensus_types::proposal_monitor::ProposalMonitor;
 
 pub(crate) type TxConsensusReq = Sender<ConsensusRequest<ArcContext>>;
@@ -152,34 +154,34 @@ pub(crate) struct RpcVersion {
 
 #[derive(Serialize)]
 pub(crate) struct RpcNetworkStateDump {
-    local_node: RpcLocalNodeInfo,
-    peers: Vec<RpcPeerInfo>,
-    persistent_peer_ids: Vec<PeerId>,
-    persistent_peer_addrs: Vec<Multiaddr>,
-    validator_set: RpcNwValidatorSet,
+    pub(crate) local_node: RpcLocalNodeInfo,
+    pub(crate) peers: Vec<RpcPeerInfo>,
+    pub(crate) persistent_peer_ids: Vec<PeerId>,
+    pub(crate) persistent_peer_addrs: Vec<Multiaddr>,
+    pub(crate) validator_set: RpcNwValidatorSet,
 }
 
 #[derive(Serialize)]
-struct RpcLocalNodeInfo {
-    moniker: String,
-    peer_id: PeerId,
-    listen_addr: Multiaddr,
-    consensus_address: Option<String>,
-    is_validator: bool,
-    persistent_peers_only: bool,
-    subscribed_topics: Vec<String>,
+pub(crate) struct RpcLocalNodeInfo {
+    pub(crate) moniker: String,
+    pub(crate) peer_id: PeerId,
+    pub(crate) listen_addr: Multiaddr,
+    pub(crate) consensus_address: Option<String>,
+    pub(crate) is_validator: bool,
+    pub(crate) persistent_peers_only: bool,
+    pub(crate) subscribed_topics: Vec<String>,
 }
 
 #[derive(Serialize)]
-struct RpcPeerInfo {
-    peer_id: PeerId,
-    p2p_address: Multiaddr,
-    consensus_address: Option<String>,
-    moniker: String,
-    peer_type: String,
-    connection_direction: Option<String>,
-    score: f64,
-    topics: Vec<String>,
+pub(crate) struct RpcPeerInfo {
+    pub(crate) peer_id: PeerId,
+    pub(crate) p2p_address: Multiaddr,
+    pub(crate) consensus_address: Option<String>,
+    pub(crate) moniker: String,
+    pub(crate) peer_type: String,
+    pub(crate) connection_direction: Option<String>,
+    pub(crate) score: f64,
+    pub(crate) topics: Vec<String>,
 }
 
 impl From<NetworkStateDump> for RpcNetworkStateDump {
@@ -241,15 +243,15 @@ impl From<NetworkStateDump> for RpcNetworkStateDump {
 
 #[derive(Serialize)]
 pub(crate) struct RpcNwValidatorSet {
-    total_voting_power: u64,
-    count: usize,
-    validators: Vec<RpcNwValidatorInfo>,
+    pub(crate) total_voting_power: u64,
+    pub(crate) count: usize,
+    pub(crate) validators: Vec<RpcNwValidatorInfo>,
 }
 
 #[derive(Serialize)]
 pub(crate) struct RpcNwValidatorInfo {
-    address: String,
-    voting_power: u64,
+    pub(crate) address: String,
+    pub(crate) voting_power: u64,
 }
 
 pub(crate) fn build_network_validator_set(vs: &[(String, u64)]) -> RpcNwValidatorSet {
@@ -333,19 +335,20 @@ impl From<ProposalMonitor> for RpcProposalMonitorData {
 
 #[derive(Serialize)]
 pub(crate) struct RpcAppStatus {
-    height: u64,
-    round: i64,
-    address: Address,
-    public_key: String,
-    proposer: Address,
-    height_start_time: DateTime<Utc>,
-    prev_payload_hash: Option<BlockHash>,
-    db_latest_height: u64,
-    db_earliest_height: u64,
-    undecided_blocks_count: usize,
-    pending_proposal_parts: Vec<RpcPendingProposalParts>,
-    validator_set: RpcValidatorSet,
-    sync_state: SyncState,
+    pub(crate) height: u64,
+    pub(crate) round: i64,
+    pub(crate) address: Address,
+    pub(crate) public_key: String,
+    pub(crate) proposer: Address,
+    pub(crate) height_start_time: DateTime<Utc>,
+    pub(crate) prev_payload_hash: Option<BlockHash>,
+    pub(crate) db_latest_height: u64,
+    pub(crate) db_earliest_height: u64,
+    pub(crate) history_min_height: u64,
+    pub(crate) undecided_blocks_count: usize,
+    pub(crate) pending_proposal_parts: Vec<RpcPendingProposalParts>,
+    pub(crate) validator_set: RpcValidatorSet,
+    pub(crate) sync_state: SyncState,
 }
 
 impl From<Status> for RpcAppStatus {
@@ -360,6 +363,7 @@ impl From<Status> for RpcAppStatus {
             prev_payload_hash: status.prev_payload_hash,
             db_latest_height: status.db_latest_height.as_u64(),
             db_earliest_height: status.db_earliest_height.as_u64(),
+            history_min_height: status.history_min_height.as_u64(),
             validator_set: RpcValidatorSet::from(&status.validator_set),
             undecided_blocks_count: status.undecided_blocks_count,
             pending_proposal_parts: status
@@ -376,9 +380,9 @@ impl From<Status> for RpcAppStatus {
 }
 
 #[derive(Serialize)]
-struct RpcPendingProposalParts {
-    height: u64,
-    count: usize,
+pub(crate) struct RpcPendingProposalParts {
+    pub(crate) height: u64,
+    pub(crate) count: usize,
 }
 
 #[derive(Serialize)]
@@ -419,18 +423,18 @@ pub(crate) struct RpcConsensusStateDump {
 }
 
 #[derive(Serialize)]
-struct RpcValidatorSet {
-    total_voting_power: u64,
-    count: usize,
-    validators: Vec<RpcValidator>,
+pub(crate) struct RpcValidatorSet {
+    pub(crate) total_voting_power: u64,
+    pub(crate) count: usize,
+    pub(crate) validators: Vec<RpcValidator>,
 }
 
 #[derive(Serialize)]
-struct RpcValidator {
-    address: Address,
-    voting_power: u64,
-    public_key: PublicKey,
-    public_key_hex: String,
+pub(crate) struct RpcValidator {
+    pub(crate) address: Address,
+    pub(crate) voting_power: u64,
+    pub(crate) public_key: PublicKey,
+    pub(crate) public_key_hex: String,
 }
 
 #[derive(Serialize)]
@@ -662,15 +666,33 @@ impl From<ConsensusRequestError> for RequestError {
 /// Why a range query could not be served, as rendered on the wire.
 ///
 /// `OverLimit` is RPC-layer policy (the request never reaches the store); the
-/// other four map one-to-one from the store's [`RangeFailureReason`].
+/// other five map one-to-one from the store's [`RangeFailureReason`].
 #[derive(Serialize, Copy, Clone)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum RpcRangeReason {
     AboveCurrentHead,
     Pruned,
+    BelowHistoryFloor,
     NotRecorded,
     Internal,
     OverLimit,
+}
+
+impl RpcRangeReason {
+    /// HTTP status for this range failure.
+    ///
+    /// `AboveCurrentHead` is transient: the client should retry once the node
+    /// has the missing heights. `Internal` is a server fault. The rest are
+    /// permanent for this request (wrong range, pruned, never recorded).
+    pub(crate) fn status_code(self) -> StatusCode {
+        match self {
+            Self::AboveCurrentHead => StatusCode::SERVICE_UNAVAILABLE,
+            Self::Internal => StatusCode::INTERNAL_SERVER_ERROR,
+            Self::Pruned | Self::BelowHistoryFloor | Self::NotRecorded | Self::OverLimit => {
+                StatusCode::BAD_REQUEST
+            }
+        }
+    }
 }
 
 impl From<RangeFailureReason> for RpcRangeReason {
@@ -678,6 +700,7 @@ impl From<RangeFailureReason> for RpcRangeReason {
         match reason {
             RangeFailureReason::AboveCurrentHead => Self::AboveCurrentHead,
             RangeFailureReason::Pruned => Self::Pruned,
+            RangeFailureReason::BelowHistoryFloor => Self::BelowHistoryFloor,
             RangeFailureReason::NotRecorded => Self::NotRecorded,
             RangeFailureReason::Internal => Self::Internal,
         }
@@ -692,10 +715,11 @@ struct RequestedRange {
     to: u64,
 }
 
-/// Structured `400` body for a range query that cannot be fully served.
+/// Structured body for a range query that cannot be fully served.
 ///
 /// Uniform across all four endpoints so the polling client handles failures
-/// identically and retries only `failed_heights`.
+/// identically and retries only `failed_heights`. HTTP status depends on
+/// [`RpcRangeReason::status_code`].
 #[derive(Serialize)]
 pub(crate) struct RangeError {
     error: &'static str,
@@ -705,7 +729,7 @@ pub(crate) struct RangeError {
     reason: RpcRangeReason,
 }
 
-/// Build the structured `400` for an unavailable or over-limit range.
+/// Build the structured error for an unavailable or over-limit range.
 ///
 /// `failed_heights` is empty for `over_limit` (the range is never evaluated).
 pub(crate) fn range_error(
@@ -715,7 +739,7 @@ pub(crate) fn range_error(
     failed_heights: Vec<Height>,
 ) -> (StatusCode, Json<RangeError>) {
     (
-        StatusCode::BAD_REQUEST,
+        reason.status_code(),
         Json(RangeError {
             error: "partial range unavailable",
             requested: RequestedRange { from, to },
@@ -756,6 +780,14 @@ pub(crate) fn persistent_peer_error_to_response(
             StatusCode::NOT_FOUND,
             Json(json!({"error": "Persistent peer not found"})),
         ),
+        err @ PersistentPeerError::PeerIdRequired(_) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": err.to_string()})),
+        ),
+        err @ PersistentPeerError::AmbiguousTransportAddress(_) => (
+            StatusCode::CONFLICT,
+            Json(json!({"error": err.to_string()})),
+        ),
         PersistentPeerError::NetworkStopped => (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(json!({"error": "Network not started"})),
@@ -767,8 +799,22 @@ pub(crate) fn persistent_peer_error_to_response(
                 Json(json!({"error": "Internal error"})),
             )
         }
+        err => {
+            error!(%err, "Persistent peer operation failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"error": "Internal error"})),
+            )
+        }
     }
 }
+
+/// Version of the V2 evidence envelope itself, independent of the API version.
+const EVIDENCE_FORMAT_VERSION: u32 = 2;
+
+/// Identifies how `sign_bytes` was produced, so a verifier can pin the encoding
+/// it reimplements. Matches the SSZ schema under `crates/types/src/ssz/v1`.
+const SIGN_BYTES_FORMAT: &str = "ssz/v1";
 
 #[derive(Serialize)]
 pub(crate) struct RpcMisbehaviorEvidence {
@@ -862,6 +908,216 @@ impl From<DoubleProposal> for RpcDoubleProposal {
     }
 }
 
+/// Step of the consensus round a vote belongs to.
+///
+/// A documented wire enum rather than a `Debug` rendering of the internal type, so
+/// the string is a contract that does not move with a refactor.
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+enum RpcVoteType {
+    Prevote,
+    Precommit,
+}
+
+impl From<VoteType> for RpcVoteType {
+    fn from(typ: VoteType) -> Self {
+        match typ {
+            VoteType::Prevote => Self::Prevote,
+            VoteType::Precommit => Self::Precommit,
+        }
+    }
+}
+
+/// Self-contained misbehavior evidence for one height.
+///
+/// Each signed message carries the exact bytes its signature covers plus the key
+/// that signed them, so a consumer can verify the pair without database access.
+#[derive(Serialize)]
+pub(crate) struct RpcMisbehaviorEvidenceV2 {
+    evidence_format_version: u32,
+    sign_bytes_format: &'static str,
+    height: u64,
+    validators: Vec<RpcValidatorEvidenceV2>,
+}
+
+#[derive(Serialize)]
+struct RpcValidatorEvidenceV2 {
+    address: Address,
+    double_votes: Vec<RpcDoubleVoteV2>,
+    double_proposals: Vec<RpcDoubleProposalV2>,
+}
+
+#[derive(Serialize)]
+struct RpcDoubleVoteV2 {
+    first: RpcSignedVote,
+    second: RpcSignedVote,
+}
+
+#[derive(Serialize)]
+struct RpcDoubleProposalV2 {
+    first: RpcSignedProposal,
+    second: RpcSignedProposal,
+}
+
+/// Fields shared by every signed message: what was signed, and by whom.
+#[serde_as]
+#[derive(Serialize)]
+struct RpcSignedEnvelope {
+    /// Exact bytes the Ed25519 signature covers, per `sign_bytes_format`.
+    #[serde_as(as = "Base64")]
+    sign_bytes: Vec<u8>,
+    #[serde_as(as = "Base64")]
+    signature: Vec<u8>,
+    /// `None` on records stored before the signer key was recorded.
+    public_key: Option<String>,
+    /// Whether `public_key` is present and derives `validator_address`.
+    verifiable: bool,
+    validator_address: Address,
+}
+
+impl RpcSignedEnvelope {
+    fn new(
+        sign_bytes: Vec<u8>,
+        signature: Vec<u8>,
+        validator_address: Address,
+        public_key: Option<PublicKey>,
+    ) -> Self {
+        Self {
+            sign_bytes,
+            signature,
+            public_key: public_key.map(|key| format!("0x{}", hex::encode(key.as_bytes()))),
+            verifiable: public_key.is_some_and(|key| key_derives(&key, &validator_address)),
+            validator_address,
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct RpcSignedVote {
+    #[serde(flatten)]
+    envelope: RpcSignedEnvelope,
+    height: u64,
+    round: i64,
+    vote_type: RpcVoteType,
+    /// `None` for a nil vote.
+    value_id: Option<ValueId>,
+}
+
+#[derive(Serialize)]
+struct RpcSignedProposal {
+    #[serde(flatten)]
+    envelope: RpcSignedEnvelope,
+    height: u64,
+    round: i64,
+    /// Round of the proof-of-lock this proposal carries. Serialized as `null`
+    /// when nil rather than skipped, so the key is always present.
+    pol_round: Option<u32>,
+    value_id: ValueId,
+}
+
+impl From<StoredMisbehaviorEvidence> for RpcMisbehaviorEvidenceV2 {
+    fn from(evidence: StoredMisbehaviorEvidence) -> Self {
+        Self {
+            evidence_format_version: EVIDENCE_FORMAT_VERSION,
+            sign_bytes_format: SIGN_BYTES_FORMAT,
+            height: evidence.height.as_u64(),
+            validators: evidence
+                .validators
+                .into_iter()
+                .map(RpcValidatorEvidenceV2::from)
+                .collect(),
+        }
+    }
+}
+
+impl From<ValidatorEvidence> for RpcValidatorEvidenceV2 {
+    fn from(e: ValidatorEvidence) -> Self {
+        let key = e.public_key;
+
+        let vote = |signed: SignedVote<ArcContext>| RpcSignedVote {
+            envelope: RpcSignedEnvelope::new(
+                signed.message.to_sign_bytes().to_vec(),
+                signed.signature.to_bytes().to_vec(),
+                signed.message.validator_address,
+                key,
+            ),
+            height: signed.message.height.as_u64(),
+            round: signed.message.round.as_i64(),
+            vote_type: signed.message.typ.into(),
+            value_id: match signed.message.value {
+                NilOrVal::Nil => None,
+                NilOrVal::Val(id) => Some(id),
+            },
+        };
+
+        let proposal = |signed: SignedProposal<ArcContext>| RpcSignedProposal {
+            envelope: RpcSignedEnvelope::new(
+                signed.message.to_sign_bytes().to_vec(),
+                signed.signature.to_bytes().to_vec(),
+                signed.message.validator_address,
+                key,
+            ),
+            height: signed.message.height.as_u64(),
+            round: signed.message.round.as_i64(),
+            pol_round: signed.message.pol_round.as_u32(),
+            value_id: signed.message.value.id(),
+        };
+
+        RpcValidatorEvidenceV2 {
+            address: e.address,
+            double_votes: e
+                .double_votes
+                .into_iter()
+                .map(|dv| RpcDoubleVoteV2 {
+                    first: vote(dv.first),
+                    second: vote(dv.second),
+                })
+                .collect(),
+            double_proposals: e
+                .double_proposals
+                .into_iter()
+                .map(|dp| RpcDoubleProposalV2 {
+                    first: proposal(dp.first),
+                    second: proposal(dp.second),
+                })
+                .collect(),
+        }
+    }
+}
+
+/// Where a range query stopped, so a caller can resume from it.
+#[derive(Serialize)]
+pub(crate) struct RpcRangeCursor {
+    height: u64,
+}
+
+/// The body every range query returns: the per-height records it covered, and
+/// where to resume.
+///
+/// `next` is absent once the range is exhausted; otherwise it names the first
+/// height the page did not cover. Only endpoints that bound their response by
+/// size can leave a range unexhausted.
+#[derive(Serialize)]
+pub(crate) struct RpcRangePage<T> {
+    items: Vec<T>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    next: Option<RpcRangeCursor>,
+}
+
+impl<T> RpcRangePage<T> {
+    pub(crate) fn new<S>(items: impl IntoIterator<Item = S>, next: Option<Height>) -> Self
+    where
+        T: From<S>,
+    {
+        Self {
+            items: items.into_iter().map(T::from).collect(),
+            next: next.map(|height| RpcRangeCursor {
+                height: height.as_u64(),
+            }),
+        }
+    }
+}
+
 #[derive(Serialize)]
 pub(crate) struct RpcInvalidPayloads {
     height: u64,
@@ -873,7 +1129,7 @@ struct RpcInvalidPayload {
     height: u64,
     round: i64,
     proposer_address: Address,
-    payload: Option<ExecutionPayloadV3>,
+    payload: Option<ArcPayload>,
     reason: String,
 }
 
@@ -936,6 +1192,7 @@ mod tests_rendering {
             prev_payload_hash: None,
             db_latest_height: Height::default(),
             db_earliest_height: Height::default(),
+            history_min_height: Height::default(),
             undecided_blocks_count: 0,
             pending_proposal_parts: Vec::new(),
             validator_set: ValidatorSet::default(),
@@ -1082,6 +1339,7 @@ mod tests_misbehavior_evidence {
             address,
             double_votes: vec![double_vote],
             double_proposals: vec![],
+            public_key: None,
         };
 
         let evidence = StoredMisbehaviorEvidence {
@@ -1127,6 +1385,7 @@ mod tests_misbehavior_evidence {
             address,
             double_votes: vec![double_vote],
             double_proposals: vec![],
+            public_key: None,
         };
 
         let evidence = StoredMisbehaviorEvidence {
@@ -1162,6 +1421,7 @@ mod tests_misbehavior_evidence {
             address,
             double_votes: vec![],
             double_proposals: vec![double_proposal],
+            public_key: None,
         };
 
         let evidence = StoredMisbehaviorEvidence {
@@ -1208,6 +1468,7 @@ mod tests_misbehavior_evidence {
             address: addr1,
             double_votes: vec![double_vote],
             double_proposals: vec![],
+            public_key: None,
         };
 
         // Second validator with proposal equivocation
@@ -1226,6 +1487,7 @@ mod tests_misbehavior_evidence {
             address: addr2,
             double_votes: vec![],
             double_proposals: vec![double_proposal],
+            public_key: None,
         };
 
         let evidence = StoredMisbehaviorEvidence {
@@ -1247,6 +1509,527 @@ mod tests_misbehavior_evidence {
         assert_eq!(rpc.validators[1].address, addr2);
         assert!(rpc.validators[1].double_votes.is_empty());
         assert_eq!(rpc.validators[1].double_proposals.len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod tests_misbehavior_evidence_v2 {
+    use super::*;
+    use arc_consensus_types::signing::PrivateKey;
+    use arc_consensus_types::{Address, Height, Proposal, Round, Value, Vote};
+    use arc_signer::local::LocalSigningProvider;
+    use base64::Engine;
+    use malachitebft_core_types::{NilOrVal, SignedMessage};
+
+    fn signer() -> LocalSigningProvider {
+        LocalSigningProvider::new(PrivateKey::from([0x21; 32]))
+    }
+
+    /// Two conflicting precommits and two conflicting proposals, all genuinely
+    /// signed by `signer`, from the validator that signed them.
+    fn signed_evidence(pol_round: Round, vote_value: NilOrVal<ValueId>) -> ValidatorEvidence {
+        let signer = signer();
+        let key = signer.public_key();
+        let address = Address::from_public_key(&key);
+        let height = Height::new(42);
+        let round = Round::new(3);
+
+        let vote = |value: NilOrVal<ValueId>| {
+            let vote = Vote::new_precommit(height, round, value, address);
+            let signature = signer.sign(&vote.to_sign_bytes());
+            SignedMessage::new(vote, signature)
+        };
+
+        let proposal = |byte: u8| {
+            let proposal = Proposal::new(
+                height,
+                round,
+                Value::new(BlockHash::repeat_byte(byte)),
+                pol_round,
+                address,
+            );
+            let signature = signer.sign(&proposal.to_sign_bytes());
+            SignedProposal::new(proposal, signature)
+        };
+
+        ValidatorEvidence {
+            address,
+            double_votes: vec![DoubleVote {
+                first: vote(vote_value),
+                second: vote(NilOrVal::Val(ValueId::new(BlockHash::repeat_byte(0x22)))),
+            }],
+            double_proposals: vec![DoubleProposal {
+                first: proposal(0x33),
+                second: proposal(0x44),
+            }],
+            public_key: Some(key),
+        }
+    }
+
+    fn response_json(validators: Vec<ValidatorEvidence>) -> serde_json::Value {
+        let evidence = StoredMisbehaviorEvidence {
+            height: Height::new(42),
+            validators,
+        };
+        serde_json::to_value(RpcMisbehaviorEvidenceV2::from(evidence)).unwrap()
+    }
+
+    fn json_public_key(message: &serde_json::Value) -> PublicKey {
+        let key_hex = message["public_key"].as_str().unwrap();
+        let key_bytes: [u8; 32] = hex::decode(key_hex.trim_start_matches("0x"))
+            .unwrap()
+            .try_into()
+            .unwrap();
+        PublicKey::from_bytes(key_bytes).unwrap()
+    }
+
+    /// Verify one message purely from its JSON, the way an external consumer would.
+    fn verify_from_json(message: &serde_json::Value) -> bool {
+        let sign_bytes = base64::engine::general_purpose::STANDARD
+            .decode(message["sign_bytes"].as_str().unwrap())
+            .unwrap();
+        let signature_bytes: [u8; 64] = base64::engine::general_purpose::STANDARD
+            .decode(message["signature"].as_str().unwrap())
+            .unwrap()
+            .try_into()
+            .unwrap();
+
+        let key = json_public_key(message);
+        let signature = arc_consensus_types::signing::Signature::from_bytes(signature_bytes);
+
+        signer().verify(&sign_bytes, &signature, &key)
+    }
+
+    fn all_messages(json: &serde_json::Value) -> Vec<serde_json::Value> {
+        let validator = &json["validators"][0];
+        let mut out = Vec::new();
+        for pair in ["double_votes", "double_proposals"] {
+            for entry in validator[pair].as_array().unwrap() {
+                out.push(entry["first"].clone());
+                out.push(entry["second"].clone());
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn every_signature_in_a_pair_verifies_from_the_response_alone() {
+        let json = response_json(vec![signed_evidence(
+            Round::new(1),
+            NilOrVal::Val(ValueId::new(BlockHash::repeat_byte(0x11))),
+        )]);
+
+        let messages = all_messages(&json);
+        assert_eq!(messages.len(), 4, "both messages of both pairs are emitted");
+
+        for message in &messages {
+            assert!(
+                verify_from_json(message),
+                "message must verify from JSON alone: {message}"
+            );
+            assert_eq!(message["verifiable"], serde_json::json!(true));
+        }
+    }
+
+    #[test]
+    fn flipping_a_sign_bytes_byte_fails_verification() {
+        let json = response_json(vec![signed_evidence(
+            Round::new(1),
+            NilOrVal::Val(ValueId::new(BlockHash::repeat_byte(0x11))),
+        )]);
+
+        let mut message = all_messages(&json).remove(0);
+        let mut bytes = base64::engine::general_purpose::STANDARD
+            .decode(message["sign_bytes"].as_str().unwrap())
+            .unwrap();
+        bytes[0] ^= 0x01;
+        message["sign_bytes"] =
+            serde_json::json!(base64::engine::general_purpose::STANDARD.encode(&bytes));
+
+        assert!(!verify_from_json(&message));
+    }
+
+    #[test]
+    fn pol_round_is_emitted_for_both_nil_and_a_concrete_round() {
+        let nil = response_json(vec![signed_evidence(Round::Nil, NilOrVal::Nil)]);
+        let proposal = &nil["validators"][0]["double_proposals"][0]["first"];
+        assert!(
+            proposal.get("pol_round").is_some(),
+            "pol_round must be present even when nil"
+        );
+        assert_eq!(proposal["pol_round"], serde_json::Value::Null);
+
+        let some = response_json(vec![signed_evidence(
+            Round::new(2),
+            NilOrVal::Val(ValueId::new(BlockHash::repeat_byte(0x11))),
+        )]);
+        assert_eq!(
+            some["validators"][0]["double_proposals"][0]["first"]["pol_round"],
+            serde_json::json!(2)
+        );
+    }
+
+    #[test]
+    fn nil_prevote_reports_a_null_value_id() {
+        let json = response_json(vec![signed_evidence(Round::new(1), NilOrVal::Nil)]);
+        let vote = &json["validators"][0]["double_votes"][0]["first"];
+        assert_eq!(vote["value_id"], serde_json::Value::Null);
+        assert!(verify_from_json(vote));
+    }
+
+    #[test]
+    fn vote_type_is_a_documented_string_not_a_debug_rendering() {
+        let json = response_json(vec![signed_evidence(
+            Round::new(1),
+            NilOrVal::Val(ValueId::new(BlockHash::repeat_byte(0x11))),
+        )]);
+        assert_eq!(
+            json["validators"][0]["double_votes"][0]["first"]["vote_type"],
+            serde_json::json!("precommit")
+        );
+    }
+
+    #[test]
+    fn every_message_carries_its_own_height_round_and_address() {
+        let json = response_json(vec![signed_evidence(
+            Round::new(1),
+            NilOrVal::Val(ValueId::new(BlockHash::repeat_byte(0x11))),
+        )]);
+
+        // The equivocation predicate is only checkable if the second message
+        // reports its own height and round rather than inheriting the first's.
+        for message in all_messages(&json) {
+            assert_eq!(message["height"], serde_json::json!(42));
+            assert_eq!(message["round"], serde_json::json!(3));
+            assert!(message["validator_address"].is_string());
+        }
+    }
+
+    #[test]
+    fn envelope_carries_the_format_versions() {
+        let json = response_json(vec![signed_evidence(
+            Round::new(1),
+            NilOrVal::Val(ValueId::new(BlockHash::repeat_byte(0x11))),
+        )]);
+
+        assert_eq!(json["evidence_format_version"], serde_json::json!(2));
+        assert_eq!(json["sign_bytes_format"], serde_json::json!("ssz/v1"));
+
+        let mut keys: Vec<_> = json.as_object().unwrap().keys().cloned().collect();
+        keys.sort();
+        assert_eq!(
+            keys,
+            [
+                "evidence_format_version",
+                "height",
+                "sign_bytes_format",
+                "validators"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_record_without_a_key_is_reported_unverifiable() {
+        let mut evidence = signed_evidence(
+            Round::new(1),
+            NilOrVal::Val(ValueId::new(BlockHash::repeat_byte(0x11))),
+        );
+        evidence.public_key = None;
+
+        let json = response_json(vec![evidence]);
+        for message in all_messages(&json) {
+            assert_eq!(message["public_key"], serde_json::Value::Null);
+            assert_eq!(message["verifiable"], serde_json::json!(false));
+        }
+    }
+
+    #[test]
+    fn verifiable_follows_each_messages_own_signed_address() {
+        let mut evidence = signed_evidence(
+            Round::new(1),
+            NilOrVal::Val(ValueId::new(BlockHash::repeat_byte(0x11))),
+        );
+
+        // Rewrite the second vote's signed address so it no longer matches the
+        // stored key, while the parent record still does. The flag sits beside the
+        // per-message address, so it has to follow that address and not the parent.
+        let stranger = Address::new([0x5a; 20]);
+        evidence.double_votes[0].second.message.validator_address = stranger;
+
+        let json = response_json(vec![evidence]);
+        let pair = &json["validators"][0]["double_votes"][0];
+
+        assert_eq!(pair["first"]["verifiable"], serde_json::json!(true));
+        assert_eq!(pair["second"]["verifiable"], serde_json::json!(false));
+        assert_eq!(
+            pair["second"]["validator_address"],
+            serde_json::to_value(stranger).unwrap()
+        );
+    }
+
+    #[test]
+    fn a_key_that_does_not_derive_the_address_is_reported_unverifiable() {
+        let mut evidence = signed_evidence(
+            Round::new(1),
+            NilOrVal::Val(ValueId::new(BlockHash::repeat_byte(0x11))),
+        );
+        // Key present but belonging to someone else: must not be taken on trust.
+        evidence.public_key = Some(PrivateKey::from([0x99; 32]).public_key());
+
+        let json = response_json(vec![evidence]);
+        for message in all_messages(&json) {
+            assert_eq!(message["verifiable"], serde_json::json!(false));
+        }
+    }
+
+    /// Golden payload for V1. V1 is a shipped contract, so this pins the whole
+    /// document, not just its field names: a change to signature encoding, address
+    /// rendering, or a number becoming a string has to fail here.
+    ///
+    /// `signed_evidence` is deterministic (fixed key, height, round and value
+    /// bytes), so the literal below is stable.
+    #[test]
+    fn v1_payload_is_unchanged_by_the_v2_work() {
+        let evidence = StoredMisbehaviorEvidence {
+            height: Height::new(42),
+            validators: vec![signed_evidence(
+                Round::new(1),
+                NilOrVal::Val(ValueId::new(BlockHash::repeat_byte(0x11))),
+            )],
+        };
+
+        let json = serde_json::to_value(RpcMisbehaviorEvidence::from(evidence)).unwrap();
+
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "height": 42,
+                "validators": [{
+                    "address": "0x1226988ab93582764d7573cf21b72e1d8f05211f",
+                    "double_votes": [{
+                        "height": 42,
+                        "round": 3,
+                        "vote_type": "Precommit",
+                        "first_signature": "W1XSb76aQpctcTYOI1J0dHURQubLw5JYjJiI31GJ3FR3pOKZrJ4E/Ui6wQ0kFA07Gv68vITxvciAENVO1JEnCQ==",
+                        "second_signature": "e/NVNIc6Cv9wptab82fPIhxSqr31jFYk/q/HSnuirAJ06qYzj1Iib4+MGA+62UlqVyvcHKPfr23/3MIP45DGDQ==",
+                        "first_value_id": "0x1111111111111111111111111111111111111111111111111111111111111111",
+                        "second_value_id": "0x2222222222222222222222222222222222222222222222222222222222222222",
+                    }],
+                    "double_proposals": [{
+                        "height": 42,
+                        "round": 3,
+                        "first_signature": "Bg5h+0WtsBueckh3rashtD7Vyzahp7PnR2xPNaVg1Db/1HbTMcaJV42IuBM6ZwiPhkkYO0hfpRdr975vaLzjAQ==",
+                        "second_signature": "adHugnDb0aHwgmx3PpkzhJfSs1qJLG0BGMGOWh/pnyrQhDzM/1WSI6kHjo+0TuXXpZ6cICGfLxeEyDnFrWtMAA==",
+                        "first_value_id": "0x3333333333333333333333333333333333333333333333333333333333333333",
+                        "second_value_id": "0x4444444444444444444444444444444444444444444444444444444444444444",
+                    }],
+                }],
+            }),
+        );
+    }
+
+    /// The JSON `height` / `round` / `vote_type` / `value_id` fields are unsigned
+    /// copies of what `sign_bytes` encodes. This pins that following the documented
+    /// recipe — decode `sign_bytes` and judge the predicate there — rejects a pair
+    /// whose JSON was re-labelled to look like a conflict.
+    #[test]
+    fn rewritten_json_fields_do_not_make_a_conflict() {
+        use arc_consensus_types::Vote;
+
+        let signer = signer();
+        let key = signer.public_key();
+        let address = Address::from_public_key(&key);
+        let round = Round::new(3);
+
+        // Two honest precommits at DIFFERENT heights: not an equivocation.
+        let signed = |height: Height, byte: u8| {
+            let vote = Vote::new_precommit(
+                height,
+                round,
+                NilOrVal::Val(ValueId::new(BlockHash::repeat_byte(byte))),
+                address,
+            );
+            let signature = signer.sign(&vote.to_sign_bytes());
+            SignedMessage::new(vote, signature)
+        };
+
+        let evidence = ValidatorEvidence {
+            address,
+            double_votes: vec![DoubleVote {
+                first: signed(Height::new(42), 0x11),
+                second: signed(Height::new(43), 0x22),
+            }],
+            double_proposals: vec![],
+            public_key: Some(key),
+        };
+
+        let mut json = response_json(vec![evidence]);
+        let pair = &mut json["validators"][0]["double_votes"][0];
+
+        // A serving node re-labels the second message's JSON height to match
+        // the first, leaving sign_bytes untouched.
+        pair["second"]["height"] = serde_json::json!(42);
+
+        assert_eq!(pair["first"]["height"], pair["second"]["height"]);
+
+        let messages = [pair["first"].clone(), pair["second"].clone()];
+
+        // Step 3 of the recipe still passes: the signatures were never touched.
+        for message in &messages {
+            assert!(
+                verify_from_json(message),
+                "signatures must still verify over the untouched sign_bytes"
+            );
+        }
+
+        // Step 5 — the predicate on the decoded bytes — rejects it.
+        let decoded = messages.map(|message| {
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(message["sign_bytes"].as_str().unwrap())
+                .unwrap();
+            Vote::from_sign_bytes(&bytes).expect("sign_bytes decode as a Vote")
+        });
+
+        assert_ne!(
+            decoded[0].height, decoded[1].height,
+            "the signed heights differ, so this is not a same-step conflict"
+        );
+        assert_eq!(
+            decoded[1].height,
+            Height::new(43),
+            "the decoded height must be the signed one, not the JSON label"
+        );
+    }
+
+    /// Steps 1–4 of the documented recipe for one vote, from its JSON alone.
+    /// Returns the decoded vote when every step passes.
+    fn checked_vote(message: &serde_json::Value) -> Option<Vote> {
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(message["sign_bytes"].as_str()?)
+            .ok()?;
+        let vote = Vote::from_sign_bytes(&bytes).ok()?;
+        let key_derives_signed_address =
+            Address::from_public_key(&json_public_key(message)) == vote.validator_address;
+
+        (message["verifiable"] == serde_json::json!(true)
+            && verify_from_json(message)
+            && key_derives_signed_address)
+            .then_some(vote)
+    }
+
+    /// Step 5 of the documented recipe, judged on the decoded votes.
+    fn is_equivocation(first: &Vote, second: &Vote) -> bool {
+        first.validator_address == second.validator_address
+            && first.height == second.height
+            && first.round == second.round
+            && first.typ == second.typ
+            && first.value != second.value
+    }
+
+    /// A precommit at height 42, round 3 naming `address`, signed by `signer`, as
+    /// the response renders it.
+    fn precommit_json(
+        signer: &LocalSigningProvider,
+        address: Address,
+        value: u8,
+    ) -> serde_json::Value {
+        let vote = Vote::new_precommit(
+            Height::new(42),
+            Round::new(3),
+            NilOrVal::Val(ValueId::new(BlockHash::repeat_byte(value))),
+            address,
+        );
+        let signature = signer.sign(&vote.to_sign_bytes());
+        let signed = SignedMessage::new(vote, signature);
+        let json = response_json(vec![ValidatorEvidence {
+            address,
+            double_votes: vec![DoubleVote {
+                first: signed.clone(),
+                second: signed,
+            }],
+            double_proposals: vec![],
+            public_key: Some(signer.public_key()),
+        }]);
+        json["validators"][0]["double_votes"][0]["first"].clone()
+    }
+
+    #[test]
+    fn the_documented_recipe_accepts_a_genuine_pair() {
+        let json = response_json(vec![signed_evidence(
+            Round::new(1),
+            NilOrVal::Val(ValueId::new(BlockHash::repeat_byte(0x11))),
+        )]);
+        let pair = &json["validators"][0]["double_votes"][0];
+
+        let first = checked_vote(&pair["first"]).expect("first passes steps 1–4");
+        let second = checked_vote(&pair["second"]).expect("second passes steps 1–4");
+        assert!(is_equivocation(&first, &second));
+    }
+
+    #[test]
+    fn differing_votes_from_two_validators_are_not_an_equivocation() {
+        // Ordinary consensus traffic: two validators precommitting different values
+        // at the same step. Each message checks out on its own.
+        let precommit = |signer: &LocalSigningProvider, value: u8| {
+            let address = Address::from_public_key(&signer.public_key());
+            checked_vote(&precommit_json(signer, address, value)).expect("passes steps 1–4")
+        };
+        let first = precommit(&signer(), 0x11);
+        let second = precommit(
+            &LocalSigningProvider::new(PrivateKey::from([0x42; 32])),
+            0x22,
+        );
+
+        assert_eq!(
+            (&first.height, &first.round, &first.typ),
+            (&second.height, &second.round, &second.typ)
+        );
+        assert_ne!(first.value, second.value);
+        assert!(
+            !is_equivocation(&first, &second),
+            "votes from two validators are not one validator equivocating"
+        );
+    }
+
+    #[test]
+    fn the_key_must_derive_the_signed_address_not_the_json_copy() {
+        let signer = signer();
+        let key = signer.public_key();
+
+        // Signed by this key, but naming another validator inside the signed bytes.
+        let mut message = precommit_json(&signer, Address::new([0x5a; 20]), 0x11);
+
+        // A serving node re-labels the JSON copy to the key's own address and marks
+        // the message verifiable.
+        message["validator_address"] = serde_json::json!(Address::from_public_key(&key));
+        message["verifiable"] = serde_json::json!(true);
+
+        assert!(
+            verify_from_json(&message),
+            "the signature over sign_bytes is untouched"
+        );
+        assert!(
+            checked_vote(&message).is_none(),
+            "step 4 must compare the key against the signed address"
+        );
+    }
+
+    #[test]
+    fn public_key_renders_as_lowercase_0x_hex() {
+        let json = response_json(vec![signed_evidence(
+            Round::new(1),
+            NilOrVal::Val(ValueId::new(BlockHash::repeat_byte(0x11))),
+        )]);
+
+        let rendered = all_messages(&json)[0]["public_key"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(
+            rendered,
+            format!("0x{}", hex::encode(signer().public_key().as_bytes()))
+        );
+        assert_eq!(rendered, rendered.to_lowercase());
     }
 }
 
@@ -1304,5 +2087,178 @@ mod tests_rpc_commit_certificate {
             .collect();
         sig_keys.sort();
         assert_eq!(sig_keys, vec!["address", "signature"]);
+    }
+
+    #[test]
+    fn range_reason_http_status_distinguishes_retryable() {
+        assert_eq!(
+            RpcRangeReason::AboveCurrentHead.status_code(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(
+            RpcRangeReason::Internal.status_code(),
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+        assert_eq!(
+            RpcRangeReason::Pruned.status_code(),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            RpcRangeReason::OverLimit.status_code(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests_rpc_invalid_payload {
+    use super::*;
+    use alloy_rpc_types_engine::{ExecutionPayloadV1, ExecutionPayloadV2, ExecutionPayloadV3};
+    use arc_consensus_types::header::ArcHeaderFieldsV1;
+    use arc_consensus_types::payload::{ArcPayloadV1, EncryptedApsStateRoot};
+    use arc_consensus_types::B256;
+    use arc_shared::assertions::{assert_ok, assert_some};
+    use malachitebft_core_types::Round;
+
+    /// Past 2^53, so the golden pins a value a double-based parser would round. Floors to
+    /// [`inner_payload`]'s execution timestamp.
+    const TIMESTAMP_NANOS: u64 = 1_700_000_123_456_789_012;
+
+    fn inner_payload() -> ExecutionPayloadV3 {
+        ExecutionPayloadV3 {
+            payload_inner: ExecutionPayloadV2 {
+                payload_inner: ExecutionPayloadV1 {
+                    parent_hash: B256::repeat_byte(0x11),
+                    fee_recipient: alloy_primitives::Address::repeat_byte(0x22),
+                    state_root: B256::repeat_byte(0x33),
+                    receipts_root: B256::repeat_byte(0x44),
+                    logs_bloom: Default::default(),
+                    prev_randao: B256::repeat_byte(0x55),
+                    block_number: 9,
+                    gas_limit: 30_000_000,
+                    gas_used: 21_000,
+                    timestamp: 1_700_000_123,
+                    extra_data: Default::default(),
+                    base_fee_per_gas: alloy_primitives::U256::from(7u64),
+                    block_hash: B256::repeat_byte(0x66),
+                    transactions: vec![],
+                },
+                withdrawals: vec![],
+            },
+            blob_gas_used: 0,
+            excess_blob_gas: 0,
+        }
+    }
+
+    fn rendered(payload: ArcPayload) -> serde_json::Value {
+        let rpc = RpcInvalidPayload::from(InvalidPayload {
+            height: Height::new(5),
+            round: Round::new(1),
+            proposer_address: Address::new([0x77; 20]),
+            payload: Some(payload),
+            reason: "engine rejected".to_string(),
+        });
+        assert_ok!(serde_json::to_value(&rpc))
+    }
+
+    /// Pins the `GET /invalid-payloads` entry shape.
+    #[test]
+    fn entry_exposes_exactly_the_documented_fields() {
+        let value = rendered(ArcPayload::Legacy(inner_payload()));
+        let mut keys: Vec<&str> = assert_some!(value.as_object())
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort();
+        assert_eq!(
+            keys,
+            vec!["height", "payload", "proposer_address", "reason", "round"]
+        );
+    }
+
+    #[test]
+    fn legacy_payload_renders_as_a_bare_execution_payload_v3() {
+        let inner = inner_payload();
+        let value = rendered(ArcPayload::Legacy(inner.clone()));
+
+        assert_eq!(value["payload"], assert_ok!(serde_json::to_value(&inner)));
+
+        // No variant key wraps the payload, and no `version` key appears.
+        let payload = assert_some!(value["payload"].as_object());
+        assert!(!payload.contains_key("Legacy"));
+        assert!(!payload.contains_key("version"));
+        assert!(payload.contains_key("parentHash"));
+    }
+
+    #[test]
+    fn v1_payload_renders_execution_fields_flat_beside_its_arc_fields() {
+        let inner = inner_payload();
+        let fields = ArcHeaderFieldsV1 {
+            height: 5,
+            fork_id: 2,
+            timestamp_nanos: TIMESTAMP_NANOS,
+            proposer: Address::new([0x77; 20]),
+            encrypted_aps_state_root: EncryptedApsStateRoot::repeat_byte(0xcd),
+            next_block_validator_set_hash: B256::repeat_byte(0x88),
+        };
+        let value = rendered(ArcPayload::V1(ArcPayloadV1::new(inner.clone(), fields)));
+        let payload = assert_some!(value["payload"].as_object());
+
+        assert!(!payload.contains_key("V1"));
+        assert!(!payload.contains_key("inner"));
+        assert_eq!(payload["version"], serde_json::json!("0x1"));
+
+        let arc_fields = assert_ok!(serde_json::to_value(fields));
+        let arc_fields = assert_some!(arc_fields.as_object());
+        for (key, expected) in arc_fields {
+            assert_eq!(payload.get(key), Some(expected), "Arc field {key} moved");
+        }
+
+        // Every execution key a Legacy payload exposes is still at the top level with the
+        // same value.
+        let legacy = rendered(ArcPayload::Legacy(inner));
+        let legacy = assert_some!(legacy["payload"].as_object());
+        for (key, expected) in legacy {
+            assert_eq!(
+                payload.get(key),
+                Some(expected),
+                "execution field {key} moved"
+            );
+        }
+        assert_eq!(payload.len(), legacy.len() + arc_fields.len() + 1);
+    }
+
+    /// The whole `GET /invalid-payloads` entry for a `V1` payload.
+    ///
+    /// A field renamed in `arc-consensus-types`, a casing change, or a byte blob that stops
+    /// rendering as `0x` hex all reach this public response without touching this file. The
+    /// golden is what makes them fail.
+    #[test]
+    fn v1_payload_rendering_is_stable() {
+        let fields = ArcHeaderFieldsV1 {
+            height: 5,
+            fork_id: 2,
+            timestamp_nanos: TIMESTAMP_NANOS,
+            proposer: Address::new([0x77; 20]),
+            encrypted_aps_state_root: EncryptedApsStateRoot::repeat_byte(0xcd),
+            next_block_validator_set_hash: B256::repeat_byte(0x88),
+        };
+
+        goldie::assert_json!(rendered(ArcPayload::V1(ArcPayloadV1::new(
+            inner_payload(),
+            fields
+        ))));
+    }
+
+    #[test]
+    fn missing_payload_renders_as_null() {
+        let rpc = RpcInvalidPayload::from(InvalidPayload::new_without_payload(
+            Height::new(5),
+            Round::new(1),
+            Address::new([0x77; 20]),
+            "decode failed",
+        ));
+        let value = assert_ok!(serde_json::to_value(&rpc));
+        assert!(value["payload"].is_null());
     }
 }

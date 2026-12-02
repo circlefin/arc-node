@@ -18,10 +18,9 @@
 //!
 //! Tests in this group probe the underlying infrastructure (containers, hosts,
 //! network rules) rather than the chain itself. They require shell access into
-//! containers and are therefore slower than `probe:*` / `net:*` tests; the
-//! group is excluded from bare `quake test` and must be invoked explicitly
-//! (e.g. `quake test infra`). Intended use is operator pre-experiment
-//! readiness on a running testnet.
+//! containers and are therefore slower than `probe:*` / `net:*` tests, so the
+//! group must be invoked explicitly (e.g. `quake test infra`). Intended use is
+//! operator pre-experiment readiness on a running testnet.
 //!
 //! # Tests
 //!
@@ -66,7 +65,9 @@ type ProbeResult = ((NodeName, ContainerName), Result<ProbeOutputs>);
 type IpAddressHex = String;
 type ExpectedDelays = HashMap<IpAddressHex, u32>;
 
-#[quake_test(group = "infra", name = "latency_emulation")]
+/// Default-excluded: shell-execs into every container, so cost scales with node
+/// count. Intended as an operator pre-experiment readiness gate, not a CI signal.
+#[quake_test(group = "infra", name = "latency_emulation", default_exclude = true)]
 fn latency_emulation_test<'a>(
     testnet: &'a Testnet,
     _factory: &'a RpcClientFactory,

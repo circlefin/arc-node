@@ -14,7 +14,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::future::Future;
 use std::time::Duration;
+
+use eyre::eyre;
 
 // A backoff policy that never retries, used as the default.
 #[derive(Clone, Default)]
@@ -29,11 +32,28 @@ impl Iterator for NoRetry {
     }
 }
 
+/// Bound `fut` (typically a retrying IPC call) to `budget`.
+///
+/// IPC per-attempt timeouts do not cover backoff or later attempts, so a
+/// hung EL can otherwise occupy consensus for ~`max_times * attempt_timeout`.
+/// `newPayload` and `forkchoiceUpdated` wrap the retry sequence with this
+/// so the caller's timeout applies to the complete operation.
+pub(crate) async fn timeout_operation<T>(
+    budget: Duration,
+    method: &str,
+    fut: impl Future<Output = eyre::Result<T>>,
+) -> eyre::Result<T> {
+    tokio::time::timeout(budget, fut)
+        .await
+        .map_err(|_| eyre!("IPC request {method} timed out after {budget:?}"))?
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use backon::Retryable;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::time::Instant;
 
     #[tokio::test]
     async fn test_no_retry() {
@@ -56,5 +76,51 @@ mod tests {
 
         // Ensure the operation was attempted only once.
         assert_eq!(attempts.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn timeout_operation_cancels_before_slow_future_completes() {
+        let start = Instant::now();
+        let result = timeout_operation(Duration::from_millis(50), "engine_newPayloadV4", async {
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            Ok::<_, eyre::Report>(())
+        })
+        .await;
+
+        let err = result.expect_err("slow future must not outlive the budget");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("engine_newPayloadV4"),
+            "error should name the method: {msg}"
+        );
+        assert!(
+            msg.contains("timed out"),
+            "error should mention timeout: {msg}"
+        );
+        assert!(
+            start.elapsed() < Duration::from_millis(500),
+            "operation budget must bind the complete future, not wait for it"
+        );
+    }
+
+    #[tokio::test]
+    async fn timeout_operation_returns_success_within_budget() {
+        let result = timeout_operation(
+            Duration::from_secs(1),
+            "engine_forkchoiceUpdatedV3",
+            async { Ok::<_, eyre::Report>(7_u32) },
+        )
+        .await;
+        assert_eq!(result.expect("future finished inside the budget"), 7);
+    }
+
+    #[tokio::test]
+    async fn timeout_operation_propagates_inner_error() {
+        let result = timeout_operation(Duration::from_secs(1), "engine_newPayloadV4", async {
+            Err::<(), _>(eyre!("el unavailable"))
+        })
+        .await;
+        let msg = format!("{:#}", result.expect_err("inner error must surface"));
+        assert!(msg.contains("el unavailable"), "{msg}");
     }
 }

@@ -2,20 +2,33 @@
 set -euo pipefail
 
 # Arcup bootstrap installer
-# Downloads arcup and arc-node binaries to ~/.arc/bin
+# Downloads arcup, doctor companion, and arc-node binaries to ~/.arc/bin
 
 ARC_DIR="${ARC_DIR:-${ARC_HOME:-$HOME/.arc}}"
 BIN_DIR="${ARC_BIN_DIR:-$ARC_DIR/bin}"
 ENV_FILE="$ARC_DIR/env"
-ARCUP_URL="https://raw.githubusercontent.com/circlefin/arc-node/main/arcup/arcup"
+ARCUP_RAW_BASE="https://raw.githubusercontent.com/circlefin/arc-node/main/arcup"
+ARCUP_URL="$ARCUP_RAW_BASE/arcup"
+DOCTOR_RELPATHS=(
+    doctor.py
+    libdoctor/__init__.py
+    libdoctor/classify.py
+    libdoctor/cli.py
+    libdoctor/collect.py
+    libdoctor/engine.py
+    libdoctor/http.py
+    libdoctor/models.py
+    libdoctor/render.py
+)
 CURL_RETRY_ARGS=(--retry 3 --retry-delay 2 --connect-timeout 15)
+CURL_MAX_TIME=300
 CURL_HEADERS=()
 if [ "${CURL_HEADER:-}" ]; then
     CURL_HEADERS=(-H "$CURL_HEADER")
 fi
 
-_INSTALL_TMP_FILE=""
-_install_cleanup() { rm -f "$_INSTALL_TMP_FILE"; }
+_INSTALL_TMP_DIR=""
+_install_cleanup() { rm -rf "$_INSTALL_TMP_DIR"; }
 trap _install_cleanup EXIT
 
 # Color output
@@ -45,14 +58,19 @@ curl_with_headers() {
     fi
 }
 
-install_bin() {
-    local src="$1"
-    local dst="$2"
+install_file_from_url() {
+    local url="$1"
+    local dest="$2"
+    local tmp="$_INSTALL_TMP_DIR/$(basename "$dest")"
 
-    if cp "$src" "$dst" 2>/dev/null; then
-        chmod +x "$dst"
+    mkdir -p "$(dirname "$dest")"
+    if ! curl_with_headers -#fL --max-time "$CURL_MAX_TIME" -o "$tmp" "$url"; then
+        error "failed to download '$url'"
+    fi
+    if cp "$tmp" "$dest" 2>/dev/null; then
+        chmod +x "$dest"
     else
-        error "failed to install to '$dst' — ensure it is writable"
+        error "failed to install to '$dest' — ensure it is writable"
     fi
 }
 
@@ -60,25 +78,34 @@ main() {
     echo "Installing arcup..."
     echo ""
 
-    # Ensure BIN_DIR exists
     mkdir -p "$ARC_DIR"
     mkdir -p "$BIN_DIR"
+    _INSTALL_TMP_DIR="$(mktemp -d 2>/dev/null || mktemp -d -t arcup)"
 
-    # Download arcup script to a temp file
-    _INSTALL_TMP_FILE="$(mktemp 2>/dev/null || mktemp -t arcup)"
-
-    info "Downloading arcup script..."
     if ! command -v curl >/dev/null 2>&1; then
         error "curl not found. Please install curl."
     fi
 
-    if ! curl_with_headers -#fL --max-time 300 -o "$_INSTALL_TMP_FILE" "$ARCUP_URL" ; then
-        error "failed to download arcup from '$ARCUP_URL'"
-    fi
-
-    # Install arcup to BIN_DIR
-    install_bin "$_INSTALL_TMP_FILE" "$BIN_DIR/arcup"
+    info "Downloading arcup script..."
+    install_file_from_url "$ARCUP_URL" "$BIN_DIR/arcup"
     info "Arcup installed to $BIN_DIR/arcup"
+
+    info "Downloading doctor companion..."
+    local staging rel
+    staging="$_INSTALL_TMP_DIR/doctor-stage"
+    mkdir -p "$staging"
+    for rel in "${DOCTOR_RELPATHS[@]}"; do
+        install_file_from_url "$ARCUP_RAW_BASE/$rel" "$staging/$rel"
+    done
+    for rel in "${DOCTOR_RELPATHS[@]}"; do
+        mkdir -p "$(dirname "$BIN_DIR/$rel")"
+        if cp "$staging/$rel" "$BIN_DIR/$rel" 2>/dev/null; then
+            chmod +x "$BIN_DIR/$rel"
+        else
+            error "failed to install to '$BIN_DIR/$rel' — ensure it is writable"
+        fi
+    done
+    info "Doctor companion installed to $BIN_DIR/doctor.py"
 
     # Create env file that can be sourced to set PATH (POSIX shells)
     cat > "$ENV_FILE" <<ENVEOF

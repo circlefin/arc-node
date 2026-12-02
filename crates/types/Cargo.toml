@@ -9,21 +9,28 @@ publish.workspace = true
 
 [features]
 default = ["signer-local"]
-arbitrary = ["dep:arbitrary"]
+arbitrary = ["alloy-primitives/arbitrary", "dep:arbitrary"]
 byzantine = ["dep:malachitebft-engine-byzantine"]
 signer-local = ["dep:malachitebft-signing-ed25519"]
+# Shared mock-registry fixtures for downstream crate tests (see `validator_registry::test_utils`).
+test-utils = []
 
 [dependencies]
 
 # alloy
-alloy-consensus = { workspace = true }
+alloy-consensus = { workspace = true, features = ["serde"] }
 alloy-eips = { workspace = true }
+alloy-network-primitives = { workspace = true }
 alloy-primitives = { workspace = true, features = ["serde"], default-features = false }
 alloy-rlp = { workspace = true }
-alloy-rpc-types-engine = { workspace = true, features = ["ssz"] }
+alloy-rpc-types-engine = { workspace = true, features = ["serde", "ssz"] }
+alloy-rpc-types-eth = { workspace = true }
+alloy-serde = { workspace = true }
+alloy-sol-macro = { workspace = true }
+alloy-sol-types = { workspace = true }
 
 # others
-arbitrary = { workspace = true, optional = true }
+arbitrary = { workspace = true, optional = true, features = ["derive"] }
 arc-shared = { workspace = true }
 async-trait = { workspace = true }
 bytes = { workspace = true }
@@ -48,6 +55,9 @@ malachitebft-sync = { workspace = true }
 
 prost = { workspace = true }
 rand = { workspace = true }
+reth-codecs = { workspace = true }
+reth-payload-primitives = { workspace = true }
+reth-primitives-traits = { workspace = true, features = ["reth-codec", "serde", "std"] }
 serde = { workspace = true, features = ["derive", "rc"] }
 serde_with = { workspace = true, features = ["macros", "base64"] }
 sha3 = { workspace = true }
@@ -61,9 +71,15 @@ prost-build = { workspace = true }
 protox = { workspace = true }
 
 [dev-dependencies]
-arbitrary = { workspace = true }
+arbitrary = { workspace = true, features = ["derive"] }
+arc-shared = { workspace = true, features = ["test-utils"] }
 arc-signer = { workspace = true }
+goldie = { workspace = true }
+proptest = { workspace = true }
+rstest = { workspace = true }
 serde_json = { workspace = true }
+strum = { workspace = true }
+strum_macros = { workspace = true }
 tokio.workspace = true
 tracing.workspace = true
 

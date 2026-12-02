@@ -31,7 +31,11 @@ alloy-primitives = { workspace = true, features = ["getrandom"] }
 alloy-rpc-types-engine = { workspace = true, features = ["arbitrary"] }
 arbitrary = { workspace = true }
 arc-consensus-types = { workspace = true, features = ["arbitrary"] }
+arc-shared = { workspace = true, features = ["test-utils"] }
+goldie = { workspace = true }
 mockall = { workspace = true }
+rstest = { workspace = true }
+serde_json = { workspace = true }
 tempfile = { workspace = true }
 
 [lints]

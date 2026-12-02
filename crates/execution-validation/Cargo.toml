@@ -17,7 +17,9 @@ alloy-eips.workspace = true
 alloy-primitives.workspace = true
 
 # internal
+arc-consensus-types.workspace = true
 arc-execution-config.workspace = true
+arc-primitives.workspace = true
 
 # reth
 reth-chainspec.workspace = true

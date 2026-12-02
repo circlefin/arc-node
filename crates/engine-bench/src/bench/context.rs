@@ -15,10 +15,10 @@
 // limitations under the License.
 
 use crate::cli::CommonArgs;
-use arc_eth_engine::{
-    engine::EngineAPI, ipc::engine_ipc::EngineIPC, rpc::engine_rpc::EngineRpc,
-    rpc::ethereum_rpc::EthereumRPC,
-};
+use arc_eth_engine::{engine::EngineAPI, ipc::engine_ipc::EngineIPC};
+
+use crate::rpc::engine_rpc::EngineRpc;
+use crate::rpc::ethereum_rpc::EthereumRPC;
 use chrono::Utc;
 use eyre::{bail, Context};
 use reqwest::Url;

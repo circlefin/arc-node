@@ -97,7 +97,9 @@ export class CallHelper {
     const address = await DeterministicDeployerProxy.deployCode(wallet, client, callHelperArtifact.bytecode, salt)
     const balc = await client.getBalance({ address })
     if (balanceLowerBound > 0n && balc < balanceLowerBound) {
-      await wallet.sendTransaction({ to: address, value: balanceLowerBound * 2n })
+      await wallet
+        .sendTransaction({ to: address, value: balanceLowerBound * 2n })
+        .then((hash) => client.waitForTransactionReceipt({ hash }))
     }
     return CallHelper.attach({ wallet, public: client }, address)
   }

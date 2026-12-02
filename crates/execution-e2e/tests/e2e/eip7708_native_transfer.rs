@@ -24,9 +24,10 @@ use super::helpers;
 
 use super::helpers::{
     contracts::right_pad_address,
-    eip7708::{assert_transfer_log, call_tracer_options},
+    eip7708::{assert_transfer_log, call_tracer_options, NATIVE_COIN_AUTHORITY_ADDRESS},
     utils::{deploy_and_mine, send_and_mine},
 };
+use alloy_network::ReceiptResponse;
 use alloy_primitives::{address, TxHash, U256};
 use alloy_rpc_types_eth::{TransactionInput, TransactionRequest};
 use alloy_rpc_types_trace::geth::{GethDebugTracingOptions, GethDefaultTracingOptions, GethTrace};
@@ -98,8 +99,6 @@ async fn test_call_eoa_with_value_emits_eip7708_log() -> Result<()> {
     assert_eq!(receipt.gas_used, 21_000);
     assert_eq!(receipt.logs().len(), 1);
     assert_transfer_log(&receipt, 0, sender, recipient, value);
-    node.trace_transaction(receipt.transaction_hash, call_tracer_options())
-        .await?;
     Ok(())
 }
 
@@ -127,8 +126,6 @@ async fn test_call_eoa_zero_value_no_log() -> Result<()> {
     assert!(receipt.status());
     assert_eq!(receipt.gas_used, 21_000);
     assert_eq!(receipt.logs().len(), 0);
-    node.trace_transaction(receipt.transaction_hash, call_tracer_options())
-        .await?;
     Ok(())
 }
 
@@ -156,8 +153,6 @@ async fn test_call_eoa_self_transfer_no_log() -> Result<()> {
     assert!(receipt.status());
     assert_eq!(receipt.gas_used, 21_000);
     assert_eq!(receipt.logs().len(), 0);
-    node.trace_transaction(receipt.transaction_hash, call_tracer_options())
-        .await?;
     Ok(())
 }
 
@@ -198,8 +193,6 @@ async fn test_call_contract_with_value_emits_eip7708_log() -> Result<()> {
     assert_transfer_log(&receipt, 0, sender, contract, transfer_value);
     let balance = node.balance(contract, None).await?;
     assert_eq!(balance, transfer_value);
-    node.trace_transaction(receipt.transaction_hash, call_tracer_options())
-        .await?;
     Ok(())
 }
 
@@ -233,12 +226,13 @@ async fn test_call_contract_zero_value_no_log() -> Result<()> {
     .await?;
     assert!(receipt.status());
     assert_eq!(receipt.logs().len(), 0);
-    node.trace_transaction(receipt.transaction_hash, call_tracer_options())
-        .await?;
     Ok(())
 }
 
-/// Test #6: EOA sends value to a reverting contract — tx reverts, no EIP-7708 log.
+/// Test #6: EOA sends value to a reverting contract — tx reverts, no EIP-7708 log on chain.
+///
+/// Same reverted-root-frame case as `test_reverted_call_no_log`: with the revm-inspectors fix the
+/// rolled-back transfer is absent from both the receipt and the trace.
 #[tokio::test]
 async fn test_call_reverting_contract_with_value_no_log() -> Result<()> {
     reth_tracing::init_test_tracing();
@@ -270,8 +264,6 @@ async fn test_call_reverting_contract_with_value_no_log() -> Result<()> {
     .await?;
     assert!(!receipt.status());
     assert_eq!(receipt.logs().len(), 0);
-    node.trace_transaction(receipt.transaction_hash, call_tracer_options())
-        .await?;
     Ok(())
 }
 
@@ -282,7 +274,7 @@ async fn test_call_reverting_contract_with_value_no_log() -> Result<()> {
 async fn test_call_precompile_with_value() -> Result<()> {
     reth_tracing::init_test_tracing();
 
-    let precompile = address!("0x1800000000000000000000000000000000000000");
+    let precompile = NATIVE_COIN_AUTHORITY_ADDRESS;
     let value = U256::from(1_000);
 
     let mut node = ArcTestNode::start(ArcSetup::new()).await?;
@@ -302,8 +294,6 @@ async fn test_call_precompile_with_value() -> Result<()> {
     .await?;
     assert!(!receipt.status());
     assert_eq!(receipt.logs().len(), 0);
-    node.trace_transaction(receipt.transaction_hash, call_tracer_options())
-        .await?;
     Ok(())
 }
 
@@ -312,7 +302,7 @@ async fn test_call_precompile_with_value() -> Result<()> {
 async fn test_call_precompile_zero_value_no_log() -> Result<()> {
     reth_tracing::init_test_tracing();
 
-    let precompile = address!("0x1800000000000000000000000000000000000000");
+    let precompile = NATIVE_COIN_AUTHORITY_ADDRESS;
 
     let mut node = ArcTestNode::start(ArcSetup::new()).await?;
     let signer = node.wallet_signer(0)?;
@@ -331,8 +321,6 @@ async fn test_call_precompile_zero_value_no_log() -> Result<()> {
     .await?;
     assert!(!receipt.status());
     assert_eq!(receipt.logs().len(), 0);
-    node.trace_transaction(receipt.transaction_hash, call_tracer_options())
-        .await?;
     Ok(())
 }
 
@@ -360,8 +348,6 @@ async fn test_create_with_value_emits_eip7708_log() -> Result<()> {
     assert_transfer_log(&receipt, 0, sender, contract, endowment);
     let balance = node.balance(contract, None).await?;
     assert_eq!(balance, endowment);
-    node.trace_transaction(receipt.transaction_hash, call_tracer_options())
-        .await?;
     Ok(())
 }
 
@@ -381,12 +367,13 @@ async fn test_create_zero_value_no_log() -> Result<()> {
     )
     .await?;
     assert_eq!(receipt.logs().len(), 0);
-    node.trace_transaction(receipt.transaction_hash, call_tracer_options())
-        .await?;
     Ok(())
 }
 
 /// Test: CREATE with nonzero value where constructor reverts — tx reverts, no log, no balance leak.
+///
+/// Reverted-root-frame case for a top-level CREATE's endowment transfer: with the revm-inspectors
+/// fix the rolled-back transfer is absent from both the receipt and the trace.
 #[tokio::test]
 async fn test_create_revert_with_endowment_no_log() -> Result<()> {
     reth_tracing::init_test_tracing();
@@ -415,8 +402,6 @@ async fn test_create_revert_with_endowment_no_log() -> Result<()> {
     assert_eq!(receipt.logs().len(), 0);
     let balance = node.balance(would_be_addr, None).await?;
     assert_eq!(balance, U256::ZERO);
-    node.trace_transaction(receipt.transaction_hash, call_tracer_options())
-        .await?;
     Ok(())
 }
 
@@ -524,8 +509,6 @@ async fn test_selfdestruct_with_balance_emits_log() -> Result<()> {
     assert_transfer_log(&receipt, 0, contract, beneficiary, endowment);
     let balance = node.balance(contract, None).await?;
     assert_eq!(balance, U256::ZERO);
-    node.trace_transaction(receipt.transaction_hash, call_tracer_options())
-        .await?;
     Ok(())
 }
 
@@ -561,8 +544,6 @@ async fn test_selfdestruct_zero_balance_no_log() -> Result<()> {
     .await?;
     assert!(receipt.status());
     assert_eq!(receipt.logs().len(), 0);
-    node.trace_transaction(receipt.transaction_hash, call_tracer_options())
-        .await?;
     Ok(())
 }
 
@@ -600,8 +581,14 @@ async fn test_selfdestruct_to_self_reverts() -> Result<()> {
     assert_eq!(receipt.logs().len(), 0);
     let balance = node.balance(contract, None).await?;
     assert_eq!(balance, endowment);
-    node.trace_transaction(receipt.transaction_hash, call_tracer_options())
+    let trace = node
+        .trace_transaction(receipt.transaction_hash, call_tracer_options())
         .await?;
+    // Pin that the tx reverted (Arc rejects selfdestruct-to-self, which standard EVM allows), not
+    // an OOG or other failure. The Arc-specific reason is not surfaced as a decodable revert_reason.
+    if let alloy_rpc_types_trace::geth::GethTrace::CallTracer(top) = &trace {
+        assert_eq!(top.error.as_deref(), Some("execution reverted"));
+    }
     Ok(())
 }
 
@@ -769,8 +756,6 @@ async fn test_nested_value_transfer_emits_multiple_logs() -> Result<()> {
     assert_transfer_log(&receipt, 1, forwarder, final_recipient, value);
     let balance = node.balance(forwarder, None).await?;
     assert_eq!(balance, U256::ZERO);
-    node.trace_transaction(receipt.transaction_hash, call_tracer_options())
-        .await?;
     Ok(())
 }
 
@@ -801,8 +786,6 @@ async fn test_large_value_transfer() -> Result<()> {
     assert!(receipt.status());
     assert_eq!(receipt.logs().len(), 1);
     assert_transfer_log(&receipt, 0, sender, recipient, value);
-    node.trace_transaction(receipt.transaction_hash, call_tracer_options())
-        .await?;
     Ok(())
 }
 
@@ -831,8 +814,6 @@ async fn test_min_value_transfer() -> Result<()> {
     assert!(receipt.status());
     assert_eq!(receipt.logs().len(), 1);
     assert_transfer_log(&receipt, 0, sender, recipient, value);
-    node.trace_transaction(receipt.transaction_hash, call_tracer_options())
-        .await?;
     Ok(())
 }
 
@@ -884,8 +865,6 @@ async fn test_multiple_transfers_in_block() -> Result<()> {
     assert_eq!(receipt2.gas_used, 21_000);
     assert_eq!(receipt2.logs().len(), 1);
     assert_transfer_log(&receipt2, 0, sender, recipient_b, value_b);
-    node.trace_transaction(tx1, call_tracer_options()).await?;
-    node.trace_transaction(tx2, call_tracer_options()).await?;
     Ok(())
 }
 

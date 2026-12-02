@@ -14,7 +14,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use alloy_rpc_types_engine::ExecutionPayloadV3;
 use bytes::Bytes;
 use malachitebft_proto::Protobuf;
 use prost::Message;
@@ -24,6 +23,7 @@ use std::time::UNIX_EPOCH;
 use arc_consensus_types::block::{block_as_ssz_data, ConsensusBlock};
 use arc_consensus_types::codec::proto as proto_funcs;
 use arc_consensus_types::evidence::StoredMisbehaviorEvidence;
+use arc_consensus_types::payload::ArcPayload;
 use arc_consensus_types::proposal_monitor::ProposalMonitor;
 use arc_consensus_types::{proto, ProposalParts, StoredCommitCertificate};
 
@@ -34,17 +34,8 @@ use crate::versions::{
     ProposalPartsVersion,
 };
 
-// All encode_* functions prepend a 1-byte version tag to the serialized payload.
-// The `1 + len` capacity calculation cannot overflow because any valid allocation
-// already fits in usize and adding 1 byte stays within bounds.
-pub fn encode_execution_payload(payload: &ExecutionPayloadV3) -> Vec<u8> {
-    let ssz_bytes = payload.as_ssz_bytes();
-    #[allow(clippy::arithmetic_side_effects)]
-    let mut bytes = Vec::with_capacity(1 + ssz_bytes.len());
-    bytes.push(ExecutionPayloadVersion::V3 as u8);
-    bytes.extend_from_slice(&ssz_bytes);
-    bytes
-}
+// Every encode_* function writes a 1-byte row version tag.
+// `1 + len` cannot overflow: a valid allocation is at most isize::MAX bytes.
 
 pub fn encode_proposal_parts(parts: &ProposalParts) -> Result<Vec<u8>, malachitebft_proto::Error> {
     let proto = proto_funcs::encode_proposal_parts(parts)?;
@@ -71,15 +62,23 @@ pub fn encode_certificate(
     Ok(bytes)
 }
 
+/// Encodes a decided payload into its row.
+pub fn encode_decided_payload(payload: &ArcPayload) -> Vec<u8> {
+    #[allow(clippy::arithmetic_side_effects)]
+    let mut bytes = Vec::with_capacity(1 + payload.ssz_bytes_len());
+    bytes.push(ExecutionPayloadVersion::V4 as u8);
+    payload.ssz_append(&mut bytes);
+    bytes
+}
+
 /// Encodes a block into its byte representation.
 pub fn encode_block(block: &ConsensusBlock) -> Bytes {
     let data = block_as_ssz_data(block);
-    let ssz_bytes = data.as_ssz_bytes();
-    // version byte + encoded SSZ
+
     #[allow(clippy::arithmetic_side_effects)]
-    let mut bytes = Vec::with_capacity(1 + ssz_bytes.len());
-    bytes.push(ConsensusBlockVersion::V1 as u8);
-    bytes.extend_from_slice(&ssz_bytes);
+    let mut bytes = Vec::with_capacity(1 + data.ssz_bytes_len());
+    bytes.push(ConsensusBlockVersion::V2 as u8);
+    data.ssz_append(&mut bytes);
     Bytes::from(bytes)
 }
 
@@ -170,6 +169,7 @@ pub fn encode_misbehavior_evidence(
                 address: Some(v.address.to_proto()?),
                 double_votes,
                 double_proposals,
+                public_key: v.public_key.map(|pk| pk.as_bytes().to_vec().into()),
             })
         })
         .collect::<Result<Vec<_>, malachitebft_proto::Error>>()?;
@@ -183,16 +183,37 @@ pub fn encode_misbehavior_evidence(
     // version byte + encoded protobuf
     #[allow(clippy::arithmetic_side_effects)]
     let mut bytes = Vec::with_capacity(1 + proto_bytes.len());
-    bytes.push(MisbehaviorEvidenceVersion::V1 as u8);
+    bytes.push(MisbehaviorEvidenceVersion::V2 as u8);
     bytes.extend_from_slice(&proto_bytes);
     Ok(bytes)
 }
 
 /// Encodes invalid payloads into their byte representation.
+///
+/// Always writes a V2 row: the nested payload field leads with its own payload version byte, so a
+/// Legacy payload is written as `ArcPayloadVersion::Legacy || ssz`.
 pub fn encode_invalid_payloads(
     stored: &StoredInvalidPayloads,
 ) -> Result<Vec<u8>, malachitebft_proto::Error> {
-    let payloads = stored
+    let proto_payloads = proto::ProtoInvalidPayloads {
+        height: stored.height.as_u64(),
+        payloads: invalid_payload_entries(stored)?,
+    };
+
+    let proto_bytes = proto_payloads.encode_to_vec();
+    // version byte + encoded protobuf
+    #[allow(clippy::arithmetic_side_effects)]
+    let mut bytes = Vec::with_capacity(1 + proto_bytes.len());
+    bytes.push(InvalidPayloadsVersion::V2 as u8);
+    bytes.extend_from_slice(&proto_bytes);
+    Ok(bytes)
+}
+
+/// The entries of an invalid-payloads row, each nested payload field written version-first.
+fn invalid_payload_entries(
+    stored: &StoredInvalidPayloads,
+) -> Result<Vec<proto::ProtoInvalidPayload>, malachitebft_proto::Error> {
+    stored
         .payloads
         .iter()
         .map(|p| {
@@ -204,43 +225,100 @@ pub fn encode_invalid_payloads(
                     ))
                 })?,
                 proposer_address: Some(p.proposer_address.to_proto()?),
-                payload: p.payload.as_ref().map(|pl| pl.as_ssz_bytes().into()),
+                payload: p.payload.as_ref().map(|pl| Bytes::from(pl.as_ssz_bytes())),
                 reason: p.reason.clone(),
             })
         })
-        .collect::<Result<Vec<_>, malachitebft_proto::Error>>()?;
-
-    let proto_payloads = proto::ProtoInvalidPayloads {
-        height: stored.height.as_u64(),
-        payloads,
-    };
-
-    let proto_bytes = proto_payloads.encode_to_vec();
-    // version byte + encoded protobuf
-    #[allow(clippy::arithmetic_side_effects)]
-    let mut bytes = Vec::with_capacity(1 + proto_bytes.len());
-    bytes.push(InvalidPayloadsVersion::V1 as u8);
-    bytes.extend_from_slice(&proto_bytes);
-    Ok(bytes)
+        .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::decoder;
+    use alloy_rpc_types_engine::{ExecutionPayloadV1, ExecutionPayloadV2, ExecutionPayloadV3};
     use arbitrary::Unstructured;
+    use arc_consensus_types::header::ArcHeaderFieldsV1;
+    use arc_consensus_types::payload::{ArcPayloadV1, ArcPayloadVersion, EncryptedApsStateRoot};
+    use arc_consensus_types::ssz::SszBlock;
     use arc_consensus_types::{
         signing::Signature, Address, Height, ProposalData, ProposalFin, ProposalInit, ProposalPart,
-        ValueId,
+        ValueId, B256,
     };
     use arc_consensus_types::{ArcContext, CommitCertificate, CommitCertificateType};
+    use arc_shared::assertions::{assert_ok, assert_some};
     use malachitebft_app_channel::app::types::core::{CommitSignature, Round, Validity};
+    use rstest::rstest;
 
     fn create_test_execution_payload() -> ExecutionPayloadV3 {
         // Use arbitrary to generate a valid ExecutionPayloadV3
         Unstructured::new(&[0xab; 1024])
             .arbitrary::<ExecutionPayloadV3>()
             .unwrap()
+    }
+
+    fn create_test_legacy_payload() -> ArcPayload {
+        ArcPayload::Legacy(create_test_execution_payload())
+    }
+
+    /// A payload with fixed contents, for the goldens below.
+    ///
+    /// Not [`create_test_execution_payload`], whose contents come from `arbitrary` and so
+    /// can move when that crate does. A golden must only move when the schema moves.
+    fn golden_execution_payload() -> ExecutionPayloadV3 {
+        ExecutionPayloadV3 {
+            payload_inner: ExecutionPayloadV2 {
+                payload_inner: ExecutionPayloadV1 {
+                    parent_hash: B256::repeat_byte(0x11),
+                    fee_recipient: alloy_primitives::Address::repeat_byte(0x22),
+                    state_root: B256::repeat_byte(0x33),
+                    receipts_root: B256::repeat_byte(0x44),
+                    logs_bloom: alloy_primitives::Bloom::repeat_byte(0x55),
+                    prev_randao: B256::repeat_byte(0x66),
+                    block_number: 99,
+                    gas_limit: 30_000_000,
+                    gas_used: 21_000,
+                    timestamp: 1_700_000_123,
+                    extra_data: alloy_primitives::Bytes::from_static(b"arc-node-extra"),
+                    base_fee_per_gas: alloy_primitives::U256::from(7_000_000_000u64),
+                    block_hash: B256::repeat_byte(0x7c),
+                    transactions: vec![],
+                },
+                withdrawals: vec![],
+            },
+            blob_gas_used: 131_072,
+            excess_blob_gas: 262_144,
+        }
+    }
+
+    /// The V1 counterpart of [`golden_execution_payload`], fixed contents included.
+    fn golden_v1_payload() -> ArcPayload {
+        ArcPayload::V1(ArcPayloadV1::new(
+            golden_execution_payload(),
+            ArcHeaderFieldsV1 {
+                height: 99,
+                fork_id: 5,
+                timestamp_nanos: 1_700_000_123_000_000_000,
+                proposer: Address::new([0x88; 20]),
+                encrypted_aps_state_root: EncryptedApsStateRoot::ZERO,
+                next_block_validator_set_hash: B256::repeat_byte(0x99),
+            },
+        ))
+    }
+
+    /// A V1 payload, whose SSZ names its own version.
+    fn create_test_v1_payload() -> ArcPayload {
+        ArcPayload::V1(ArcPayloadV1::new(
+            create_test_execution_payload(),
+            ArcHeaderFieldsV1 {
+                height: 1,
+                fork_id: 0,
+                timestamp_nanos: 0,
+                proposer: Address::new([0u8; 20]),
+                encrypted_aps_state_root: EncryptedApsStateRoot::ZERO,
+                next_block_validator_set_hash: B256::ZERO,
+            },
+        ))
     }
 
     fn create_test_proposal_parts() -> ProposalParts {
@@ -286,22 +364,65 @@ mod tests {
             valid_round: Round::Nil,
             proposer: Address::new([0u8; 20]),
             validity: Validity::Valid,
-            execution_payload: create_test_execution_payload(),
+            execution_payload: create_test_legacy_payload(),
             signature: Some(signature),
         }
     }
 
-    #[test]
-    fn test_encode_execution_payload() {
-        let payload = create_test_execution_payload();
-        let encoded = encode_execution_payload(&payload);
+    #[rstest]
+    #[case::legacy(create_test_legacy_payload())]
+    #[case::v1(create_test_v1_payload())]
+    fn execution_payload_row_round_trips_both_variants(#[case] payload: ArcPayload) {
+        let encoded = encode_decided_payload(&payload);
 
-        // Check that version byte is correct
-        assert_eq!(encoded[0], ExecutionPayloadVersion::V3 as u8);
+        assert_eq!(encoded[0], ExecutionPayloadVersion::V4 as u8);
 
-        // Check that decoding works without error
-        let decoded = decoder::decode_execution_payload(&encoded).expect("should decode");
+        let decoded = assert_ok!(decoder::decode_decided_payload(&encoded));
         assert_eq!(decoded, payload);
+    }
+
+    #[test]
+    fn legacy_execution_payload_row_is_row_tag_then_payload_version() {
+        let payload = create_test_legacy_payload();
+        let encoded = encode_decided_payload(&payload);
+
+        assert_eq!(&encoded[..2], [0x04, 0x00]);
+        assert_eq!(&encoded[2..], payload.payload_inner().as_ssz_bytes());
+    }
+
+    #[test]
+    fn v1_execution_payload_row_is_row_tag_then_payload_version() {
+        let payload = create_test_v1_payload();
+        let encoded = encode_decided_payload(&payload);
+
+        assert_eq!(&encoded[..2], [0x04, 0x01]);
+        assert_eq!(&encoded[1..], payload.as_ssz_bytes());
+    }
+
+    /// The decided-payload row as it lands on disk: a version byte, then the payload SSZ.
+    ///
+    /// Reading the version byte off the enum instead would let a change to the discriminant
+    /// pass while every stored row became unreadable. A failure here means the on-disk
+    /// schema moved; regenerate only after deciding that is intended.
+    #[test]
+    fn encoded_execution_payload_row_is_stable() {
+        let encoded = encode_decided_payload(&ArcPayload::Legacy(golden_execution_payload()));
+
+        goldie::assert_json!(serde_json::json!({
+            "version_byte": encoded[0],
+            "row": alloy_primitives::hex::encode(&encoded),
+        }));
+    }
+
+    /// Same contract as [`encoded_execution_payload_row_is_stable`], for a V1 payload.
+    #[test]
+    fn encoded_v1_execution_payload_row_is_stable() {
+        let encoded = encode_decided_payload(&golden_v1_payload());
+
+        goldie::assert_json!(serde_json::json!({
+            "version_byte": encoded[0],
+            "row": alloy_primitives::hex::encode(&encoded),
+        }));
     }
 
     #[test]
@@ -343,25 +464,145 @@ mod tests {
         }
     }
 
+    /// Every table writes a Legacy payload version-first: its `0x00` byte, then the bare
+    /// [`ExecutionPayloadV3`] SSZ.
     #[test]
-    fn test_encode_block() {
-        let block = create_test_consensus_block();
+    fn legacy_rows_lead_their_payload_with_its_version_byte() {
+        use ssz::Decode as _;
+
+        let inner = create_test_execution_payload();
+        let payload = ArcPayload::Legacy(inner.clone());
+
+        let decided_row = encode_decided_payload(&payload);
+        assert_eq!(decided_row[0], ExecutionPayloadVersion::V4 as u8);
+        assert_eq!(decided_row[1], ArcPayloadVersion::Legacy.as_byte());
+        assert_eq!(
+            assert_ok!(ExecutionPayloadV3::from_ssz_bytes(&decided_row[2..])),
+            inner
+        );
+
+        let block = ConsensusBlock {
+            execution_payload: payload.clone(),
+            ..create_test_consensus_block()
+        };
+        let undecided_row = encode_block(&block);
+        assert_eq!(undecided_row[0], ConsensusBlockVersion::V2 as u8);
+        let (_, _, _, _, _, slot, _) =
+            assert_ok!(SszBlock::<ArcPayload>::from_ssz_bytes(&undecided_row[1..]));
+        assert_eq!(slot, payload);
+
+        let invalid_payloads_row =
+            assert_ok!(encode_invalid_payloads(&invalid_payloads_holding(payload)));
+        assert_eq!(invalid_payloads_row[0], InvalidPayloadsVersion::V2 as u8);
+        let nested = nested_payload_field(&invalid_payloads_row, 0);
+        assert_eq!(nested[0], ArcPayloadVersion::Legacy.as_byte());
+        assert_eq!(
+            assert_ok!(ExecutionPayloadV3::from_ssz_bytes(&nested[1..])),
+            inner
+        );
+    }
+
+    #[rstest]
+    #[case::legacy(create_test_legacy_payload())]
+    #[case::v1(create_test_v1_payload())]
+    fn block_row_round_trips_both_variants(#[case] payload: ArcPayload) {
+        let block = ConsensusBlock {
+            execution_payload: payload,
+            ..create_test_consensus_block()
+        };
         let encoded = encode_block(&block);
 
-        // Check that version byte is correct
-        assert_eq!(encoded[0], ConsensusBlockVersion::V1 as u8);
+        assert_eq!(encoded[0], ConsensusBlockVersion::V2 as u8);
 
-        // Check that decoding works without error
-        let decoded = decoder::decode_block(&encoded).expect("should decode");
+        let decoded = assert_ok!(decoder::decode_block(&encoded));
         assert_eq!(decoded, block);
     }
 
+    /// The undecided-block row as it lands on disk. Same contract as
+    /// [`encoded_execution_payload_row_is_stable`], for the other table.
     #[test]
-    fn test_encode_invalid_payloads() {
+    fn encoded_block_row_is_stable() {
+        let block = ConsensusBlock {
+            execution_payload: ArcPayload::Legacy(golden_execution_payload()),
+            ..create_test_consensus_block()
+        };
+        let encoded = encode_block(&block);
+
+        goldie::assert_json!(serde_json::json!({
+            "version_byte": encoded[0],
+            "row": alloy_primitives::hex::encode(&encoded),
+        }));
+    }
+
+    /// Same contract as [`encoded_block_row_is_stable`], for a V1 payload slot.
+    #[test]
+    fn encoded_v1_block_row_is_stable() {
+        let block = ConsensusBlock {
+            execution_payload: golden_v1_payload(),
+            ..create_test_consensus_block()
+        };
+        let encoded = encode_block(&block);
+
+        goldie::assert_json!(serde_json::json!({
+            "version_byte": encoded[0],
+            "row": alloy_primitives::hex::encode(&encoded),
+        }));
+    }
+
+    /// The nested payload field of the entry at `index`, which the protobuf carries as opaque
+    /// bytes.
+    fn nested_payload_field(row: &[u8], index: usize) -> Vec<u8> {
+        let proto = assert_ok!(proto::ProtoInvalidPayloads::decode(&row[1..]));
+        assert_some!(proto.payloads[index].payload.clone()).to_vec()
+    }
+
+    #[test]
+    fn legacy_invalid_payloads_row_nests_a_version_first_payload() {
+        let payload = create_test_legacy_payload();
+        let stored = invalid_payloads_holding(payload.clone());
+        let encoded = assert_ok!(encode_invalid_payloads(&stored));
+
+        assert_eq!(encoded[0], InvalidPayloadsVersion::V2 as u8);
+        assert_eq!(nested_payload_field(&encoded, 0), payload.as_ssz_bytes());
+
+        let decoded = assert_ok!(decoder::decode_invalid_payloads(&encoded));
+        assert_eq!(decoded, stored);
+    }
+
+    #[test]
+    fn v1_invalid_payloads_row_nests_a_version_first_payload() {
+        let payload = create_test_v1_payload();
+        let stored = invalid_payloads_holding(payload.clone());
+        let encoded = assert_ok!(encode_invalid_payloads(&stored));
+
+        assert_eq!(encoded[0], InvalidPayloadsVersion::V2 as u8);
+        assert_eq!(nested_payload_field(&encoded, 0), payload.as_ssz_bytes());
+
+        let decoded = assert_ok!(decoder::decode_invalid_payloads(&encoded));
+        assert_eq!(decoded, stored);
+    }
+
+    #[test]
+    fn mixed_invalid_payloads_row_frames_every_entry_version_first() {
+        let legacy = create_test_legacy_payload();
+        let mut stored = invalid_payloads_holding(legacy.clone());
+        let mut v1_entry = stored.payloads[0].clone();
+        v1_entry.payload = Some(create_test_v1_payload());
+        stored.payloads.push(v1_entry);
+
+        let encoded = assert_ok!(encode_invalid_payloads(&stored));
+
+        assert_eq!(encoded[0], InvalidPayloadsVersion::V2 as u8);
+        assert_eq!(nested_payload_field(&encoded, 0), legacy.as_ssz_bytes());
+
+        let decoded = assert_ok!(decoder::decode_invalid_payloads(&encoded));
+        assert_eq!(decoded, stored);
+    }
+
+    fn invalid_payloads_holding(payload: ArcPayload) -> StoredInvalidPayloads {
         use crate::invalid_payloads::InvalidPayload;
 
-        let payload = create_test_execution_payload();
-        let stored = StoredInvalidPayloads {
+        StoredInvalidPayloads {
             height: Height::new(5),
             payloads: vec![InvalidPayload {
                 height: Height::new(5),
@@ -370,14 +611,20 @@ mod tests {
                 payload: Some(payload),
                 reason: "bad block".to_string(),
             }],
-        };
+        }
+    }
 
-        let encoded = encode_invalid_payloads(&stored).expect("should encode");
+    /// The invalid-payloads row as it lands on disk. Same contract as
+    /// [`encoded_execution_payload_row_is_stable`].
+    #[test]
+    fn encoded_invalid_payloads_row_is_stable() {
+        let stored = invalid_payloads_holding(ArcPayload::Legacy(golden_execution_payload()));
+        let encoded = assert_ok!(encode_invalid_payloads(&stored));
 
-        assert_eq!(encoded[0], InvalidPayloadsVersion::V1 as u8,);
-
-        let decoded = decoder::decode_invalid_payloads(&encoded).expect("should decode");
-        assert_eq!(decoded, stored);
+        goldie::assert_json!(serde_json::json!({
+            "version_byte": encoded[0],
+            "row": alloy_primitives::hex::encode(&encoded),
+        }));
     }
 
     #[test]
@@ -395,9 +642,10 @@ mod tests {
             }],
         };
 
-        let encoded = encode_invalid_payloads(&stored).expect("should encode");
+        let encoded = assert_ok!(encode_invalid_payloads(&stored));
+        assert_eq!(encoded[0], InvalidPayloadsVersion::V2 as u8);
 
-        let decoded = decoder::decode_invalid_payloads(&encoded).expect("should decode");
+        let decoded = assert_ok!(decoder::decode_invalid_payloads(&encoded));
         assert_eq!(decoded, stored);
     }
 
@@ -408,9 +656,10 @@ mod tests {
             payloads: vec![],
         };
 
-        let encoded = encode_invalid_payloads(&stored).expect("should encode");
+        let encoded = assert_ok!(encode_invalid_payloads(&stored));
+        assert_eq!(encoded[0], InvalidPayloadsVersion::V2 as u8);
 
-        let decoded = decoder::decode_invalid_payloads(&encoded).expect("should decode");
+        let decoded = assert_ok!(decoder::decode_invalid_payloads(&encoded));
         assert_eq!(decoded, stored);
     }
 }

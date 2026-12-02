@@ -534,7 +534,7 @@ _PROM_CHART_CONFIG = [
     ("arc_malachite_app_block_transactions_count_sum",      "Block Tx Count (rate)",       "Tx/s",           "rate"),
     ("malachitebft_core_consensus_consensus_round_sum",     "Consensus Round (avg)",       "Round/block",    "avg"),
     ("malachitebft_core_consensus_consensus_time_sum",      "Consensus Time (avg)",        "Seconds/block",  "avg"),
-    ("arc_malachite_app_height_restart_count_total",        "Height Restart Count",        "Count",          "raw"),
+    ("arc_malachite_app_finalization_rejected",             "Finalization Rejected",       "0/1",            "raw"),
     ("arc_malachite_app_sync_fell_behind_count_total",      "Sync Fell Behind Count",      "Count",          "raw"),
     ("reth_process_cpu_seconds_total",                      "EL CPU Usage (rate)",         "CPU cores",      "rate"),
     # Txpool gauges — pending = executable now, queued = nonce-gapped

@@ -19,5 +19,8 @@
 //! This crate implements the reth traits for building execution payloads and executing blocks.
 
 pub mod builder;
+pub mod engine;
 pub mod metrics;
 pub mod payload;
+
+pub use engine::{ArcBuiltPayload, ArcEngineTypes};

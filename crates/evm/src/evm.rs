@@ -20,7 +20,10 @@ use crate::assembler::ArcBlockAssembler;
 use crate::executor::ArcBlockExecutor;
 use crate::frame_result::{create_frame_result, create_oog_frame_result, BeforeFrameInitResult};
 use crate::log::create_eip7708_transfer_log;
+use alloc::borrow::Cow;
 use alloc::sync::Arc;
+use alloy_consensus::BlockHeader as _;
+use alloy_eips::Decodable2718;
 use alloy_evm::eth::EthEvmContext;
 use alloy_evm::{
     block::{state::StateDB, BlockExecutorFactory},
@@ -28,7 +31,9 @@ use alloy_evm::{
     precompiles::PrecompilesMap,
     Evm as AlloyEvmTrait, EvmFactory,
 };
-use alloy_rpc_types_engine::ExecutionData;
+use arc_consensus_types::header::ArcHeader;
+use arc_consensus_types::payload::ArcExecutionData;
+use arc_execution_config::chainspec::StockHeaderChainSpec;
 use arc_execution_config::hardforks::{ArcHardfork, ArcHardforkFlags};
 use arc_execution_config::native_coin_control::{
     compute_is_blocklisted_storage_slot, is_blocklisted_status,
@@ -37,7 +42,9 @@ use arc_precompiles::helpers::{
     ERR_BLOCKED_ADDRESS, ERR_SELFDESTRUCTED_BALANCE_INCREASED, ERR_ZERO_ADDRESS,
 };
 use arc_precompiles::NATIVE_COIN_CONTROL_ADDRESS;
+use arc_primitives::{ArcBlock, ArcPrimitives, ArcReceipt, ArcTxEnvelope};
 use core::fmt::Debug;
+use core::num::NonZeroUsize;
 use reth_ethereum::evm::revm::context::block::BlockEnv;
 use reth_ethereum::evm::revm::primitives::U256;
 use reth_ethereum::{
@@ -54,13 +61,13 @@ use reth_ethereum::{
         EthEvmConfig,
     },
     node::api::ConfigureEvm,
-    primitives::{Header, Log, SealedBlock, SealedHeader},
-    Receipt, TransactionSigned,
+    primitives::{Log, SealedBlock, SealedHeader},
 };
-use reth_evm::execute::BlockBuilder;
+use reth_evm::execute::{BlockBuilder, BlockExecutionError};
 use reth_evm::BlockExecutorForEvm;
 use reth_evm::{ConfigureEngineEvm, EvmEnvFor, ExecutableTxIterator, ExecutionCtxFor};
-use reth_primitives_traits::NodePrimitives;
+use reth_primitives_traits::{NodePrimitives, SignedTransaction};
+use reth_storage_errors::any::AnyError;
 use revm::bytecode::opcode::SELFDESTRUCT;
 use revm::context_interface::result::ResultAndState;
 use revm::handler::evm::{ContextDbError, FrameInitResult};
@@ -82,11 +89,11 @@ use revm::{
     InspectEvm,
 };
 use revm_context_interface::journaled_state::{JournalCheckpoint, JournalLoadError};
-use revm_context_interface::{FrameStack, Transaction};
+use revm_context_interface::{ContextError, FrameStack, Transaction};
 use revm_handler::SystemCallTx;
 use revm_interpreter::interpreter_action::FrameInit;
 use revm_interpreter::{CallScheme, CreateScheme, FrameInput, Instruction};
-use revm_primitives::{Address, Bytes};
+use revm_primitives::{Address, Bytes, B256};
 use std::collections::{HashMap, HashSet};
 
 use crate::handler::ArcEvmHandler;
@@ -106,6 +113,10 @@ use revm::interpreter::interpreter_action::CallInputs;
 /// calls. Prevents zero-cost probing of subcall precompile addresses.
 const SUBCALL_DISPATCH_COST: u64 = 100;
 
+/// Default per-transaction cap on call input bytes passed to an inspector.
+pub const MAX_TRACE_BYTES_DEFAULT: NonZeroUsize =
+    NonZeroUsize::new(64 * 1024 * 1024).expect("literal is non-zero");
+
 fn insert_arc_selfdestruct_instruction<DB: Database>(
     instruction: &mut EthInstructions<EthInterpreter, EthEvmContext<DB>>,
     hardfork_flags: ArcHardforkFlags,
@@ -113,17 +124,20 @@ fn insert_arc_selfdestruct_instruction<DB: Database>(
     if hardfork_flags.is_active(ArcHardfork::Zero8) {
         instruction.insert_instruction(
             SELFDESTRUCT,
-            Instruction::new(arc_network_selfdestruct_zero8, 5000),
+            Instruction::new(arc_network_selfdestruct_zero8),
+            5000,
         );
     } else if hardfork_flags.is_active(ArcHardfork::Zero7) {
         instruction.insert_instruction(
             SELFDESTRUCT,
-            Instruction::new(arc_network_selfdestruct_zero7, 5000),
+            Instruction::new(arc_network_selfdestruct_zero7),
+            5000,
         );
     } else {
         instruction.insert_instruction(
             SELFDESTRUCT,
-            Instruction::new(arc_network_selfdestruct, 5000),
+            Instruction::new(arc_network_selfdestruct),
+            5000,
         );
     }
 }
@@ -141,16 +155,22 @@ fn init_subcall_revert(message: &str, call_inputs: &CallInputs) -> FrameResult {
         result,
         memory_offset: call_inputs.return_memory_offset.clone(),
         was_precompile_called: true,
+        charged_new_account_state_gas: call_inputs.charged_new_account_state_gas,
         precompile_call_logs: Default::default(),
     })
 }
 
 /// Construct an OOG `FrameResult` for a subcall that exceeded its gas budget.
-fn subcall_oog(gas: Gas, return_memory_offset: std::ops::Range<usize>) -> FrameResult {
+fn subcall_oog(
+    gas: Gas,
+    return_memory_offset: std::ops::Range<usize>,
+    charged_new_account_state_gas: bool,
+) -> FrameResult {
     FrameResult::Call(CallOutcome {
         result: InterpreterResult::new(InstructionResult::OutOfGas, Bytes::new(), gas),
         memory_offset: return_memory_offset,
         was_precompile_called: true,
+        charged_new_account_state_gas,
         precompile_call_logs: Default::default(),
     })
 }
@@ -168,6 +188,7 @@ fn init_subcall_static_revert(call_inputs: &CallInputs) -> FrameResult {
         result,
         memory_offset: call_inputs.return_memory_offset.clone(),
         was_precompile_called: true,
+        charged_new_account_state_gas: call_inputs.charged_new_account_state_gas,
         precompile_call_logs: Default::default(),
     })
 }
@@ -211,6 +232,10 @@ pub struct ArcEvm<CTX, INSP, I, P, F = EthFrame<EthInterpreter>> {
     subcall_registry: Arc<SubcallRegistry>,
     /// Active subcall continuations, keyed by the precompile call's depth.
     subcall_continuations: HashMap<usize, SubcallContinuation>,
+    /// Per-transaction cap on the call input bytes a tracer can retain.
+    max_trace_bytes: NonZeroUsize,
+    /// Upper bound on the call input bytes a tracer can retain in the current transaction.
+    trace_input_bytes: usize,
 }
 
 /// ArcEvm implementation, wrapping an inner revm EVM instance to apply handler
@@ -241,7 +266,15 @@ impl<CTX: ContextTr, INSP, P> ArcEvm<CTX, INSP, EthInstructions<EthInterpreter, 
             hardfork_flags,
             subcall_registry,
             subcall_continuations: HashMap::new(),
+            max_trace_bytes: MAX_TRACE_BYTES_DEFAULT,
+            trace_input_bytes: 0,
         }
+    }
+
+    /// Sets the per-transaction cap on the call input bytes a tracer can retain.
+    pub fn with_max_trace_bytes(mut self, max_trace_bytes: NonZeroUsize) -> Self {
+        self.max_trace_bytes = max_trace_bytes;
+        self
     }
 }
 
@@ -706,6 +739,8 @@ where
     /// Overrides the default revm behavior to intercept subcall continuations:
     /// when a child frame completes and a continuation exists at `depth - 1`,
     /// we finalize the subcall via `complete_subcall` instead of returning the raw child result.
+    /// Under inspection, `inspect_frame_run` has already finalized it and consumed the
+    /// continuation, so the result propagates as-is.
     #[inline]
     fn frame_return_result(
         &mut self,
@@ -735,24 +770,18 @@ where
         // depth — not the child's. Looking up `finished_depth - 1` would match the grandparent's
         // continuation, corrupting state.
         if frame_was_finished {
-            let continuation_key = finished_depth.checked_sub(1);
-            if let Some(key) = continuation_key {
-                if let Some(continuation) = self.subcall_continuations.remove(&key) {
-                    let final_result = self.complete_subcall(result, continuation)?;
-                    if stack_empty {
-                        // Direct EOA -> precompile: no parent frame to propagate to.
-                        return Ok(Some(final_result));
-                    }
-                    // Propagate to the parent frame
-                    self.inner
-                        .frame_stack
-                        .get()
-                        .return_result::<_, ContextDbError<CTX>>(
-                            &mut self.inner.ctx,
-                            final_result,
-                        )?;
-                    return Ok(None);
+            if let Some(continuation) = self.take_subcall_continuation(finished_depth) {
+                let final_result = self.complete_subcall(&result, continuation)?;
+                if stack_empty {
+                    // Direct EOA -> precompile: no parent frame to propagate to.
+                    return Ok(Some(final_result));
                 }
+                // Propagate to the parent frame
+                self.inner
+                    .frame_stack
+                    .get()
+                    .return_result::<_, ContextDbError<CTX>>(&mut self.inner.ctx, final_result)?;
+                return Ok(None);
             }
         }
 
@@ -955,6 +984,9 @@ where
         }
 
         let return_memory_offset = call_inputs.return_memory_offset.clone();
+        // EIP-8037: mirror the parent's upfront new-account state-gas charge onto every
+        // outcome we synthesize, so the parent refunds its reservoir on revert/halt.
+        let charged_new_account_state_gas = call_inputs.charged_new_account_state_gas;
 
         // Pre-load the child's caller and target accounts into the journal. The normal EVM
         // execution path has these already loaded (caller is the executing frame, target was
@@ -987,6 +1019,7 @@ where
             return Ok(ItemOrResult::Result(subcall_oog(
                 gas,
                 call_inputs.return_memory_offset.clone(),
+                charged_new_account_state_gas,
             )));
         }
 
@@ -1000,6 +1033,7 @@ where
             return Ok(ItemOrResult::Result(subcall_oog(
                 gas,
                 call_inputs.return_memory_offset.clone(),
+                charged_new_account_state_gas,
             )));
         };
 
@@ -1018,6 +1052,7 @@ where
                 return Ok(ItemOrResult::Result(subcall_oog(
                     gas,
                     call_inputs.return_memory_offset.clone(),
+                    charged_new_account_state_gas,
                 )));
             };
 
@@ -1072,6 +1107,7 @@ where
                         gas_limit,
                         init_subcall_gas_overhead: gas.total_gas_spent(),
                         return_memory_offset,
+                        charged_new_account_state_gas,
                         continuation_data: init_result.continuation_data,
                         checkpoint,
                     },
@@ -1086,13 +1122,22 @@ where
                     gas_limit,
                     init_subcall_gas_overhead: gas.total_gas_spent(),
                     return_memory_offset,
+                    charged_new_account_state_gas,
                     continuation_data: init_result.continuation_data,
                     checkpoint,
                 };
-                let final_result = self.complete_subcall(child_result, continuation)?;
+                let final_result = self.complete_subcall(&child_result, continuation)?;
                 Ok(ItemOrResult::Result(final_result))
             }
         }
+    }
+
+    /// Removes the continuation of the subcall whose child frame ran at `child_depth`.
+    ///
+    /// `init_subcall` stores it at the precompile call's depth, one below the child.
+    fn take_subcall_continuation(&mut self, child_depth: usize) -> Option<SubcallContinuation> {
+        let key = child_depth.checked_sub(1)?;
+        self.subcall_continuations.remove(&key)
     }
 
     /// The child frame has completed. Finalize the precompile result via
@@ -1105,10 +1150,11 @@ where
     /// state is reverted using the checkpoint stored in the continuation.
     fn complete_subcall(
         &mut self,
-        child_result: FrameResult,
+        child_result: &FrameResult,
         continuation: SubcallContinuation,
     ) -> Result<FrameResult, ContextDbError<CTX>> {
         let child_gas = child_result.gas();
+        let charged_new_account_state_gas = continuation.charged_new_account_state_gas;
 
         // Classify the child frame's execution result.
         //
@@ -1121,7 +1167,7 @@ where
         //   including the retained 1/64th (revm's `is_ok_or_revert()` check gates
         //   `erase_cost`). We mirror that here: when the child halted, the full gas_limit
         //   is reported as spent.
-        let (child_succeeded, child_halted) = match &child_result {
+        let (child_succeeded, child_halted) = match child_result {
             FrameResult::Call(outcome) => {
                 let r = outcome.result.result;
                 (r.is_ok(), !r.is_ok_or_revert())
@@ -1131,7 +1177,7 @@ where
 
         let completion_result = continuation
             .precompile
-            .complete_subcall(continuation.continuation_data, &child_result);
+            .complete_subcall(continuation.continuation_data, child_result);
 
         // Extract completion gas before consuming the result in the match below.
         let completion_gas = match &completion_result {
@@ -1172,7 +1218,11 @@ where
                 self.revert_subcall_checkpoint(continuation.checkpoint);
             }
 
-            return Ok(subcall_oog(gas, continuation.return_memory_offset));
+            return Ok(subcall_oog(
+                gas,
+                continuation.return_memory_offset,
+                charged_new_account_state_gas,
+            ));
         }
 
         match completion_result {
@@ -1188,6 +1238,7 @@ where
                     result: InterpreterResult::new(InstructionResult::Return, result.output, gas),
                     memory_offset: continuation.return_memory_offset,
                     was_precompile_called: true,
+                    charged_new_account_state_gas,
                     precompile_call_logs: Default::default(),
                 }))
             }
@@ -1210,6 +1261,7 @@ where
                     result: InterpreterResult::new(InstructionResult::Revert, output, gas),
                     memory_offset: continuation.return_memory_offset,
                     was_precompile_called: true,
+                    charged_new_account_state_gas,
                     precompile_call_logs: Default::default(),
                 }))
             }
@@ -1234,6 +1286,27 @@ where
             depth_before,
             "revert_subcall_checkpoint must not change journal depth"
         );
+    }
+}
+
+/// Makes the result traced for a subcall child match the subcall's final outcome.
+///
+/// The trace node covers the whole subcall, so it reports the subcall's final gas: what the
+/// parent was charged out of the gas it forwarded. A halt, from the child or from completion,
+/// spends all of it, as for any halted frame.
+///
+/// When completion fails a child that returned successfully (completion OOG, an error, or a
+/// rejection), `complete_subcall` rolls back the child's state, so its status and output are
+/// replaced by the final failure. Otherwise the child keeps its own status and output: a real
+/// revert reason or halt, or its raw returndata rather than the precompile's encoding.
+fn mirror_subcall_result(traced_child: &mut FrameResult, final_result: &FrameResult) {
+    let (FrameResult::Call(child), FrameResult::Call(fin)) = (traced_child, final_result) else {
+        return;
+    };
+    child.result.gas = fin.result.gas;
+    if child.result.result.is_ok() && !fin.result.result.is_ok() {
+        child.result.result = fin.result.result;
+        child.result.output = fin.result.output.clone();
     }
 }
 
@@ -1287,6 +1360,8 @@ where
         &mut self,
         mut frame_init: <Self::Frame as FrameTr>::FrameInit,
     ) -> Result<FrameInitResult<'_, Self::Frame>, ContextDbError<Self::Context>> {
+        self.charge_trace_input(&frame_init.frame_input)?;
+
         // Check if this targets a subcall precompile.
         let is_subcall = matches!(
             &frame_init.frame_input,
@@ -1310,32 +1385,85 @@ where
 
         // Fall back to the original input if trace_child_call returns None
         // (e.g. malformed calldata that will fail during actual execution).
+        // The trace node stands for the whole subcall, so it gets the gas forwarded to the
+        // precompile and `inspect_frame_run` reports the subcall's final gas.
         let trace_frame_input = self
             .subcall_registry
             .get(&call_inputs.target_address)
             .and_then(|(precompile, _)| precompile.trace_child_call(call_inputs))
-            .map(|inputs| FrameInput::Call(Box::new(inputs)))
+            .map(|mut inputs| {
+                inputs.gas_limit = call_inputs.gas_limit;
+                FrameInput::Call(Box::new(inputs))
+            })
             .unwrap_or_else(|| frame_init.frame_input.clone());
+
+        // The entry charge counts only the argument, so `trace_child_call` must return the
+        // argument or a window into it; a longer traced input would escape the budget.
+        debug_assert!(
+            !matches!(&trace_frame_input, FrameInput::Call(c) if c.input.len() > call_inputs.input.len()),
+            "traced subcall input must not exceed the charged argument"
+        );
 
         self.inspect_frame_init_impl(frame_init, Some(trace_frame_input))
     }
+
+    /// Override `inspect_frame_run` to finalize a subcall before its child's `frame_end`.
+    ///
+    /// Upstream ends the child frame before `frame_return_result` runs `complete_subcall`, so
+    /// a successful child that completion then fails would stay successful in the trace. Here
+    /// the inspector gets the child's result with the subcall's final gas and failure
+    /// mirrored in, see [`mirror_subcall_result`].
+    ///
+    /// The parent of a subcall child receives the result of `complete_subcall`, so `call_end`
+    /// mutations of the child's outcome do not reach execution. Other frames pass their
+    /// result through, so `call_end` mutations reach execution as upstream.
+    fn inspect_frame_run(
+        &mut self,
+    ) -> Result<FrameInitOrResult<Self::Frame>, ContextDbError<Self::Context>> {
+        use revm::inspector::handler::frame_end;
+        use revm::inspector::{inspect_instructions, InspectorFrame};
+
+        // --- Upstream (revm-inspector v43.0.3 `InspectorEvmTr::inspect_frame_run`) ---
+        let (ctx, inspector, frame, instructions) = self.ctx_inspector_frame_instructions();
+        let Some(frame) = frame.eth_frame() else {
+            return self.frame_run();
+        };
+        let next_action = inspect_instructions(
+            ctx,
+            &mut frame.interpreter,
+            inspector,
+            instructions.instruction_table(),
+            instructions.gas_table(),
+        );
+        let result = frame.process_next_action(ctx, next_action);
+        let Ok(ItemOrResult::Result(mut child_result)) = result else {
+            return result;
+        };
+        // --- End upstream ---
+
+        // --- Arc: finalize a subcall child before the inspector sees its end ---
+        let depth = self.inner.frame_stack.get().depth;
+        let final_result = self
+            .take_subcall_continuation(depth)
+            .map(|continuation| self.complete_subcall(&child_result, continuation))
+            .transpose()?;
+        if let Some(final_result) = &final_result {
+            mirror_subcall_result(&mut child_result, final_result);
+        }
+
+        // --- Upstream: end the frame ---
+        let (ctx, inspector, frame) = self.ctx_inspector_frame();
+        if let Some(frame) = frame.eth_frame() {
+            frame_end(ctx, inspector, &frame.input, &mut child_result);
+            frame.set_finished(true);
+        }
+        Ok(ItemOrResult::Result(final_result.unwrap_or(child_result)))
+    }
 }
 
-/// Mirrors the default [`InspectorEvmTr::inspect_frame_init`] from revm-inspector v15.0.0
-/// (`revm::inspector::traits`), but routes through `ArcEvm::frame_init` (not the inner
-/// `InnerEvm::frame_init`) so Arc-specific logic (blocklist checks, EIP-7708 logs, subcall
-/// routing) is always applied.
-///
-/// When `trace_override` is `Some`, `frame_start`/`frame_end` use the provided input for
-/// the inspector trace identity (e.g. showing the logical child call instead of the
-/// precompile address). Inspector `call()` mutations are isolated from execution.
-///
-/// When `trace_override` is `None`, `frame_start` receives `&mut frame_init.frame_input`
-/// directly, matching upstream semantics where inspector `call()` mutations flow through
-/// to execution.
-///
-/// Keep in sync with: <https://github.com/bluealloy/revm/blob/v103/crates/inspector/src/traits.rs#L98-L137>
-/// (revm crate v34.0.0 — verify this function if upgrading revm)
+/// Inspector frame init routed through `ArcEvm::frame_init`, so blocklist checks, EIP-7708
+/// logs, and subcall routing apply. `trace_override` sets the input the inspector sees without
+/// affecting execution; with `None`, inspector `call()` mutations reach execution.
 impl<CTX, INSP, I, P> ArcEvm<CTX, INSP, I, P>
 where
     CTX: ContextTr<Journal: JournalExt> + ContextSetters,
@@ -1381,6 +1509,25 @@ where
         }
     }
 
+    /// Charges the full call argument because a traced subcall window can retain its allocation.
+    ///
+    /// Errors once the budget is exceeded, before the inspector copies the input.
+    fn charge_trace_input(&mut self, input: &FrameInput) -> Result<(), ContextDbError<CTX>> {
+        let len = match input {
+            FrameInput::Call(inputs) => inputs.input.len(),
+            // Init code is already an owned buffer the inspector clones by refcount.
+            FrameInput::Create(_) | FrameInput::Empty => return Ok(()),
+        };
+        self.trace_input_bytes = self.trace_input_bytes.saturating_add(len);
+        if self.trace_input_bytes > self.max_trace_bytes.get() {
+            return Err(ContextError::Custom(format!(
+                "trace byte limit of {} exceeded",
+                self.max_trace_bytes
+            )));
+        }
+        Ok(())
+    }
+
     fn inspect_frame_init_impl(
         &mut self,
         mut frame_init: FrameInit,
@@ -1399,18 +1546,18 @@ where
         let logs_i = ctx.journal().logs().len();
         if let ItemOrResult::Result(mut output) = self.frame_init(frame_init)? {
             let (ctx, inspector) = self.ctx_inspector();
-            // for precompiles send logs to inspector.
+            // Logs journaled by the frame: the EIP-7708 transfer log, and the
+            // logs of a precompile when one was called.
+            forward_journal_logs(ctx, inspector, logs_i);
+            // Custom precompiles gather their logs outside the journal.
             if let FrameResult::Call(CallOutcome {
-                was_precompile_called,
+                was_precompile_called: true,
                 precompile_call_logs,
                 ..
-            }) = &mut output
+            }) = &output
             {
-                if *was_precompile_called {
-                    let logs = ctx.journal_mut().logs()[logs_i..].to_vec();
-                    for log in logs.iter().chain(precompile_call_logs.iter()).cloned() {
-                        inspector.log(ctx, log);
-                    }
+                for log in precompile_call_logs.clone() {
+                    inspector.log(ctx, log);
                 }
             }
             frame_end(ctx, inspector, &trace_input_for_end, &mut output);
@@ -1419,11 +1566,27 @@ where
 
         // if it is new frame, initialize the interpreter.
         let (ctx, inspector, frame) = self.ctx_inspector_frame();
+        forward_journal_logs(ctx, inspector, logs_i);
         if let Some(frame) = frame.eth_frame() {
             let interp = &mut frame.interpreter;
             inspector.initialize_interp(interp, ctx);
         };
         Ok(ItemOrResult::Item(frame))
+    }
+}
+
+/// Forwards logs journaled since `logs_i` to the inspector; no-op when none were added.
+fn forward_journal_logs<CTX, INSP>(ctx: &mut CTX, inspector: &mut INSP, logs_i: usize)
+where
+    CTX: ContextTr<Journal: JournalExt>,
+    INSP: Inspector<CTX, EthInterpreter>,
+{
+    if ctx.journal().logs().len() == logs_i {
+        return;
+    }
+    let logs = ctx.journal_mut().logs()[logs_i..].to_vec();
+    for log in logs {
+        inspector.log(ctx, log);
     }
 }
 
@@ -1468,14 +1631,15 @@ where
     fn replay(
         &mut self,
     ) -> Result<ExecResultAndState<Self::ExecutionResult, Self::State>, Self::Error> {
-        let execution_result =
-            ArcEvmHandler::<_, Self::Error>::new(self.hardfork_flags).run(self)?;
+        let execution_result = ArcEvmHandler::<_, Self::Error>::new(self.hardfork_flags).run(self);
         debug_assert!(
             self.subcall_continuations.is_empty(),
             "stale subcall continuations after replay"
         );
         self.subcall_continuations.clear();
-        Ok(ExecResultAndState::new(execution_result, self.finalize()))
+        // Finalize (clear) the journal on error as well as on success.
+        let state = self.finalize();
+        execution_result.map(|result| ExecResultAndState::new(result, state))
     }
 }
 
@@ -1499,9 +1663,10 @@ where
 
     fn inspect_one_tx(&mut self, tx: Self::Tx) -> Result<Self::ExecutionResult, Self::Error> {
         self.inner.ctx.set_tx(tx);
+        self.trace_input_bytes = 0;
         let result = ArcEvmHandler::<_, _>::new(self.hardfork_flags).inspect_run(self);
         debug_assert!(
-            self.subcall_continuations.is_empty(),
+            result.is_err() || self.subcall_continuations.is_empty(),
             "stale subcall continuations after inspect"
         );
         self.subcall_continuations.clear();
@@ -1636,25 +1801,21 @@ where
 #[non_exhaustive]
 pub struct ArcEvmFactory {
     chain_spec: Arc<ArcChainSpec>,
+    max_trace_bytes: NonZeroUsize,
 }
 
 impl ArcEvmFactory {
     pub fn new(chain_spec: Arc<ArcChainSpec>) -> Self {
-        Self { chain_spec }
+        Self {
+            chain_spec,
+            max_trace_bytes: MAX_TRACE_BYTES_DEFAULT,
+        }
     }
 
-    fn get_hardfork_flags(&self, block_env: &BlockEnv) -> ArcHardforkFlags {
-        // `BlockEnv` carries `number`/`timestamp` as U256, but Arc consensus pins both
-        // to u64 ranges, so these conversions can only fail on malformed inputs.
-        let number: u64 = block_env
-            .number
-            .try_into()
-            .expect("Failed to convert block number to u64");
-        let timestamp: u64 = block_env
-            .timestamp
-            .try_into()
-            .expect("Failed to convert block timestamp to u64");
-        self.chain_spec.get_hardfork_flags(number, timestamp)
+    /// Sets the per-transaction cap on the call input bytes a tracer can retain.
+    pub fn with_max_trace_bytes(mut self, max_trace_bytes: NonZeroUsize) -> Self {
+        self.max_trace_bytes = max_trace_bytes;
+        self
     }
 
     /// Builds the subcall registry for the given hardfork flags.
@@ -1681,6 +1842,19 @@ impl ArcEvmFactory {
     }
 }
 
+/// Arc block execution context: reth's stock context plus the V1 header commitment the executor
+/// checks after execution.
+#[derive(Clone, Debug)]
+pub struct ArcBlockExecutionCtx<'a> {
+    /// Reth's stock execution context.
+    pub inner: EthBlockExecutionCtx<'a>,
+    /// Expected V1 `next_block_validator_set_hash`, set on the validate and import paths
+    /// (`context_for_payload`, `context_for_block`) and `None` on build (`context_for_next_block`)
+    /// and for Legacy. The executor recomputes the active-set hash on post-execution state and
+    /// compares.
+    pub(crate) expected_next_block_validator_set_hash: Option<B256>,
+}
+
 impl EvmFactory for ArcEvmFactory {
     type Evm<DB: Database, I: Inspector<EthEvmContext<DB>>> = ArcEvm<
         EthEvmContext<DB>,
@@ -1689,7 +1863,9 @@ impl EvmFactory for ArcEvmFactory {
         Self::Precompiles,
     >;
     type Tx = TxEnv;
-    type Error<DBError: core::error::Error + Send + Sync + 'static> = EVMError<DBError>;
+    type Error<
+        DBError: core::error::Error + Send + Sync + 'static + revm_context_interface::DBErrorMarker,
+    > = EVMError<DBError>;
     type HaltReason = HaltReason;
     type Context<DB: Database> = EthEvmContext<DB>;
     type Spec = SpecId;
@@ -1698,7 +1874,9 @@ impl EvmFactory for ArcEvmFactory {
 
     fn create_evm<DB: Database>(&self, db: DB, mut input: EvmEnv) -> Self::Evm<DB, NoOpInspector> {
         let spec = input.cfg_env.spec;
-        let hardfork_flags = self.get_hardfork_flags(&input.block_env);
+        let hardfork_flags = self
+            .chain_spec
+            .get_hardfork_flags_from_block(&input.block_env);
 
         // Arc self-implements EIP-7708 log emission across all specs (see `create_eip7708_transfer_log`).
         // Disable revm's native AMSTERDAM emission to avoid duplicate logs once the spec is enabled.
@@ -1708,7 +1886,7 @@ impl EvmFactory for ArcEvmFactory {
             .with_cfg(input.cfg_env)
             .with_block(input.block_env);
         let mut instruction = EthInstructions::new_mainnet_with_spec(spec);
-        let precompiles = ArcPrecompileProvider::create_precompiles_map(spec, hardfork_flags);
+        let precompiles = ArcPrecompileProvider::create_precompiles_map(&ctx, hardfork_flags);
         let inspector = NoOpInspector {};
         let subcall_registry = self.build_subcall_registry(hardfork_flags);
 
@@ -1723,6 +1901,7 @@ impl EvmFactory for ArcEvmFactory {
             hardfork_flags,
             subcall_registry,
         )
+        .with_max_trace_bytes(self.max_trace_bytes)
     }
 
     fn create_evm_with_inspector<DB: Database, I: Inspector<Self::Context<DB>, EthInterpreter>>(
@@ -1732,7 +1911,9 @@ impl EvmFactory for ArcEvmFactory {
         inspector: I,
     ) -> Self::Evm<DB, I> {
         let spec = input.cfg_env.spec;
-        let hardfork_flags = self.get_hardfork_flags(&input.block_env);
+        let hardfork_flags = self
+            .chain_spec
+            .get_hardfork_flags_from_block(&input.block_env);
 
         input.cfg_env.amsterdam_eip7708_disabled = true;
 
@@ -1740,7 +1921,7 @@ impl EvmFactory for ArcEvmFactory {
             .with_cfg(input.cfg_env)
             .with_block(input.block_env);
         let mut instruction = EthInstructions::new_mainnet_with_spec(spec);
-        let precompiles = ArcPrecompileProvider::create_precompiles_map(spec, hardfork_flags);
+        let precompiles = ArcPrecompileProvider::create_precompiles_map(&ctx, hardfork_flags);
         let subcall_registry = self.build_subcall_registry(hardfork_flags);
 
         insert_arc_selfdestruct_instruction(&mut instruction, hardfork_flags);
@@ -1754,44 +1935,75 @@ impl EvmFactory for ArcEvmFactory {
             hardfork_flags,
             subcall_registry,
         )
+        .with_max_trace_bytes(self.max_trace_bytes)
+    }
+}
+
+/// [`ConfigureEvm::Error`] for [`ArcEvmConfig`].
+///
+/// Reth's [`EthEvmConfig`] uses [`core::convert::Infallible`]. Arc needs a
+/// fallible type so a ProtocolConfig database fault can abort payload building
+/// instead of applying chainspec defaults.
+#[derive(Debug, thiserror::Error)]
+#[error("ProtocolConfig fee params database error: {0}")]
+pub struct ArcEvmConfigError(Box<dyn core::error::Error + Send + Sync + 'static>);
+
+impl ArcEvmConfigError {
+    fn protocol_config_database(error: impl core::error::Error + Send + Sync + 'static) -> Self {
+        Self(Box::new(error))
+    }
+}
+
+impl From<core::convert::Infallible> for ArcEvmConfigError {
+    fn from(value: core::convert::Infallible) -> Self {
+        match value {}
     }
 }
 
 /// Custom EVM configuration for Arc
 #[derive(Debug, Clone)]
 pub struct ArcEvmConfig {
-    pub(crate) inner: EthEvmConfig<ArcChainSpec, ArcEvmFactory>,
+    /// reth's Ethereum configuration, built over the stock-header view of the chainspec because
+    /// it is implemented only for those. Methods typed on the header convert at the boundary and
+    /// the rest delegate.
+    pub(crate) inner: EthEvmConfig<StockHeaderChainSpec, ArcEvmFactory>,
     pub(crate) evm_factory_instance: ArcEvmFactory,
-    pub(crate) block_assembler: ArcBlockAssembler<ArcChainSpec>,
+    pub(crate) block_assembler: ArcBlockAssembler,
 }
 
 impl ArcEvmConfig {
     /// Create a new Arc EVM configuration
-    pub fn new(inner: EthEvmConfig<ArcChainSpec, ArcEvmFactory>) -> Self {
-        let chain_spec = inner.chain_spec().clone();
-        let evm_factory_instance = inner.executor_factory.evm_factory().clone();
+    pub fn new(chain_spec: Arc<ArcChainSpec>, evm_factory: ArcEvmFactory) -> Self {
         Self {
-            inner,
-            evm_factory_instance,
-            block_assembler: ArcBlockAssembler::new(chain_spec.clone()),
+            inner: EthEvmConfig::new_with_evm_factory(
+                Arc::new(StockHeaderChainSpec::new(chain_spec.clone())),
+                evm_factory.clone(),
+            ),
+            evm_factory_instance: evm_factory,
+            block_assembler: ArcBlockAssembler::new(chain_spec),
         }
+    }
+
+    /// Returns the chain spec backing this configuration.
+    pub fn chain_spec(&self) -> &Arc<ArcChainSpec> {
+        self.inner.chain_spec().arc()
     }
 }
 
 impl BlockExecutorFactory for ArcEvmConfig {
     type EvmFactory = ArcEvmFactory;
-    type ExecutionCtx<'a> = EthBlockExecutionCtx<'a>;
-    type Transaction = TransactionSigned;
-    type Receipt = Receipt;
+    type ExecutionCtx<'a> = ArcBlockExecutionCtx<'a>;
+    type Transaction = ArcTxEnvelope;
+    type Receipt = ArcReceipt;
     type TxExecutionResult = crate::executor::ArcTxResult<
         HaltReason,
-        <TransactionSigned as alloy_consensus::transaction::TransactionEnvelope>::TxType,
+        <ArcTxEnvelope as alloy_consensus::transaction::TransactionEnvelope>::TxType,
     >;
     type Executor<'a, DB: StateDB, I: Inspector<EthEvmContext<DB>>> = ArcBlockExecutor<
         'a,
         <ArcEvmFactory as EvmFactory>::Evm<DB, I>,
         &'a Arc<ArcChainSpec>,
-        &'a reth_ethereum::evm::RethReceiptBuilder,
+        &'a crate::receipt::ArcReceiptBuilder,
     >;
 
     fn evm_factory(&self) -> &Self::EvmFactory {
@@ -1801,27 +2013,44 @@ impl BlockExecutorFactory for ArcEvmConfig {
     fn create_executor<'a, DB, I>(
         &'a self,
         evm: <Self::EvmFactory as EvmFactory>::Evm<DB, I>,
-        ctx: EthBlockExecutionCtx<'a>,
+        ctx: ArcBlockExecutionCtx<'a>,
     ) -> Self::Executor<'a, DB, I>
     where
         DB: StateDB,
         I: Inspector<<Self::EvmFactory as EvmFactory>::Context<DB>>,
     {
+        let ArcBlockExecutionCtx {
+            inner,
+            expected_next_block_validator_set_hash,
+        } = ctx;
         ArcBlockExecutor::new(
             evm,
-            ctx,
-            self.inner.chain_spec(),
-            self.inner.executor_factory.receipt_builder(),
+            inner,
+            self.chain_spec(),
+            &crate::receipt::ArcReceiptBuilder,
         )
+        .with_expected_validator_set_hash(expected_next_block_validator_set_hash)
+    }
+}
+
+impl arc_precompiles::block_executor_ext::FlushBeforeRootFinalize for ArcEvmConfig {
+    fn flush_before_root_finalize<'a, DB, I>(
+        executor: &mut Self::Executor<'a, DB, I>,
+    ) -> Result<(), BlockExecutionError>
+    where
+        DB: StateDB,
+        I: Inspector<<Self::EvmFactory as EvmFactory>::Context<DB>>,
+    {
+        executor.apply_post_block_writes()
     }
 }
 
 impl ConfigureEvm for ArcEvmConfig {
-    type Primitives = <EthEvmConfig as ConfigureEvm>::Primitives;
-    type Error = <EthEvmConfig as ConfigureEvm>::Error;
+    type Primitives = ArcPrimitives;
+    type Error = ArcEvmConfigError;
     type NextBlockEnvCtx = <EthEvmConfig as ConfigureEvm>::NextBlockEnvCtx;
     type BlockExecutorFactory = Self;
-    type BlockAssembler = ArcBlockAssembler<ArcChainSpec>;
+    type BlockAssembler = ArcBlockAssembler;
 
     fn block_executor_factory(&self) -> &Self::BlockExecutorFactory {
         self
@@ -1831,8 +2060,8 @@ impl ConfigureEvm for ArcEvmConfig {
         &self.block_assembler
     }
 
-    fn evm_env(&self, header: &Header) -> Result<EvmEnv<SpecId>, Self::Error> {
-        self.inner.evm_env(header)
+    fn evm_env(&self, header: &ArcHeader) -> Result<EvmEnv<SpecId>, Self::Error> {
+        Ok(self.inner.evm_env(header.inner())?)
     }
 
     fn builder_for_next_block<'a, DB: Database + 'a>(
@@ -1850,8 +2079,7 @@ impl ConfigureEvm for ArcEvmConfig {
         // Create EVM environment for the system call
         let mut system_evm = self.inner.evm_with_env(
             &mut *db,
-            self.inner
-                .next_evm_env(parent, &attributes)
+            self.next_evm_env(parent.header(), &attributes)
                 .inspect_err(|err| {
                     tracing::error!(error = ?err, "Failed to create EVM environment");
                 })?,
@@ -1860,11 +2088,13 @@ impl ConfigureEvm for ArcEvmConfig {
         // Override the gas limit with the gas limit from the ProtocolConfig contract.
         // ADR-0003: use chainspec bounds; fall back to chainspec default when ProtocolConfig
         // is unavailable or returns an out-of-bounds value.
-        let chain_spec = self.inner.chain_spec().as_ref();
-        let fee_params = retrieve_fee_params(&mut system_evm).inspect_err(|err| {
-                tracing::warn!(error = ?err, "Failed to get fee params from ProtocolConfig, using default gas limit");
-            }).ok();
-        let next_block_height = parent.number.checked_add(1).expect("block number overflow");
+        let chain_spec = self.chain_spec().as_ref();
+        let fee_params = retrieve_fee_params(&mut system_evm)
+            .map_err(ArcEvmConfigError::protocol_config_database)?;
+        let next_block_height = parent
+            .number()
+            .checked_add(1)
+            .expect("block number overflow");
 
         let gas_limit_config = chain_spec.block_gas_limit_config(next_block_height);
         attributes.gas_limit = expected_gas_limit(fee_params.as_ref(), &gas_limit_config);
@@ -1878,48 +2108,103 @@ impl ConfigureEvm for ArcEvmConfig {
 
     fn next_evm_env(
         &self,
-        parent: &Header,
+        parent: &ArcHeader,
         attributes: &NextBlockEnvAttributes,
     ) -> Result<EvmEnv, Self::Error> {
-        self.inner.next_evm_env(parent, attributes)
+        Ok(self.inner.next_evm_env(parent.inner(), attributes)?)
     }
 
     fn context_for_block<'a>(
         &self,
-        block: &'a SealedBlock<reth_ethereum::Block>,
-    ) -> Result<EthBlockExecutionCtx<'a>, Self::Error> {
-        self.inner.context_for_block(block)
+        block: &'a SealedBlock<ArcBlock>,
+    ) -> Result<ArcBlockExecutionCtx<'a>, Self::Error> {
+        // Cannot delegate: the returned context borrows from `block`, and reth's is typed on a
+        // stock-header block, so a converted one would be a temporary. Mirrors
+        // `EthEvmConfig::context_for_block` except for `ommers`.
+        let header = block.header().inner();
+        Ok(ArcBlockExecutionCtx {
+            inner: EthBlockExecutionCtx {
+                tx_count_hint: Some(block.transaction_count()),
+                parent_hash: header.parent_hash,
+                parent_beacon_block_root: header.parent_beacon_block_root,
+                // The context takes stock headers and an `ArcBlock`'s ommers are `ArcHeader`s, so
+                // passing them through would need a temporary. They feed only the pre-Paris block
+                // reward, and Paris is active at genesis on every Arc network.
+                ommers: &[],
+                withdrawals: block
+                    .body()
+                    .withdrawals
+                    .as_ref()
+                    .map(|w| Cow::Borrowed(w.as_slice())),
+                extra_data: header.extra_data.clone(),
+                slot_number: header.slot_number,
+            },
+            // Re-executing a full block (import, download): check the header's commitment against
+            // this block's own post-execution registry state.
+            expected_next_block_validator_set_hash: block
+                .header()
+                .fields()
+                .map(|fields| fields.next_block_validator_set_hash),
+        })
     }
 
     fn context_for_next_block(
         &self,
-        parent: &SealedHeader,
+        parent: &SealedHeader<ArcHeader>,
         attributes: Self::NextBlockEnvCtx,
-    ) -> Result<EthBlockExecutionCtx<'_>, Self::Error> {
-        let mut ctx = self.inner.context_for_next_block(parent, attributes)?;
+    ) -> Result<ArcBlockExecutionCtx<'_>, Self::Error> {
+        // The context borrows from `self`, not from `parent`, so a converted parent is enough.
+        let parent = SealedHeader::new(parent.inner().clone(), parent.hash());
+        let mut ctx = self.inner.context_for_next_block(&parent, attributes)?;
         // Clearing extra_data as the executor will supply it after execution.
         ctx.extra_data = Default::default();
-        Ok(ctx)
+        Ok(ArcBlockExecutionCtx {
+            inner: ctx,
+            // Building a new block: the assembler stamps the hash after execution, so there is
+            // nothing to check here.
+            expected_next_block_validator_set_hash: None,
+        })
     }
 }
 
-impl ConfigureEngineEvm<ExecutionData> for ArcEvmConfig {
-    fn evm_env_for_payload(&self, payload: &ExecutionData) -> Result<EvmEnvFor<Self>, Self::Error> {
-        self.inner.evm_env_for_payload(payload)
+// Arc's engine types carry `ArcExecutionData`, so the engine-EVM config is implemented over that
+// carrier. Each method delegates to the stock Ethereum EVM config over the wrapped inner
+// `ExecutionData`. The EVM environment derives from standard fields only, never the Arc fields.
+impl ConfigureEngineEvm<ArcExecutionData> for ArcEvmConfig {
+    fn evm_env_for_payload(
+        &self,
+        payload: &ArcExecutionData,
+    ) -> Result<EvmEnvFor<Self>, Self::Error> {
+        Ok(self.inner.evm_env_for_payload(payload.inner())?)
     }
 
     fn context_for_payload<'a>(
         &self,
-        payload: &'a ExecutionData,
+        payload: &'a ArcExecutionData,
     ) -> Result<ExecutionCtxFor<'a, Self>, Self::Error> {
-        self.inner.context_for_payload(payload)
+        let inner = self.inner.context_for_payload(payload.inner())?;
+        Ok(ArcBlockExecutionCtx {
+            inner,
+            // Executing a proposed payload (`newPayload`): check the header's commitment against the
+            // block's own post-execution registry state.
+            expected_next_block_validator_set_hash: payload
+                .arc_fields()
+                .map(|fields| fields.next_block_validator_set_hash),
+        })
     }
 
     fn tx_iterator_for_payload(
         &self,
-        payload: &ExecutionData,
+        payload: &ArcExecutionData,
     ) -> Result<impl ExecutableTxIterator<Self>, Self::Error> {
-        self.inner.tx_iterator_for_payload(payload)
+        let transactions = payload.inner().payload.transactions().clone();
+        let convert = |encoded: Bytes| {
+            let tx = ArcTxEnvelope::decode_2718_exact(encoded.as_ref()).map_err(AnyError::new)?;
+            let signer = tx.try_recover().map_err(AnyError::new)?;
+            Ok::<_, AnyError>(tx.with_signer(signer))
+        };
+
+        Ok((transactions, convert))
     }
 }
 
@@ -1929,11 +2214,15 @@ mod tests {
     use crate::frame_result::BeforeFrameInitResult;
 
     use crate::log::Transfer;
-    use alloy_consensus::Block;
-    use alloy_primitives::{address, Bytes, B256, U256};
+    use alloy_consensus::{Block, BlockBody, Signed, TxLegacy};
+    use alloy_eips::eip4895::{Withdrawal, Withdrawals};
+    use alloy_primitives::{address, Bytes, Signature, B256, U256};
     use alloy_rpc_types_engine::ExecutionData;
     use alloy_sol_types::SolEvent;
-    use arc_execution_config::chainspec::{localdev_with_hardforks, DEVNET, LOCAL_DEV, TESTNET};
+    use arc_consensus_types::header::{ArcHeaderFieldsV1, EncryptedApsStateRoot};
+    use arc_execution_config::chainspec::{
+        localdev_with_hardforks, ArcChainSpec, DEVNET, LOCAL_DEV, TESTNET,
+    };
     use arc_precompiles::precompile_provider::ArcPrecompileProvider;
     use arc_precompiles::{native_coin_control, NATIVE_COIN_CONTROL_ADDRESS};
     use reth_chainspec::{EthChainSpec, ForkCondition};
@@ -2000,7 +2289,7 @@ mod tests {
             .with_cfg(cfg_env)
             .with_block(block_env);
         let mut instruction = EthInstructions::new_mainnet_with_spec(spec);
-        let precompiles = ArcPrecompileProvider::create_precompiles_map(spec, hardfork_flags);
+        let precompiles = ArcPrecompileProvider::create_precompiles_map(&ctx, hardfork_flags);
         let inspector = NoOpInspector {};
 
         insert_arc_selfdestruct_instruction(&mut instruction, hardfork_flags);
@@ -2037,7 +2326,7 @@ mod tests {
 
         assert_eq!(evm.inner.instruction.spec, SpecId::TANGERINE);
         assert_eq!(
-            evm.inner.instruction.instruction_table[opcode::DELEGATECALL as usize].static_gas(),
+            evm.inner.instruction.gas_table()[opcode::DELEGATECALL as usize],
             700
         );
 
@@ -2049,9 +2338,32 @@ mod tests {
 
         assert_eq!(evm.inner.instruction.spec, SpecId::TANGERINE);
         assert_eq!(
-            evm.inner.instruction.instruction_table[opcode::DELEGATECALL as usize].static_gas(),
+            evm.inner.instruction.gas_table()[opcode::DELEGATECALL as usize],
             700
         );
+    }
+
+    #[test]
+    fn factory_applies_trace_input_limit() {
+        assert_eq!(MAX_TRACE_BYTES_DEFAULT.get(), 64 * 1024 * 1024);
+        let factory = ArcEvmFactory::new(LOCAL_DEV.clone());
+        let evm = factory.create_evm_with_inspector(
+            InMemoryDB::default(),
+            evm_env_with_spec(SpecId::PRAGUE),
+            NoOpInspector {},
+        );
+        assert_eq!(evm.max_trace_bytes, MAX_TRACE_BYTES_DEFAULT);
+
+        let limit = NonZeroUsize::new(4096).unwrap();
+        let factory = factory.with_max_trace_bytes(limit);
+        let evm = factory.create_evm(InMemoryDB::default(), evm_env_with_spec(SpecId::PRAGUE));
+        assert_eq!(evm.max_trace_bytes, limit);
+        let evm = factory.create_evm_with_inspector(
+            InMemoryDB::default(),
+            evm_env_with_spec(SpecId::PRAGUE),
+            NoOpInspector {},
+        );
+        assert_eq!(evm.max_trace_bytes, limit);
     }
 
     fn create_db(accounts: &[(Address, u64)]) -> InMemoryDB {
@@ -2078,6 +2390,27 @@ mod tests {
             (ArcHardfork::Zero5, ForkCondition::Block(0)),
             (ArcHardfork::Zero6, ForkCondition::Block(0)),
         ])
+    }
+
+    const PRE_ZERO9_FORKS: [(ArcHardfork, ForkCondition); 6] = [
+        (ArcHardfork::Zero3, ForkCondition::Block(0)),
+        (ArcHardfork::Zero4, ForkCondition::Block(0)),
+        (ArcHardfork::Zero5, ForkCondition::Block(0)),
+        (ArcHardfork::Zero6, ForkCondition::Block(0)),
+        (ArcHardfork::Zero7, ForkCondition::Timestamp(0)),
+        (ArcHardfork::Zero8, ForkCondition::Timestamp(0)),
+    ];
+
+    /// Localdev with every Arc hardfork up to Zero8, so it differs from
+    /// [`zero9_chain_spec`] only in Zero9.
+    fn pre_zero9_chain_spec() -> Arc<ArcChainSpec> {
+        localdev_with_hardforks(&PRE_ZERO9_FORKS)
+    }
+
+    fn zero9_chain_spec() -> Arc<ArcChainSpec> {
+        let mut forks = PRE_ZERO9_FORKS.to_vec();
+        forks.push((ArcHardfork::Zero9, ForkCondition::Timestamp(0)));
+        localdev_with_hardforks(&forks)
     }
 
     fn mark_blocklisted(db: &mut InMemoryDB, address: Address) {
@@ -2107,6 +2440,7 @@ mod tests {
             caller,
             return_memory_offset: 0..1,
             reservoir: 0,
+            charged_new_account_state_gas: false,
         })
     }
 
@@ -2233,7 +2567,13 @@ mod tests {
         PrecompilesMap,
     > {
         let spec = SpecId::PRAGUE;
-        let precompiles = ArcPrecompileProvider::create_precompiles_map(spec, hardfork_flags);
+        let cfg_env = CfgEnv::new()
+            .with_chain_id(LOCAL_DEV.chain_id())
+            .with_spec_and_mainnet_gas_params(spec);
+        let ctx = EthEvmContext::new(InMemoryDB::default(), spec)
+            .with_cfg(cfg_env)
+            .with_block(BlockEnv::default());
+        let precompiles = ArcPrecompileProvider::create_precompiles_map(&ctx, hardfork_flags);
         create_test_evm_with_precompiles(db, hardfork_flags, precompiles)
     }
 
@@ -2269,20 +2609,17 @@ mod tests {
 
         // Create test setup
         let chain_spec = LOCAL_DEV.clone();
-        let inner_config = EthEvmConfig::new_with_evm_factory(
-            chain_spec.clone(),
-            ArcEvmFactory::new(chain_spec.clone()),
-        );
-        let evm_config = ArcEvmConfig::new(inner_config);
+        let evm_config =
+            ArcEvmConfig::new(chain_spec.clone(), ArcEvmFactory::new(chain_spec.clone()));
         let mut db = State::builder().build();
-        let parent_header = Header {
+        let parent_header = ArcHeader::legacy(alloy_consensus::Header {
             number: 1,
             gas_limit: 30_000_000,
             gas_used: 21_000,
             base_fee_per_gas: Some(1_000_000_000), // 1 gwei
             timestamp: 1000,
             ..Default::default()
-        };
+        });
         let sealed_parent = SealedHeader::new(parent_header, B256::ZERO);
 
         let attributes = NextBlockEnvAttributes {
@@ -2300,6 +2637,99 @@ mod tests {
         assert!(
             result.is_ok(),
             "builder_for_next_block should succeed when ProtocolConfig is absent"
+        );
+    }
+
+    #[derive(Debug, thiserror::Error)]
+    #[error("forced ProtocolConfig database read failure")]
+    struct ForcedProtocolConfigReadError;
+    impl revm::database_interface::DBErrorMarker for ForcedProtocolConfigReadError {}
+
+    #[derive(Debug)]
+    struct ProtocolConfigReadFailingDb {
+        inner: InMemoryDB,
+    }
+
+    impl revm::Database for ProtocolConfigReadFailingDb {
+        type Error = ForcedProtocolConfigReadError;
+
+        fn basic(
+            &mut self,
+            address: Address,
+        ) -> Result<Option<revm::state::AccountInfo>, Self::Error> {
+            if address == arc_execution_config::protocol_config::PROTOCOL_CONFIG_ADDRESS {
+                return Err(ForcedProtocolConfigReadError);
+            }
+            <InMemoryDB as revm::Database>::basic(&mut self.inner, address)
+                .map_err(|infallible: core::convert::Infallible| match infallible {})
+        }
+
+        fn code_by_hash(&mut self, code_hash: B256) -> Result<Bytecode, Self::Error> {
+            <InMemoryDB as revm::Database>::code_by_hash(&mut self.inner, code_hash)
+                .map_err(|infallible: core::convert::Infallible| match infallible {})
+        }
+
+        fn storage(
+            &mut self,
+            address: Address,
+            index: revm::primitives::StorageKey,
+        ) -> Result<revm::primitives::StorageValue, Self::Error> {
+            if address == arc_execution_config::protocol_config::PROTOCOL_CONFIG_ADDRESS {
+                return Err(ForcedProtocolConfigReadError);
+            }
+            <InMemoryDB as revm::Database>::storage(&mut self.inner, address, index)
+                .map_err(|infallible: core::convert::Infallible| match infallible {})
+        }
+
+        fn block_hash(&mut self, number: u64) -> Result<B256, Self::Error> {
+            <InMemoryDB as revm::Database>::block_hash(&mut self.inner, number)
+                .map_err(|infallible: core::convert::Infallible| match infallible {})
+        }
+    }
+
+    #[test]
+    fn test_builder_for_next_block_database_error_aborts() {
+        let chain_spec = LOCAL_DEV.clone();
+        let evm_config =
+            ArcEvmConfig::new(chain_spec.clone(), ArcEvmFactory::new(chain_spec.clone()));
+        let mut db = State::builder()
+            .with_database(ProtocolConfigReadFailingDb {
+                inner: InMemoryDB::default(),
+            })
+            .build();
+        let parent_header = ArcHeader::legacy(alloy_consensus::Header {
+            number: 1,
+            gas_limit: 30_000_000,
+            gas_used: 21_000,
+            base_fee_per_gas: Some(1_000_000_000),
+            timestamp: 1000,
+            ..Default::default()
+        });
+        let sealed_parent = SealedHeader::new(parent_header, B256::ZERO);
+
+        let attributes = NextBlockEnvAttributes {
+            timestamp: 1001,
+            prev_randao: B256::ZERO,
+            suggested_fee_recipient: Address::repeat_byte(0x42),
+            gas_limit: 30_000_000,
+            parent_beacon_block_root: None,
+            withdrawals: None,
+            extra_data: Default::default(),
+            slot_number: None,
+        };
+
+        let err = evm_config
+            .builder_for_next_block(&mut db, &sealed_parent, attributes)
+            .err()
+            .expect("builder_for_next_block must abort on ProtocolConfig database faults");
+        let message = err.to_string();
+        assert!(
+            message.contains("ProtocolConfig fee params database error"),
+            "expected ConfigureEvm error wrapper, got: {message}"
+        );
+        assert!(
+            message.contains("forced ProtocolConfig database read failure"),
+            "expected underlying DB error to be preserved, got: {message}"
         );
     }
 
@@ -2516,6 +2946,43 @@ mod tests {
             result.result.is_success(),
             "pre-Zero7 system call should preserve old fail-open SELFDESTRUCT behavior"
         );
+    }
+
+    #[rstest]
+    #[case::transact(false, false)]
+    #[case::inspect(true, false)]
+    #[case::replay(false, true)]
+    fn system_transactions_are_rejected_before_execution(
+        #[case] inspect: bool,
+        #[case] replay: bool,
+        #[values(arc_primitives::SYSTEM_ADDRESS, ADDRESS_A)] caller: Address,
+        #[values(
+            revm_primitives::TxKind::Call(ADDRESS_B),
+            revm_primitives::TxKind::Create
+        )]
+        kind: revm_primitives::TxKind,
+    ) {
+        let chain_spec = LOCAL_DEV.clone();
+        let envelope = ArcTxEnvelope::new_system_tx(chain_spec.chain_id(), 0, kind, Bytes::new());
+        let tx = <TxEnv as alloy_evm::FromRecoveredTx<ArcTxEnvelope>>::from_recovered_tx(
+            &envelope, caller,
+        );
+        let mut evm = create_arc_evm(chain_spec, create_db(&[(caller, 1000)]));
+        evm.inspect = inspect;
+
+        let result = if replay {
+            evm.inner.ctx.set_tx(tx);
+            evm.replay().map(|_| ())
+        } else {
+            alloy_evm::Evm::transact_raw(&mut evm, tx).map(|_| ())
+        };
+
+        assert!(
+            matches!(result, Err(EVMError::Transaction(InvalidTransaction::Str(ref message)))
+                if message == "system transactions are not supported"),
+            "expected system transaction rejection, got {result:?}"
+        );
+        assert!(evm.finalize().is_empty(), "rejection must not change state");
     }
 
     /// Under Zero5, Arc self-emits EIP-7708 Transfer logs for CALL/CREATE value transfers.
@@ -2774,6 +3241,165 @@ mod tests {
             },
             "rejected CREATE2 should still carry the precomputed custom address"
         );
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    enum CreateScenario {
+        /// An EOA sends a value-bearing CREATE transaction.
+        TopLevel,
+        /// A factory contract runs a value-bearing CREATE.
+        Nested,
+    }
+
+    #[derive(Debug)]
+    enum CreateExpected {
+        /// The transaction is rejected as blocklisted before execution.
+        Invalid,
+        Executed {
+            success: bool,
+            creator_nonce: u64,
+        },
+    }
+
+    const CREATE_SENDER: Address = address!("5555555555555555555555555555555555555555");
+    const CREATE_FACTORY: Address = address!("6666666666666666666666666666666666666666");
+    // Derived by hand with `cast compute-address <creator> --nonce <n>`.
+    const SENDER_CREATED_AT_NONCE_0: Address = address!("3add2a25f91d1a73785a204ac8fb006a0fc5344b");
+    const FACTORY_CREATED_AT_NONCE_1: Address =
+        address!("73c4a97892c8afb97f81d2484cf310451d5abb12");
+
+    /// A value-bearing CREATE to a blocklisted address. From Zero9 the transaction is invalid. A
+    /// nested creation reverts and leaves the creator nonce unchanged on both sides of the fork.
+    #[rstest]
+    #[case::top_level_initcode_reverts(
+        CreateScenario::TopLevel,
+        false,
+        true,
+        CreateExpected::Executed { success: false, creator_nonce: 1 }
+    )]
+    #[case::top_level_blocked_pre_zero9(
+        CreateScenario::TopLevel,
+        true,
+        false,
+        CreateExpected::Executed { success: false, creator_nonce: 0 }
+    )]
+    #[case::top_level_blocked(CreateScenario::TopLevel, true, true, CreateExpected::Invalid)]
+    #[case::nested_initcode_reverts_pre_zero9(
+        CreateScenario::Nested,
+        false,
+        false,
+        CreateExpected::Executed { success: true, creator_nonce: 2 }
+    )]
+    #[case::nested_initcode_reverts(
+        CreateScenario::Nested,
+        false,
+        true,
+        CreateExpected::Executed { success: true, creator_nonce: 2 }
+    )]
+    #[case::nested_blocked_pre_zero9(
+        CreateScenario::Nested,
+        true,
+        false,
+        CreateExpected::Executed { success: true, creator_nonce: 1 }
+    )]
+    #[case::nested_blocked(
+        CreateScenario::Nested,
+        true,
+        true,
+        CreateExpected::Executed { success: true, creator_nonce: 1 }
+    )]
+    fn test_value_create_to_blocklisted_address(
+        #[case] scenario: CreateScenario,
+        #[case] blocked: bool,
+        #[case] zero9: bool,
+        #[case] expected: CreateExpected,
+        #[values(false, true)] inspect: bool,
+    ) {
+        use revm_primitives::TxKind;
+
+        let revert_initcode = [opcode::PUSH1, 0, opcode::PUSH1, 0, opcode::REVERT];
+        let amount = U256::from(100);
+        let mut db = create_db(&[(CREATE_SENDER, 1000)]);
+
+        let (creator, created, tx_kind, tx_value, tx_data) = match scenario {
+            CreateScenario::TopLevel => (
+                CREATE_SENDER,
+                SENDER_CREATED_AT_NONCE_0,
+                TxKind::Create,
+                amount,
+                Bytes::copy_from_slice(&revert_initcode),
+            ),
+            CreateScenario::Nested => {
+                let runtime = create_with_value_bytecode(&revert_initcode, amount);
+                db.insert_account_info(
+                    CREATE_FACTORY,
+                    AccountInfo {
+                        balance: U256::from(1000),
+                        nonce: 1,
+                        code_hash: runtime.hash_slow(),
+                        code: Some(runtime),
+                        account_id: None,
+                    },
+                );
+                (
+                    CREATE_FACTORY,
+                    FACTORY_CREATED_AT_NONCE_1,
+                    TxKind::Call(CREATE_FACTORY),
+                    U256::ZERO,
+                    Bytes::new(),
+                )
+            }
+        };
+        if blocked {
+            mark_blocklisted(&mut db, created);
+        }
+
+        let chain_spec = if zero9 {
+            zero9_chain_spec()
+        } else {
+            pre_zero9_chain_spec()
+        };
+        let mut evm = create_arc_evm(chain_spec.clone(), db);
+        let tx = TxEnv {
+            caller: CREATE_SENDER,
+            kind: tx_kind,
+            value: tx_value,
+            data: tx_data,
+            gas_limit: 200_000,
+            gas_price: 0,
+            chain_id: Some(chain_spec.chain_id()),
+            ..Default::default()
+        };
+        let outcome = if inspect {
+            evm.inspect_tx(tx)
+        } else {
+            evm.inner.ctx.set_tx(tx);
+            evm.replay()
+        };
+
+        match expected {
+            CreateExpected::Invalid => match outcome {
+                Err(EVMError::Transaction(InvalidTransaction::Str(msg))) => {
+                    assert_eq!(msg, ERR_BLOCKED_ADDRESS);
+                }
+                other => panic!("expected a blocklist rejection, got: {other:?}"),
+            },
+            CreateExpected::Executed {
+                success,
+                creator_nonce,
+            } => {
+                let ResultAndState { result, state } = outcome.expect("transaction should execute");
+                assert_eq!(
+                    result.is_success(),
+                    success,
+                    "unexpected result: {result:?}"
+                );
+                assert_eq!(
+                    state.get(&creator).expect("creator in state").info.nonce,
+                    creator_nonce
+                );
+            }
+        }
     }
 
     struct BlocklistTestCase {
@@ -3091,8 +3717,7 @@ mod tests {
     fn selfdestruct_static_gas_is_5000() {
         let db = InMemoryDB::default();
         let evm = create_arc_evm(LOCAL_DEV.clone(), db);
-        let static_gas =
-            evm.inner.instruction.instruction_table[SELFDESTRUCT as usize].static_gas();
+        let static_gas = evm.inner.instruction.gas_table()[SELFDESTRUCT as usize];
         assert_eq!(
             static_gas, 5000,
             "SELFDESTRUCT static gas must be 5000 (EIP-150)"
@@ -3230,6 +3855,7 @@ mod tests {
                 is_static: false,
                 return_memory_offset: 0..0,
                 reservoir: 0,
+                charged_new_account_state_gas: false,
             })),
             memory: SharedMemory::default(),
             depth: 0,
@@ -3250,6 +3876,90 @@ mod tests {
         assert!(
             !is_account_cold(&evm, ADDRESS_B),
             "checkpointed selfdestruct probe should not make an already-warm target cold"
+        );
+    }
+
+    /// Covers the Zero7 checkpoint branch reached only when the selfdestructed
+    /// transfer target is cold, i.e. the selfdestruct happened in an earlier
+    /// transaction. `transfer_to_selfdestruct_account` covers the same-transaction
+    /// (warm) corner case.
+    #[rstest]
+    #[case::no_zero7(&[ArcHardfork::Zero4, ArcHardfork::Zero5], false)]
+    #[case::zero7_enabled(
+        &[
+            ArcHardfork::Zero4,
+            ArcHardfork::Zero5,
+            ArcHardfork::Zero6,
+            ArcHardfork::Zero7,
+        ],
+        true
+    )]
+    fn transfer_to_cold_selfdestruct_account(
+        #[case] hardforks: &[ArcHardfork],
+        #[case] expected_target_is_cold: bool,
+    ) {
+        let db = InMemoryDB::default();
+        let mut evm = create_test_evm(db, ArcHardforkFlags::with(hardforks));
+
+        // Load native coin control account
+        let spec_id = evm.ctx().cfg.spec;
+        let journal = evm.ctx_mut().journal_mut();
+        journal.load_account(NATIVE_COIN_CONTROL_ADDRESS).unwrap();
+
+        // 1. Prepare ADDRESS_B as a destructed account, then commit so it enters
+        // the next transaction cold.
+        journal
+            .load_account_mut_optional_code(ADDRESS_A, false)
+            .expect("load ADDRESS_A")
+            .set_balance(U256::from(100));
+        journal.load_account(ADDRESS_B).expect("load ADDRESS_B");
+        journal
+            .create_account_checkpoint(ADDRESS_A, ADDRESS_B, U256::from(100), spec_id)
+            .unwrap();
+        journal
+            .selfdestruct(ADDRESS_B, ADDRESS_A, false)
+            .expect("selfdestruct");
+        journal.commit_tx();
+
+        // 2. Prepare frame to transfer balance from ADDRESS_A to ADDRESS_B
+        let mut frame = FrameInit {
+            frame_input: FrameInput::Call(Box::new(CallInputs {
+                scheme: CallScheme::Call,
+                target_address: ADDRESS_B,
+                bytecode_address: ADDRESS_A,
+                known_bytecode: (
+                    revm_primitives::B256::ZERO,
+                    revm::bytecode::Bytecode::default(),
+                ),
+                value: CallValue::Transfer(U256::from(100)),
+                input: CallInput::Bytes(Bytes::new()),
+                gas_limit: 100_000,
+                caller: ADDRESS_A,
+                is_static: false,
+                return_memory_offset: 0..0,
+                reservoir: 0,
+                charged_new_account_state_gas: false,
+            })),
+            memory: SharedMemory::default(),
+            depth: 0,
+        };
+
+        assert!(
+            is_account_cold(&evm, ADDRESS_B),
+            "selfdestructed target should be cold at the start of a new transaction"
+        );
+
+        // 3. Should revert on transferring to destructed account
+        let result = evm.before_frame_init(&mut frame);
+        assert!(
+            matches!(result, Ok(BeforeFrameInitResult::Reverted(_))),
+            "expect revert on transferring to destructed account"
+        );
+
+        assert_eq!(
+            is_account_cold(&evm, ADDRESS_B),
+            expected_target_is_cold,
+            "unexpected target warmth after selfdestruct probe for hardforks {hardforks:?}"
         );
     }
 
@@ -3384,48 +4094,131 @@ mod tests {
     // though simply validating against the presence of the extra_data is more explicit.
     // To do this though, we need to clear the extra_data vs. blindly copying it over from a parent
     // when building context for the next block.
-    #[test]
-    fn context_for_payload_preserves_extra_data() {
+    fn wrap_v1(inner: ExecutionData) -> ArcExecutionData {
+        ArcExecutionData::v1(
+            inner,
+            ArcHeaderFieldsV1 {
+                height: 0,
+                fork_id: 0,
+                timestamp_nanos: 0,
+                proposer: Address::ZERO.into(),
+                encrypted_aps_state_root: EncryptedApsStateRoot::ZERO,
+                next_block_validator_set_hash: B256::ZERO,
+            },
+        )
+    }
+
+    // The engine EVM config reads only the inner stock payload, so both carriers must preserve
+    // extra_data. The Arc fields on a V1 carrier never feed the EVM environment.
+    #[rstest]
+    #[case::legacy(ArcExecutionData::legacy)]
+    #[case::v1(wrap_v1)]
+    fn context_for_payload_preserves_extra_data(
+        #[case] wrap: fn(ExecutionData) -> ArcExecutionData,
+    ) {
         let chain_spec = LOCAL_DEV.clone();
-        let evm_config = ArcEvmConfig::new(EthEvmConfig::new_with_evm_factory(
-            chain_spec.clone(),
-            ArcEvmFactory::new(chain_spec.clone()),
-        ));
+        let evm_config =
+            ArcEvmConfig::new(chain_spec.clone(), ArcEvmFactory::new(chain_spec.clone()));
 
         let block: Block<TransactionSigned> = Block {
-            header: Header {
+            header: alloy_consensus::Header {
                 extra_data: arc_execution_config::gas_fee::encode_base_fee_to_bytes(12345),
                 ..Default::default()
             },
             ..Default::default()
         };
-        let payload = ExecutionData::from_block_unchecked(B256::ZERO, &block);
+        let payload = wrap(ExecutionData::from_block_unchecked(B256::ZERO, &block));
 
         let ctx = evm_config
             .context_for_payload(&payload)
             .expect("context_for_payload must succeed");
 
         assert!(
-            !ctx.extra_data.is_empty(),
+            !ctx.inner.extra_data.is_empty(),
             "context_for_payload must preserve extra_data from the payload — \
              the executor relies on it being non-empty to trigger base fee validation"
+        );
+    }
+
+    // The other two engine-EVM entry points read only the inner stock payload, never the Arc
+    // fields. Feed the same inner data through a Legacy and a V1 carrier: `wrap_v1` zeroes every
+    // Arc field while the inner header carries a non-zero number, timestamp, and beneficiary, so a
+    // V1 delegation that read an Arc field would build a different env from the Legacy one.
+    #[test]
+    fn engine_evm_entry_points_ignore_the_arc_fields() {
+        use reth_evm::ExecutableTxTuple;
+
+        let chain_spec = LOCAL_DEV.clone();
+        let evm_config =
+            ArcEvmConfig::new(chain_spec.clone(), ArcEvmFactory::new(chain_spec.clone()));
+
+        let block: Block<TransactionSigned> = Block {
+            header: alloy_consensus::Header {
+                number: 7,
+                timestamp: 1_800_000_000,
+                beneficiary: ADDRESS_A,
+                ..Default::default()
+            },
+            body: BlockBody {
+                transactions: vec![TransactionSigned::new_unhashed(
+                    TxLegacy::default().into(),
+                    Signature::test_signature(),
+                )],
+                ..Default::default()
+            },
+        };
+        let inner = ExecutionData::from_block_unchecked(B256::ZERO, &block);
+        let legacy = ArcExecutionData::legacy(inner.clone());
+        let v1 = wrap_v1(inner);
+
+        let env_legacy = evm_config
+            .evm_env_for_payload(&legacy)
+            .expect("evm_env_for_payload must succeed over the Legacy carrier");
+        let env_v1 = evm_config
+            .evm_env_for_payload(&v1)
+            .expect("evm_env_for_payload must succeed over the V1 carrier");
+        assert_eq!(
+            env_legacy.block_env, env_v1.block_env,
+            "the Arc fields must not change the derived EVM block env"
+        );
+        assert_eq!(
+            env_legacy.block_env.beneficiary, ADDRESS_A,
+            "the block env must read the inner header's beneficiary, not the zeroed Arc proposer"
+        );
+
+        // The iterator is a `(raw txs, converter)` tuple; count the raw side so the assertion pins
+        // the transaction count without running sender recovery.
+        let raw_tx_count = |data: &ArcExecutionData| {
+            let (raw, _convert) = evm_config
+                .tx_iterator_for_payload(data)
+                .expect("tx_iterator_for_payload must succeed over either carrier")
+                .into_parts();
+            raw.into_iter().count()
+        };
+        assert_eq!(
+            raw_tx_count(&legacy),
+            1,
+            "the iterator must yield the block's one transaction"
+        );
+        assert_eq!(
+            raw_tx_count(&v1),
+            raw_tx_count(&legacy),
+            "the Arc fields must not change the iterated transactions"
         );
     }
 
     #[test]
     fn context_for_next_block_clears_extra_data() {
         let chain_spec = LOCAL_DEV.clone();
-        let evm_config = ArcEvmConfig::new(EthEvmConfig::new_with_evm_factory(
-            chain_spec.clone(),
-            ArcEvmFactory::new(chain_spec.clone()),
-        ));
+        let evm_config =
+            ArcEvmConfig::new(chain_spec.clone(), ArcEvmFactory::new(chain_spec.clone()));
 
         // Use a parent with non-empty extra_data to confirm we clear it.
         let parent = SealedHeader::new(
-            Header {
+            ArcHeader::legacy(alloy_consensus::Header {
                 extra_data: arc_execution_config::gas_fee::encode_base_fee_to_bytes(12345),
                 ..Default::default()
-            },
+            }),
             B256::ZERO,
         );
         let attributes = NextBlockEnvAttributes {
@@ -3444,9 +4237,79 @@ mod tests {
             .expect("context_for_next_block must succeed");
 
         assert!(
-            ctx.extra_data.is_empty(),
+            ctx.inner.extra_data.is_empty(),
             "context_for_next_block must clear extra_data so the executor's \
              base fee validation gate does not fire during block building or simulation"
+        );
+    }
+
+    /// `context_for_block` is hand-built rather than delegated, and it runs on every block
+    /// re-execution and state-root recompute. Pins each field it copies, and the one it drops.
+    #[test]
+    fn context_for_block_carries_the_block_fields() {
+        let chain_spec = LOCAL_DEV.clone();
+        let evm_config =
+            ArcEvmConfig::new(chain_spec.clone(), ArcEvmFactory::new(chain_spec.clone()));
+
+        let withdrawals = vec![Withdrawal {
+            index: 7,
+            validator_index: 8,
+            address: ADDRESS_A,
+            amount: 9,
+        }];
+        let header = alloy_consensus::Header {
+            parent_hash: B256::repeat_byte(0xab),
+            parent_beacon_block_root: Some(B256::repeat_byte(0xcd)),
+            extra_data: arc_execution_config::gas_fee::encode_base_fee_to_bytes(12345),
+            slot_number: Some(11),
+            ..Default::default()
+        };
+        let arc_header = ArcHeader::v1(
+            header.clone(),
+            ArcHeaderFieldsV1 {
+                height: header.number,
+                fork_id: 1,
+                timestamp_nanos: header.timestamp * 1_000_000_000,
+                proposer: ADDRESS_A.into(),
+                encrypted_aps_state_root: EncryptedApsStateRoot::ZERO,
+                next_block_validator_set_hash: B256::repeat_byte(0xef),
+            },
+        );
+        let block = SealedBlock::seal_slow(ArcBlock {
+            header: arc_header,
+            body: BlockBody {
+                transactions: vec![ArcTxEnvelope::from(Signed::new_unhashed(
+                    TxLegacy::default(),
+                    Signature::test_signature(),
+                ))],
+                // Arc produces none, so this is only here to prove they are dropped.
+                ommers: vec![ArcHeader::legacy(alloy_consensus::Header::default())],
+                withdrawals: Some(Withdrawals::new(withdrawals.clone())),
+            },
+        });
+
+        let ctx = evm_config
+            .context_for_block(&block)
+            .expect("context_for_block must succeed");
+
+        assert_eq!(ctx.inner.parent_hash, header.parent_hash);
+        assert_eq!(
+            ctx.inner.parent_beacon_block_root,
+            header.parent_beacon_block_root
+        );
+        assert_eq!(ctx.inner.extra_data, header.extra_data);
+        assert_eq!(ctx.inner.slot_number, header.slot_number);
+        assert_eq!(ctx.inner.tx_count_hint, Some(1));
+        assert_eq!(
+            ctx.inner.withdrawals.as_deref(),
+            Some(withdrawals.as_slice())
+        );
+        assert!(ctx.inner.ommers.is_empty());
+        assert_eq!(
+            ctx.expected_next_block_validator_set_hash,
+            Some(B256::repeat_byte(0xef)),
+            "context_for_block must carry the header's next-block validator set hash for finish to \
+             check against post-execution state"
         );
     }
 
@@ -3785,7 +4648,7 @@ mod tests {
             let ctx = EthEvmContext::new(db, spec)
                 .with_cfg(cfg_env)
                 .with_block(BlockEnv::default());
-            let precompiles = ArcPrecompileProvider::create_precompiles_map(spec, hardfork_flags);
+            let precompiles = ArcPrecompileProvider::create_precompiles_map(&ctx, hardfork_flags);
             let mut instruction = EthInstructions::new_mainnet_with_spec(spec);
             insert_arc_selfdestruct_instruction(&mut instruction, hardfork_flags);
 
@@ -4134,7 +4997,7 @@ mod tests {
             let ctx = EthEvmContext::new(db, spec)
                 .with_cfg(cfg_env)
                 .with_block(BlockEnv::default());
-            let precompiles = ArcPrecompileProvider::create_precompiles_map(spec, hardfork_flags);
+            let precompiles = ArcPrecompileProvider::create_precompiles_map(&ctx, hardfork_flags);
             let mut instruction = EthInstructions::new_mainnet_with_spec(spec);
             insert_arc_selfdestruct_instruction(&mut instruction, hardfork_flags);
 
@@ -5352,7 +6215,7 @@ mod tests {
             let ctx = EthEvmContext::new(db, spec)
                 .with_cfg(cfg_env)
                 .with_block(BlockEnv::default());
-            let precompiles = ArcPrecompileProvider::create_precompiles_map(spec, hardfork_flags);
+            let precompiles = ArcPrecompileProvider::create_precompiles_map(&ctx, hardfork_flags);
             let mut instruction = EthInstructions::new_mainnet_with_spec(spec);
             insert_arc_selfdestruct_instruction(&mut instruction, hardfork_flags);
 
@@ -5663,6 +6526,627 @@ mod tests {
             );
         }
 
+        /// Returns bytecode that emits an empty LOG0, expands memory to `size` bytes, burns
+        /// gas down to a small floor, then returns `size` bytes. Expanding memory before the
+        /// burn keeps the final RETURN cheap, so the child succeeds with little gas left.
+        fn log_drain_gas_then_return_bytecode(size: u16) -> Bytes {
+            let [size_hi, size_lo] = size.to_be_bytes();
+            let [word_hi, word_lo] = size
+                .checked_sub(32)
+                .expect("size must cover at least one word")
+                .to_be_bytes();
+            #[rustfmt::skip]
+            let code = vec![
+                PUSH1, 0x00,
+                PUSH1, 0x00,
+                LOG0,              // LOG0(0, 0)
+                PUSH1, 0x00,
+                PUSH2, word_hi, word_lo,
+                MSTORE,            // memory[size-32..size] = 0
+                JUMPDEST,          // offset 11
+                GAS,
+                PUSH2, 0x00, 0x40, // stop once gasleft <= 64
+                LT,                // 64 < gasleft
+                PUSH1, 0x0b,
+                JUMPI,
+                PUSH2, size_hi, size_lo,
+                PUSH1, 0x00,
+                RETURN,            // RETURN(0, size)
+            ];
+            Bytes::from(code)
+        }
+
+        /// Returns bytecode that returns `len` zero bytes.
+        fn return_zeros_bytecode(len: usize) -> Bytes {
+            let [len_hi, len_lo] = u16::try_from(len)
+                .expect("len must fit in PUSH2")
+                .to_be_bytes();
+            Bytes::from(vec![PUSH2, len_hi, len_lo, PUSH1, 0x00, RETURN])
+        }
+
+        /// The trace must report the subcall's final outcome, not only the child's.
+        ///
+        /// The child succeeds and CallFrom then ABI-encodes its output from the gas it
+        /// retained. A large output cannot be paid for: the subcall fails with OOG and the
+        /// child's state and log are reverted, so the transparent child node must be marked
+        /// failed and its log dropped. A small output keeps the child's own success, raw
+        /// output, and log. Either way the node reports the subcall's gas as the wrapper sees it.
+        #[rstest]
+        #[case::completion_fits(32, None)]
+        #[case::completion_oog(32_768, Some("out of gas"))]
+        fn test_call_from_trace_reports_final_subcall_result(
+            #[case] return_size: u16,
+            #[case] expected_error: Option<&str>,
+        ) {
+            use alloy_rpc_types_trace::geth::call::CallConfig;
+            use revm_inspectors::tracing::{TracingInspector, TracingInspectorConfig};
+
+            const TARGET: Address = address!("c000000000000000000000000000000000000031");
+            const REFERENCE: Address = address!("c000000000000000000000000000000000000032");
+            const TX_GAS_LIMIT: u64 = 100_000;
+
+            let call_config = CallConfig {
+                with_log: Some(true),
+                only_top_call: Some(false),
+            };
+            let accounts = [(EOA, U256::from(1_000_000))];
+            let contracts = [
+                (WRAPPER, wrapper_call_bytecode(CALL_FROM_ADDRESS)),
+                (TARGET, log_drain_gas_then_return_bytecode(return_size)),
+            ];
+            // Both callees are warm, so the wrapper pays the same for calling either.
+            let access_list: alloy_eips::eip2930::AccessList = [CALL_FROM_ADDRESS, REFERENCE]
+                .map(|address| alloy_eips::eip2930::AccessListItem {
+                    address,
+                    storage_keys: vec![],
+                })
+                .to_vec()
+                .into();
+            let tx = TxEnv {
+                tx_type: 1, // EIP-2930
+                caller: EOA,
+                kind: TxKind::Call(WRAPPER),
+                gas_limit: TX_GAS_LIMIT,
+                gas_price: 0,
+                chain_id: Some(LOCAL_DEV.chain_id()),
+                data: encode_call_from_input(EOA, TARGET, &[]),
+                access_list,
+                ..Default::default()
+            };
+
+            let untraced = setup_test_evm(&accounts, &contracts, &[WRAPPER])
+                .transact_one(tx.clone())
+                .expect("transact_one should succeed");
+
+            let inspector =
+                TracingInspector::new(TracingInspectorConfig::from_geth_call_config(&call_config));
+            let mut evm =
+                setup_test_evm_with_inspector(&accounts, &contracts, &[WRAPPER], inspector);
+            let result = evm
+                .inspect_one_tx(tx.clone())
+                .expect("inspect_one_tx should succeed");
+            assert_eq!(
+                result, untraced,
+                "tracing must not change the execution result"
+            );
+            let ExecutionResult::Success {
+                gas, logs, output, ..
+            } = &result
+            else {
+                panic!("wrapper should succeed either way, got {result:?}");
+            };
+            let completion_oog = expected_error.is_some();
+            let expected_output = if completion_oog {
+                Bytes::new()
+            } else {
+                use alloy_sol_types::SolCall;
+                use arc_precompiles::call_from::ICallFrom;
+                ICallFrom::callFromCall::abi_encode_returns(&ICallFrom::callFromReturn {
+                    success: true,
+                    returnData: vec![0u8; usize::from(return_size)].into(),
+                })
+                .into()
+            };
+            assert_eq!(
+                output.data(),
+                &expected_output,
+                "wrapper should receive CallFrom's encoding only when completion fits"
+            );
+            assert_eq!(
+                logs.len(),
+                usize::from(!completion_oog),
+                "child's log should persist only when completion fits"
+            );
+
+            // The subcall node must account gas like a plain call from the wrapper: same gas
+            // forwarded, and the wrapper's own cost unchanged. The reference callee returns as
+            // many bytes as CallFrom, so the wrapper's returndata copy costs the same. Raw
+            // nodes are read because the geth builder reports `gas_used = gas` for failures.
+            let mut reference = setup_test_evm_with_inspector(
+                &accounts,
+                &[
+                    (WRAPPER, wrapper_call_bytecode(REFERENCE)),
+                    (REFERENCE, return_zeros_bytecode(expected_output.len())),
+                ],
+                &[WRAPPER],
+                TracingInspector::new(TracingInspectorConfig::from_geth_call_config(&call_config)),
+            );
+            reference
+                .inspect_one_tx(tx)
+                .expect("reference tx should succeed");
+            let gas_of = |nodes: &[revm_inspectors::tracing::types::CallTraceNode]| {
+                let (wrapper, call) = (&nodes[0].trace, &nodes[1].trace);
+                let wrapper_own_gas = wrapper
+                    .gas_used
+                    .checked_sub(call.gas_used)
+                    .expect("wrapper gas includes its call");
+                (call.gas_limit, call.gas_used, wrapper_own_gas)
+            };
+            let (gas_limit, gas_used, wrapper_own_gas) =
+                gas_of(evm.inner.inspector.traces().nodes());
+            let (reference_gas_limit, _, reference_wrapper_own_gas) =
+                gas_of(reference.inner.inspector.traces().nodes());
+            assert_eq!(
+                gas_limit, reference_gas_limit,
+                "subcall node should report the gas forwarded to the precompile"
+            );
+            assert_eq!(
+                wrapper_own_gas, reference_wrapper_own_gas,
+                "subcall node should report the gas the wrapper was charged"
+            );
+            if completion_oog {
+                assert_eq!(gas_used, gas_limit, "a halted subcall spends all its gas");
+            } else {
+                assert!(gas_used < gas_limit, "a successful subcall returns gas");
+            }
+
+            let frame = evm
+                .inner
+                .inspector
+                .with_transaction_gas_limit(TX_GAS_LIMIT)
+                .into_geth_builder()
+                .geth_call_traces(call_config, gas.total_gas_spent());
+            assert_eq!(
+                frame.calls.len(),
+                1,
+                "wrapper should have exactly 1 child call"
+            );
+            let child = &frame.calls[0];
+            assert_eq!(child.from, EOA, "trace should keep the spoofed sender");
+            assert_eq!(child.to, Some(TARGET), "trace should keep the child target");
+            assert_eq!(child.error.as_deref(), expected_error);
+            if completion_oog {
+                assert_eq!(child.output, None, "failed subcall returns no data");
+                assert!(
+                    child.logs.is_empty(),
+                    "reverted child log must not appear in the trace"
+                );
+            } else {
+                assert_eq!(
+                    child.output,
+                    Some(Bytes::from(vec![0u8; usize::from(return_size)])),
+                    "trace should show the child's raw output, not CallFrom's encoding"
+                );
+                assert_eq!(child.logs.len(), 1, "child log should appear in the trace");
+            }
+        }
+
+        /// Every `complete_subcall` path that fails a successful child must reach the
+        /// inspector, and inspected execution must still revert the child's state.
+        #[rstest]
+        #[case::completion_oog(
+            crate::subcall_test::EXCESSIVE_COMPLETE_SUBCALL_ADDRESS,
+            Arc::new(crate::subcall_test::ExcessiveCompleteSubcallPrecompile),
+            "out of gas"
+        )]
+        #[case::completion_error(
+            crate::subcall_test::FAILING_COMPLETE_SUBCALL_ADDRESS,
+            Arc::new(crate::subcall_test::FailingCompleteSubcallPrecompile),
+            "execution reverted"
+        )]
+        #[case::completion_rejects(
+            crate::subcall_test::REJECTING_COMPLETE_SUBCALL_ADDRESS,
+            Arc::new(crate::subcall_test::RejectingCompleteSubcallPrecompile),
+            "execution reverted"
+        )]
+        fn test_trace_reports_completion_failure_of_successful_child(
+            #[case] precompile_address: Address,
+            #[case] precompile: Arc<dyn SubcallPrecompile>,
+            #[case] expected_error: &str,
+        ) {
+            use crate::subcall::AllowedCallers;
+            use alloy_rpc_types_trace::geth::call::CallConfig;
+            use revm_inspectors::tracing::{TracingInspector, TracingInspectorConfig};
+
+            const STORAGE_CONTRACT: Address = address!("c000000000000000000000000000000000000032");
+
+            let call_config = CallConfig {
+                with_log: Some(true),
+                only_top_call: Some(false),
+            };
+            let inspector =
+                TracingInspector::new(TracingInspectorConfig::from_geth_call_config(&call_config));
+            let mut evm = setup_test_evm_with_inspector(
+                &[(EOA, U256::from(1_000_000))],
+                &[
+                    (WRAPPER, wrapper_call_bytecode(precompile_address)),
+                    (STORAGE_CONTRACT, sstore_42_then_drain_gas_bytecode()),
+                ],
+                &[],
+                inspector,
+            );
+            let mut registry = SubcallRegistry::new();
+            registry.register(precompile_address, precompile, AllowedCallers::Unrestricted);
+            evm.subcall_registry = Arc::new(registry);
+
+            let tx = TxEnv {
+                caller: EOA,
+                kind: TxKind::Call(WRAPPER),
+                gas_limit: 100_000,
+                gas_price: 0,
+                chain_id: Some(LOCAL_DEV.chain_id()),
+                data: encode_subcall_test_input(STORAGE_CONTRACT, &[]),
+                ..Default::default()
+            };
+
+            let result_and_state = evm.inspect_tx(tx).expect("inspect_tx should succeed");
+            let ExecutionResult::Success { gas, .. } = &result_and_state.result else {
+                panic!(
+                    "wrapper should catch the failed subcall, got {:?}",
+                    result_and_state.result
+                );
+            };
+            let slot_value = result_and_state
+                .state
+                .get(&STORAGE_CONTRACT)
+                .and_then(|account| account.storage.get(&U256::ZERO))
+                .map(|slot| slot.present_value)
+                .unwrap_or(U256::ZERO);
+            assert_eq!(
+                slot_value,
+                U256::ZERO,
+                "child's SSTORE(0, 42) should be reverted under inspection"
+            );
+
+            let frame = evm
+                .inner
+                .inspector
+                .into_geth_builder()
+                .geth_call_traces(call_config, gas.total_gas_spent());
+            assert_eq!(
+                frame.calls.len(),
+                1,
+                "wrapper should have exactly 1 child call"
+            );
+            let child = &frame.calls[0];
+            assert_eq!(child.to, Some(precompile_address));
+            assert_eq!(child.error.as_deref(), Some(expected_error));
+        }
+
+        // ----- Trace input budget tests -----
+
+        const TRACE_INPUT_CONTRACT: Address = address!("c0000000000000000000000000000000000000aa");
+        const TRACE_INPUT_TARGET: Address = address!("d0000000000000000000000000000000000000aa");
+        const TRACE_INPUT_ARGS_LEN: u16 = 1024;
+        /// Fits two calls of `TRACE_INPUT_ARGS_LEN` bytes, not three.
+        const TRACE_INPUT_LIMIT: usize = 3000;
+
+        /// Returns bytecode making `calls` zero-gas CALLs to `target`, each passing
+        /// memory[0..args_len] as input.
+        fn repeated_call_bytecode(target: Address, calls: usize, args_len: u16) -> Bytes {
+            let [len_hi, len_lo] = args_len.to_be_bytes();
+            let mut code = Vec::new();
+            for _ in 0..calls {
+                #[rustfmt::skip]
+                code.extend_from_slice(&[
+                    PUSH1, 0x00,              // retLen=0
+                    PUSH1, 0x00,              // retOffset=0
+                    PUSH2, len_hi, len_lo,    // argsLen
+                    PUSH1, 0x00,              // argsOffset=0
+                    PUSH1, 0x00,              // value=0
+                    PUSH20,                   // target address follows
+                ]);
+                code.extend_from_slice(target.as_slice());
+                code.extend_from_slice(&[PUSH1, 0x00, CALL, POP]); // gas=0
+            }
+            code.push(STOP);
+            Bytes::from(code)
+        }
+
+        /// Returns a call tracer for the trace input budget tests.
+        fn call_tracer() -> revm_inspectors::tracing::TracingInspector {
+            use alloy_rpc_types_trace::geth::call::CallConfig;
+            use revm_inspectors::tracing::{TracingInspector, TracingInspectorConfig};
+
+            TracingInspector::new(TracingInspectorConfig::from_geth_call_config(
+                &CallConfig::default(),
+            ))
+        }
+
+        type CallTracedEvm = ArcEvm<
+            EthEvmContext<InMemoryDB>,
+            revm_inspectors::tracing::TracingInspector,
+            EthInstructions<EthInterpreter, EthEvmContext<InMemoryDB>>,
+            PrecompilesMap,
+        >;
+
+        /// Returns a call-traced EVM capped at `TRACE_INPUT_LIMIT`, and a tx whose
+        /// contract makes `calls` calls of `TRACE_INPUT_ARGS_LEN` input bytes each.
+        fn trace_input_limited_evm(calls: usize) -> (CallTracedEvm, TxEnv) {
+            let code = repeated_call_bytecode(TRACE_INPUT_TARGET, calls, TRACE_INPUT_ARGS_LEN);
+            let evm = setup_test_evm_with_inspector(
+                &[(EOA, U256::from(1_000_000))],
+                &[(TRACE_INPUT_CONTRACT, code)],
+                &[],
+                call_tracer(),
+            )
+            .with_max_trace_bytes(NonZeroUsize::new(TRACE_INPUT_LIMIT).unwrap());
+            let tx = TxEnv {
+                caller: EOA,
+                kind: TxKind::Call(TRACE_INPUT_CONTRACT),
+                gas_limit: 1_000_000,
+                gas_price: 0,
+                chain_id: Some(LOCAL_DEV.chain_id()),
+                ..Default::default()
+            };
+            (evm, tx)
+        }
+
+        #[test]
+        fn trace_input_over_limit_fails_inspected_tx() {
+            let (mut evm, tx) = trace_input_limited_evm(3);
+
+            match evm.inspect_one_tx(tx) {
+                Err(EVMError::Custom(msg)) => {
+                    assert_eq!(msg, "trace byte limit of 3000 exceeded");
+                }
+                other => panic!("expected trace input limit error, got {other:?}"),
+            }
+        }
+
+        #[test]
+        fn trace_input_budget_resets_per_tx() {
+            // Each tx fits the limit; together they exceed it.
+            let (mut evm, tx) = trace_input_limited_evm(2);
+
+            for _ in 0..2 {
+                let result = evm
+                    .inspect_tx(tx.clone())
+                    .expect("under-limit trace should succeed");
+                assert!(result.result.is_success(), "got {:?}", result.result);
+            }
+        }
+
+        #[test]
+        fn trace_input_limit_ignores_uninspected_tx() {
+            let (mut evm, tx) = trace_input_limited_evm(3);
+            evm.inspect = false;
+
+            let result = AlloyEvmTrait::transact_raw(&mut evm, tx)
+                .expect("uninspected execution should succeed");
+            assert!(result.result.is_success(), "got {:?}", result.result);
+        }
+
+        #[test]
+        fn trace_input_counts_subcall_frames() {
+            let child_data = vec![0u8; usize::from(TRACE_INPUT_ARGS_LEN)];
+            let tx_data = encode_call_from_input(EOA, TRACE_INPUT_TARGET, &child_data);
+            // The tx input alone fits; the CallFrom frame pushes it past the limit.
+            let limit = tx_data.len() + child_data.len() / 2;
+
+            let mut evm = setup_test_evm_with_inspector(
+                &[(EOA, U256::from(1_000_000))],
+                &[(WRAPPER, wrapper_call_bytecode(CALL_FROM_ADDRESS))],
+                &[WRAPPER],
+                call_tracer(),
+            )
+            .with_max_trace_bytes(NonZeroUsize::new(limit).unwrap());
+            let tx = TxEnv {
+                caller: EOA,
+                kind: TxKind::Call(WRAPPER),
+                gas_limit: 1_000_000,
+                gas_price: 0,
+                chain_id: Some(LOCAL_DEV.chain_id()),
+                data: tx_data,
+                ..Default::default()
+            };
+
+            match evm.inspect_one_tx(tx) {
+                Err(EVMError::Custom(msg)) => {
+                    assert_eq!(msg, format!("trace byte limit of {limit} exceeded"));
+                }
+                other => panic!("expected trace input limit error, got {other:?}"),
+            }
+        }
+
+        #[test]
+        fn trace_input_over_limit_in_subcall_child_fails_inspected_tx() {
+            let child_code = repeated_call_bytecode(TRACE_INPUT_TARGET, 3, TRACE_INPUT_ARGS_LEN);
+            let mut evm = setup_test_evm_with_inspector(
+                &[(EOA, U256::from(1_000_000))],
+                &[
+                    (WRAPPER, wrapper_call_bytecode(CALL_FROM_ADDRESS)),
+                    (TRACE_INPUT_CONTRACT, child_code),
+                ],
+                &[WRAPPER],
+                call_tracer(),
+            )
+            .with_max_trace_bytes(NonZeroUsize::new(TRACE_INPUT_LIMIT).unwrap());
+            let tx = TxEnv {
+                caller: EOA,
+                kind: TxKind::Call(WRAPPER),
+                gas_limit: 1_000_000,
+                gas_price: 0,
+                chain_id: Some(LOCAL_DEV.chain_id()),
+                data: encode_call_from_input(EOA, TRACE_INPUT_CONTRACT, &[]),
+                ..Default::default()
+            };
+
+            match evm.inspect_one_tx(tx) {
+                Err(EVMError::Custom(msg)) => {
+                    assert_eq!(msg, "trace byte limit of 3000 exceeded");
+                }
+                other => panic!("expected trace input limit error, got {other:?}"),
+            }
+        }
+
+        /// CallFrom argument length. The ABI `data` inside it is one byte, or empty.
+        const PADDED_CALL_FROM_ARGS: u16 = 32 * 1024;
+        /// Holds the outer calldata and a 1-byte `data` window, not one padded argument.
+        const PADDED_CALL_FROM_BUDGET: usize = 4_000;
+        const _: () = assert!(PADDED_CALL_FROM_ARGS as usize > PADDED_CALL_FROM_BUDGET);
+        /// Charging the argument trips the budget on the first call. Repeated calls are the
+        /// shape that stays under the budget when only the `data` window is charged.
+        const PADDED_CALL_FROM_CALLS: usize = 4;
+
+        /// Copies tx calldata to memory, then calls CallFrom `calls` times with
+        /// `PADDED_CALL_FROM_ARGS` bytes. The tail past the calldata is zero.
+        fn padded_call_from_bytecode(calls: usize, forward_gas: bool) -> Bytes {
+            let [len_hi, len_lo] = PADDED_CALL_FROM_ARGS.to_be_bytes();
+            #[rustfmt::skip]
+            let mut code = vec![
+                CALLDATASIZE,
+                PUSH1, 0x00,
+                PUSH1, 0x00,
+                CALLDATACOPY,
+            ];
+            for _ in 0..calls {
+                #[rustfmt::skip]
+                code.extend_from_slice(&[
+                    PUSH1, 0x00,           // retLen=0
+                    PUSH1, 0x00,           // retOffset=0
+                    PUSH2, len_hi, len_lo, // argsLen
+                    PUSH1, 0x00,           // argsOffset=0
+                    PUSH1, 0x00,           // value=0
+                    PUSH20,
+                ]);
+                code.extend_from_slice(CALL_FROM_ADDRESS.as_slice());
+                if forward_gas {
+                    code.push(GAS);
+                } else {
+                    code.extend_from_slice(&[PUSH1, 0x00]);
+                }
+                code.extend_from_slice(&[CALL, POP]);
+            }
+            code.push(STOP);
+            Bytes::from(code)
+        }
+
+        type TraceInputResult = Result<
+            ExecutionResult<HaltReason>,
+            EVMError<core::convert::Infallible, InvalidTransaction>,
+        >;
+
+        /// An allowlisted caller makes `calls` padded CallFrom calls. With gas forwarded,
+        /// decoding succeeds and the trace shows a `data` window into the argument; with
+        /// zero gas, decoding fails and the trace shows the argument itself.
+        fn inspect_padded_call_from(
+            data: &[u8],
+            forward_gas: bool,
+            calls: usize,
+            budget: usize,
+        ) -> (TraceInputResult, CallTracedEvm) {
+            let mut evm = setup_test_evm_with_inspector(
+                &[(EOA, U256::from(1_000_000))],
+                &[(
+                    TRACE_INPUT_CONTRACT,
+                    padded_call_from_bytecode(calls, forward_gas),
+                )],
+                &[TRACE_INPUT_CONTRACT],
+                call_tracer(),
+            )
+            .with_max_trace_bytes(NonZeroUsize::new(budget).expect("budget is non-zero"));
+            let tx = TxEnv {
+                caller: EOA,
+                kind: TxKind::Call(TRACE_INPUT_CONTRACT),
+                gas_limit: 1_000_000,
+                gas_price: 0,
+                chain_id: Some(LOCAL_DEV.chain_id()),
+                data: encode_call_from_input(EOA, TRACE_INPUT_TARGET, data),
+                ..Default::default()
+            };
+            let result = evm.inspect_one_tx(tx);
+            (result, evm)
+        }
+
+        fn assert_trace_byte_limit(result: TraceInputResult, budget: usize) {
+            match result {
+                Err(EVMError::Custom(msg)) => {
+                    assert_eq!(msg, format!("trace byte limit of {budget} exceeded"));
+                }
+                other => panic!("expected trace input limit error, got {other:?}"),
+            }
+        }
+
+        /// The budget boundary proves the argument is charged once; the trace distinguishes the
+        /// decoded child call from the same-cost undecoded precompile call.
+        fn assert_charges_argument_once(data: &[u8], forward_gas: bool) {
+            use alloy_rpc_types_trace::geth::call::CallConfig;
+
+            let charge = encode_call_from_input(EOA, TRACE_INPUT_TARGET, data)
+                .len()
+                .checked_add(usize::from(PADDED_CALL_FROM_ARGS))
+                .expect("charge fits in usize");
+            let (result, evm) = inspect_padded_call_from(data, forward_gas, 1, charge);
+            let result = result.expect("budget equal to the charge must succeed");
+            let gas_used = match &result {
+                ExecutionResult::Success { gas, .. } => gas.total_gas_spent(),
+                other => panic!("expected Success, got {other:?}"),
+            };
+
+            let frame = evm
+                .inner
+                .inspector
+                .into_geth_builder()
+                .geth_call_traces(CallConfig::default(), gas_used);
+            assert_eq!(frame.calls.len(), 1, "caller should make one traced call");
+            let call = &frame.calls[0];
+            if forward_gas {
+                assert_eq!(call.from, EOA);
+                assert_eq!(call.to, Some(TRACE_INPUT_TARGET));
+                assert_eq!(call.input.as_ref(), data);
+            } else {
+                assert_eq!(call.from, TRACE_INPUT_CONTRACT);
+                assert_eq!(call.to, Some(CALL_FROM_ADDRESS));
+                assert_eq!(call.input.len(), usize::from(PADDED_CALL_FROM_ARGS));
+            }
+
+            assert_trace_byte_limit(
+                inspect_padded_call_from(data, forward_gas, 1, charge - 1).0,
+                charge - 1,
+            );
+        }
+
+        /// A 1-byte `data` window keeps the whole copied argument alive, so the budget
+        /// must count the argument, not the window.
+        #[rstest]
+        #[case::gas_forwarded(true)]
+        #[case::zero_gas(false)]
+        fn trace_input_call_from_padded_data_hits_budget(#[case] forward_gas: bool) {
+            assert_trace_byte_limit(
+                inspect_padded_call_from(
+                    &[0xab],
+                    forward_gas,
+                    PADDED_CALL_FROM_CALLS,
+                    PADDED_CALL_FROM_BUDGET,
+                )
+                .0,
+                PADDED_CALL_FROM_BUDGET,
+            );
+        }
+
+        #[rstest]
+        #[case::gas_forwarded(true)]
+        #[case::zero_gas(false)]
+        fn trace_input_call_from_padded_data_charges_argument_once(#[case] forward_gas: bool) {
+            assert_charges_argument_once(&[0xab], forward_gas);
+        }
+
+        /// An empty `data` window keeps nothing, but the argument is still charged.
+        #[test]
+        fn trace_input_call_from_empty_data_charges_argument() {
+            assert_charges_argument_once(&[], true);
+        }
         // ----- Gas accounting tests -----
 
         /// Verifies CallFromPrecompile::init_subcall applies EIP-150 63/64ths gas forwarding.
@@ -5699,6 +7183,7 @@ mod tests {
                 caller: WRAPPER,
                 return_memory_offset: 0..0,
                 reservoir: 0,
+                charged_new_account_state_gas: false,
             };
 
             let result = precompile
@@ -5748,6 +7233,7 @@ mod tests {
                 caller: WRAPPER,
                 return_memory_offset: 0..0,
                 reservoir: 0,
+                charged_new_account_state_gas: false,
             };
 
             let result = precompile.init_subcall(&inputs);
@@ -6053,6 +7539,7 @@ mod tests {
                 input: CallInput::Bytes(Bytes::from(calldata)),
                 gas_limit,
                 reservoir: 0,
+                charged_new_account_state_gas: false,
                 is_static: false,
                 caller: WRAPPER,
                 return_memory_offset: 0..0,
@@ -6205,7 +7692,7 @@ mod tests {
             let ctx = EthEvmContext::new(db, spec)
                 .with_cfg(cfg_env)
                 .with_block(BlockEnv::default());
-            let precompiles = ArcPrecompileProvider::create_precompiles_map(spec, hardfork_flags);
+            let precompiles = ArcPrecompileProvider::create_precompiles_map(&ctx, hardfork_flags);
             let instruction = EthInstructions::new_mainnet_with_spec(spec);
 
             let mut registry = SubcallRegistry::new();
@@ -6674,11 +8161,12 @@ mod tests {
                     ),
                     memory_offset: 0..0,
                     was_precompile_called: false,
+                    charged_new_account_state_gas: false,
                     precompile_call_logs: Default::default(),
                 });
 
                 evm.complete_subcall(
-                    child_result,
+                    &child_result,
                     SubcallContinuation {
                         precompile: Arc::new(FixedCompleteSubcallPrecompile {
                             completion_gas: 5,
@@ -6687,6 +8175,7 @@ mod tests {
                         gas_limit,
                         init_subcall_gas_overhead: 3,
                         return_memory_offset: 0..0,
+                        charged_new_account_state_gas: false,
                         continuation_data: SubcallContinuationData {
                             state: Box::new(()),
                         },
@@ -6813,7 +8302,7 @@ mod tests {
             let ctx = EthEvmContext::new(db, spec)
                 .with_cfg(cfg_env)
                 .with_block(BlockEnv::default());
-            let precompiles = ArcPrecompileProvider::create_precompiles_map(spec, hardfork_flags);
+            let precompiles = ArcPrecompileProvider::create_precompiles_map(&ctx, hardfork_flags);
             let instruction = EthInstructions::new_mainnet_with_spec(spec);
 
             let mut registry = SubcallRegistry::new();
@@ -6926,7 +8415,7 @@ mod tests {
             let ctx = EthEvmContext::new(db, spec)
                 .with_cfg(cfg_env)
                 .with_block(BlockEnv::default());
-            let precompiles = ArcPrecompileProvider::create_precompiles_map(spec, hardfork_flags);
+            let precompiles = ArcPrecompileProvider::create_precompiles_map(&ctx, hardfork_flags);
             let instruction = EthInstructions::new_mainnet_with_spec(spec);
 
             let mut registry = SubcallRegistry::new();
@@ -7046,6 +8535,8 @@ mod tests {
                 let ctx = EthEvmContext::new(db, spec)
                     .with_cfg(cfg_env)
                     .with_block(BlockEnv::default());
+                let precompiles =
+                    ArcPrecompileProvider::create_precompiles_map(&ctx, hardfork_flags);
                 let mut registry = SubcallRegistry::new();
                 registry.register(
                     REJECTING_COMPLETE_SUBCALL_ADDRESS,
@@ -7055,7 +8546,7 @@ mod tests {
                 let mut evm = ArcEvm::new(
                     ctx,
                     revm::inspector::NoOpInspector {},
-                    ArcPrecompileProvider::create_precompiles_map(spec, hardfork_flags),
+                    precompiles,
                     EthInstructions::new_mainnet_with_spec(spec),
                     false,
                     hardfork_flags,
@@ -7160,7 +8651,7 @@ mod tests {
             let ctx = EthEvmContext::new(db, spec)
                 .with_cfg(cfg_env)
                 .with_block(BlockEnv::default());
-            let precompiles = ArcPrecompileProvider::create_precompiles_map(spec, hardfork_flags);
+            let precompiles = ArcPrecompileProvider::create_precompiles_map(&ctx, hardfork_flags);
             let instruction = EthInstructions::new_mainnet_with_spec(spec);
 
             let mut registry = SubcallRegistry::new();
@@ -7292,7 +8783,7 @@ mod tests {
             let ctx = EthEvmContext::new(db, spec)
                 .with_cfg(cfg_env)
                 .with_block(BlockEnv::default());
-            let precompiles = ArcPrecompileProvider::create_precompiles_map(spec, hardfork_flags);
+            let precompiles = ArcPrecompileProvider::create_precompiles_map(&ctx, hardfork_flags);
             let instruction = EthInstructions::new_mainnet_with_spec(spec);
 
             let mut registry = SubcallRegistry::new();
@@ -7385,6 +8876,7 @@ mod tests {
                     ),
                     memory_offset: 0..0,
                     was_precompile_called: false,
+                    charged_new_account_state_gas: false,
                     precompile_call_logs: Default::default(),
                 })
             };
@@ -7568,6 +9060,7 @@ mod tests {
                 caller: WRAPPER,
                 return_memory_offset: 0..0,
                 reservoir: 0,
+                charged_new_account_state_gas: false,
             };
 
             let frame_input = FrameInit {
@@ -7599,6 +9092,129 @@ mod tests {
                  got {}",
                 abi_decode_gas(child_data.len()),
                 continuation.init_subcall_gas_overhead
+            );
+        }
+
+        /// EIP-8037: every outcome the subcall layer synthesizes must carry the parent's
+        /// upfront new-account state-gas charge, so the parent refunds its reservoir when
+        /// the subcall reverts or halts. Hardcoding `false` suppresses that refund and
+        /// over-charges the caller for an account that was never created.
+        #[test]
+        fn test_subcall_outcomes_mirror_charged_new_account_state_gas() {
+            fn inputs_with(charged: bool) -> CallInputs {
+                CallInputs {
+                    scheme: CallScheme::Call,
+                    target_address: CALL_FROM_ADDRESS,
+                    bytecode_address: CALL_FROM_ADDRESS,
+                    known_bytecode: (
+                        revm_primitives::B256::ZERO,
+                        revm::bytecode::Bytecode::default(),
+                    ),
+                    value: CallValue::Transfer(U256::ZERO),
+                    input: CallInput::Bytes(Bytes::new()),
+                    gas_limit: 100_000,
+                    is_static: false,
+                    caller: WRAPPER,
+                    return_memory_offset: 0..0,
+                    reservoir: 0,
+                    charged_new_account_state_gas: charged,
+                }
+            }
+
+            fn charged_flag(result: FrameResult) -> bool {
+                match result {
+                    FrameResult::Call(outcome) => outcome.charged_new_account_state_gas,
+                    other => panic!("expected FrameResult::Call, got {other:?}"),
+                }
+            }
+
+            for charged in [false, true] {
+                let inputs = inputs_with(charged);
+                assert_eq!(
+                    charged_flag(init_subcall_revert("rejected", &inputs)),
+                    charged,
+                    "init_subcall_revert should mirror the input flag"
+                );
+                assert_eq!(
+                    charged_flag(init_subcall_static_revert(&inputs)),
+                    charged,
+                    "init_subcall_static_revert should mirror the input flag"
+                );
+                assert_eq!(
+                    charged_flag(subcall_oog(Gas::new(inputs.gas_limit), 0..0, charged)),
+                    charged,
+                    "subcall_oog should mirror the input flag"
+                );
+            }
+        }
+
+        /// The stored continuation must carry the flag too, since `complete_subcall`
+        /// builds its outcomes from the continuation rather than the original inputs.
+        #[test]
+        fn test_init_subcall_continuation_carries_charged_new_account_state_gas() {
+            use alloy_sol_types::SolCall;
+            use arc_precompiles::call_from::ICallFrom;
+
+            let echo_code = echo_double_bytecode();
+            let mut evm = setup_test_evm(
+                &[(EOA, U256::from(1_000_000))],
+                &[(ECHO_CONTRACT, echo_code)],
+                &[WRAPPER],
+            );
+
+            evm.inner.ctx.set_tx(TxEnv {
+                caller: EOA,
+                ..Default::default()
+            });
+
+            let calldata = ICallFrom::callFromCall {
+                sender: EOA,
+                target: ECHO_CONTRACT,
+                data: vec![0x42].into(),
+            }
+            .abi_encode();
+
+            let call_inputs = CallInputs {
+                scheme: CallScheme::Call,
+                target_address: CALL_FROM_ADDRESS,
+                bytecode_address: CALL_FROM_ADDRESS,
+                known_bytecode: (
+                    revm_primitives::B256::ZERO,
+                    revm::bytecode::Bytecode::default(),
+                ),
+                value: CallValue::Transfer(U256::ZERO),
+                input: CallInput::Bytes(Bytes::from(calldata)),
+                gas_limit: 100_000,
+                is_static: false,
+                caller: WRAPPER,
+                return_memory_offset: 0..0,
+                reservoir: 0,
+                charged_new_account_state_gas: true,
+            };
+
+            let frame_input = FrameInit {
+                frame_input: FrameInput::Call(Box::new(call_inputs)),
+                memory: SharedMemory::default(),
+                depth: 1,
+            };
+
+            let precompile: Arc<dyn arc_precompiles::subcall::SubcallPrecompile> =
+                Arc::new(CallFromPrecompile);
+            let result = evm
+                .init_subcall(frame_input, precompile)
+                .expect("init_subcall should succeed");
+            assert!(
+                matches!(result, ItemOrResult::Item(_)),
+                "expected child frame, got immediate result"
+            );
+
+            let continuation = evm
+                .subcall_continuations
+                .get(&1)
+                .expect("continuation should be stored at depth 1");
+            assert!(
+                continuation.charged_new_account_state_gas,
+                "continuation should carry the parent's new-account state-gas charge"
             );
         }
 
@@ -7659,6 +9275,7 @@ mod tests {
                 caller: WRAPPER,
                 return_memory_offset: 0..0,
                 reservoir: 0,
+                charged_new_account_state_gas: false,
             };
 
             let frame_input = FrameInit {
@@ -7744,6 +9361,7 @@ mod tests {
                 caller: WRAPPER,
                 return_memory_offset: 0..0,
                 reservoir: 0,
+                charged_new_account_state_gas: false,
             };
 
             let frame_input = FrameInit {
@@ -7829,6 +9447,7 @@ mod tests {
                 caller: WRAPPER,
                 return_memory_offset: 0..0,
                 reservoir: 0,
+                charged_new_account_state_gas: false,
             };
 
             let frame_input = FrameInit {
@@ -7924,6 +9543,7 @@ mod tests {
                 caller: WRAPPER,
                 return_memory_offset: 0..0,
                 reservoir: 0,
+                charged_new_account_state_gas: false,
             };
 
             let frame_input = FrameInit {
@@ -7966,7 +9586,7 @@ mod tests {
         let mut ctx = Context::new(db, spec);
         ctx.cfg.amsterdam_eip7708_disabled = true;
         let instruction = EthInstructions::new_mainnet_with_spec(spec);
-        let precompiles = ArcPrecompileProvider::create_precompiles_map(spec, hardfork_flags);
+        let precompiles = ArcPrecompileProvider::create_precompiles_map(&ctx, hardfork_flags);
         ArcEvm::new(
             ctx,
             NoOpInspector {},
@@ -8324,7 +9944,8 @@ mod tests {
         // Build a PrecompilesMap that includes the mock precompile.
         let spec = SpecId::PRAGUE;
         let flags = ArcHardforkFlags::with(&[ArcHardfork::Zero5]);
-        let mut precompile_map = ArcPrecompileProvider::create_precompiles_map(spec, flags);
+        let ctx = EthEvmContext::new(InMemoryDB::default(), spec);
+        let mut precompile_map = ArcPrecompileProvider::create_precompiles_map(&ctx, flags);
         precompile_map.set_precompile_lookup(move |address: &Address| {
             if *address == MOCK_PRECOMPILE {
                 Some(DynPrecompile::new_stateful(
@@ -8376,6 +9997,7 @@ mod tests {
                 caller: ADDRESS_A,
                 return_memory_offset: 0..0,
                 reservoir: 0,
+                charged_new_account_state_gas: false,
             })),
             memory: SharedMemory::default(),
             depth: 1,
@@ -8425,7 +10047,8 @@ mod tests {
 
         let spec = SpecId::PRAGUE;
         let flags = ArcHardforkFlags::with(&[ArcHardfork::Zero5]);
-        let mut precompile_map = ArcPrecompileProvider::create_precompiles_map(spec, flags);
+        let ctx = EthEvmContext::new(InMemoryDB::default(), spec);
+        let mut precompile_map = ArcPrecompileProvider::create_precompiles_map(&ctx, flags);
         precompile_map.set_precompile_lookup(move |address: &Address| {
             if *address == MOCK_PRECOMPILE {
                 Some(DynPrecompile::new_stateful(
@@ -8471,6 +10094,7 @@ mod tests {
                 caller: ADDRESS_A,
                 return_memory_offset: 0..0,
                 reservoir: 0,
+                charged_new_account_state_gas: false,
             })),
             memory: SharedMemory::default(),
             depth: 1,
@@ -8500,7 +10124,6 @@ mod tests {
     /// 1. [`ArcEvm::inspect_frame_init_impl`] + [`ArcEvm::frame_start_with_trace`] in
     ///    `crates/evm/src/evm.rs`
     ///    — mirrors `InspectorEvmTr::inspect_frame_init` from `revm-inspector`
-    ///    — <https://github.com/bluealloy/revm/blob/v103/crates/inspector/src/traits.rs#L98-L137>
     ///
     /// 2. [`init_frame`] in `crates/evm/src/evm.rs`
     ///    — mirrors `Evm::frame_init` from `revm-handler` (borrow-split variant)
@@ -8514,7 +10137,7 @@ mod tests {
     ///    — mirrors revm's `istanbul_sstore_cost` gas calculation
     #[test]
     fn revm_version_check() {
-        const EXPECTED_REVM_VERSION: &str = "38.0.0";
+        const EXPECTED_REVM_VERSION: &str = "43.0.3";
         let workspace_toml = include_str!("../../../Cargo.toml");
         let expected = format!("revm = {{ version = \"{EXPECTED_REVM_VERSION}\"");
         assert!(

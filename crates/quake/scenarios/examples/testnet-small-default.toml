@@ -4,13 +4,12 @@ description = "Topology with 6 geo-distributed validators, 2 sentries, 1 RPC ful
 # ==============================================================================
 # GLOBAL CONFIGURATION
 # ==============================================================================
-el.config.engine.legacy_state_root = true
+el.config.engine.state_root_fallback = true
 
 cl.config.discovery_num_inbound_peers = 50
 cl.config.discovery_num_outbound_peers = 50
 
 latency_emulation = true
-engine_api_connection = "ipc"
 monitoring_bind_host = "0.0.0.0"
 
 # ==============================================================================
@@ -138,4 +137,4 @@ follow = true
 follow_endpoints = ["rpc-full"]
 el.config.trusted_peers = ["rpc-full"]
 el.config.prune.preset = "full"
-el.config.rpc.forwarder = "http://sentry-1_el:8545"
+el.config.arc.tx.relays = ["http://sentry-1_el:8545"]

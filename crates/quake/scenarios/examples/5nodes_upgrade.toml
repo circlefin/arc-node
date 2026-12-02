@@ -1,12 +1,19 @@
-engine_api_connection = "ipc"
-
 # IMAGE_REGISTRY_URL should be defined as an environment variable or in the .env file.
-image_cl="${IMAGE_REGISTRY_URL}/arc-consensus:0.5.0-rc1"
-image_el="${IMAGE_REGISTRY_URL}/arc-execution:0.5.0-rc1"
+image_cl="${IMAGE_REGISTRY_URL}/arc-consensus:latest"
+image_el="${IMAGE_REGISTRY_URL}/arc-execution:latest"
+
+# Set the execution layer initial hardfork to the highest version supported by the image.
+el_init_hardfork="zero6"
+
+# Upgrade versions (what we upgrade to during the test). Local images from `quake build`.
 image_cl_upgrade="arc_consensus:latest"
 image_el_upgrade="arc_execution:latest"
 
+# Per-node override: validator1 upgrades to the published images. The other
+# validators use the global image_cl_upgrade/image_el_upgrade above.
 [nodes.validator1]
+image_cl_upgrade = "${IMAGE_REGISTRY_URL}/arc-consensus:latest"
+image_el_upgrade = "${IMAGE_REGISTRY_URL}/arc-execution:latest"
 [nodes.validator2]
 [nodes.validator3]
 [nodes.validator4]

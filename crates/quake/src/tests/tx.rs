@@ -14,13 +14,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use alloy_consensus::{SignableTransaction, TxEip1559};
-use alloy_primitives::{TxKind, U256};
-use alloy_signer::Signer;
-use alloy_signer_local::{coins_bip39::English, MnemonicBuilder};
+use alloy_primitives::U256;
 use color_eyre::eyre::{self, Context};
 use indexmap::IndexMap;
 use rand::{rngs::StdRng, seq::SliceRandom, SeedableRng};
+use spammer::transaction::{derive_signer, encode_eip2718, Eip1559Transfer};
 use tracing::{debug, info};
 
 use super::{quake_test, CheckResult, RpcClientFactory, TestOutcome, TestParams, TestResult};
@@ -200,14 +198,8 @@ pub(super) async fn sign_self_transfer(
     client: &crate::rpc::RpcClient,
     account_index: u32,
 ) -> eyre::Result<String> {
-    let mut signer = MnemonicBuilder::<English>::default()
-        .phrase(TEST_MNEMONIC)
-        .derivation_path(format!("m/44'/60'/1'/0/{account_index}"))
-        .wrap_err("invalid derivation path")?
-        .build()
-        .wrap_err("failed to build signer from mnemonic")?;
-
-    signer.set_chain_id(Some(CHAIN_ID));
+    let signer = derive_signer(TEST_MNEMONIC, account_index as usize)
+        .wrap_err("failed to derive signer from mnemonic")?;
     let address = signer.address();
     debug!(%address, "Derived signer");
 
@@ -217,27 +209,22 @@ pub(super) async fn sign_self_transfer(
         .wrap_err("failed to query nonce")?;
     debug!(%nonce, "Current nonce");
 
-    let tx = TxEip1559 {
+    let tx = Eip1559Transfer {
         chain_id: CHAIN_ID,
         nonce,
         max_priority_fee_per_gas: MAX_PRIORITY_FEE_PER_GAS,
         max_fee_per_gas: MAX_FEE_PER_GAS,
         gas_limit: GAS_LIMIT,
-        to: TxKind::Call(address),
+        to: address,
         value: U256::from(1),
         input: Default::default(),
-        access_list: Default::default(),
     };
 
-    let sig_hash = tx.signature_hash();
-    let signature = signer
-        .sign_hash(&sig_hash)
+    let signed_tx = tx
+        .sign(&signer)
         .await
         .wrap_err("failed to sign transaction")?;
-    let signed_tx = tx.into_signed(signature);
-
-    let mut buf = Vec::with_capacity(signed_tx.eip2718_encoded_length());
-    signed_tx.eip2718_encode(&mut buf);
+    let buf = encode_eip2718(&signed_tx);
     Ok(format!("0x{}", hex::encode(&buf)))
 }
 

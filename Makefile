@@ -122,13 +122,18 @@ down: ## Stop integration services (set CLEAN=true to drop volumes)
 dev: genesis ## Run main project in dev mode
 	./scripts/localdev.mjs stop clean start $(LAUNCH_ARGS)
 
-##@ Test
 .PHONY: test-unit
 test-unit: build genesis ## Run unit tests with linting
 	@echo running linting and unit tests...
 	make lint
 	cargo install cargo-nextest --locked
 	cargo nextest run $(UNIT_TEST_ARGS)
+
+.PHONY: test-arcup
+test-arcup: ## Run arcup installer and doctor unit tests
+	bash arcup/test_arcup.sh
+	bash arcup/test_arcup_doctor.sh
+	python3 -m unittest discover -s arcup -p 'test_*.py' -v
 
 .PHONY: test-it
 test-it: up ## Run integration tests
@@ -200,7 +205,7 @@ smoke: genesis ## Run smoke tests (both reth and malachite)
 smoke-reth: export ARC_SMOKE_SCENARIO := reth
 smoke-reth: genesis ## Run Reth smoke tests (mock CL, single fee recipient)
 	@echo "Running smoke tests on local reth(mock CL)..."
-	cargo build --release --bin arc-node-execution
+	cargo build --release -p arc-node-execution --bin arc-node-execution
 	@bash -c '\
 		set -ex; \
 		trap "./scripts/localdev.mjs stop --network=localdev" EXIT; \
@@ -261,3 +266,7 @@ testnet-load-stop: ## Stop all running load processes
 .PHONY: quake-test
 quake-test: ## Run e2e tests for Quake
 	python3 scripts/md-exec.py crates/quake/tests
+
+.PHONY: quake-test-ci
+quake-test-ci: ## Run Quake CI-subset e2e tests
+	python3 scripts/md-exec.py crates/quake/tests/ci.md

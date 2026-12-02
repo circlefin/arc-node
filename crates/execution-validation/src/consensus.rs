@@ -27,8 +27,10 @@ use reth_ethereum::provider::BlockExecutionResult;
 use reth_primitives_traits::{Block, BlockHeader, GotExpected, SealedBlock};
 use std::sync::Arc;
 
+use arc_consensus_types::header::ArcHeaderFieldsView;
 use arc_execution_config::chainspec::{BaseFeeConfigProvider, BlockGasLimitProvider};
 use arc_execution_config::gas_fee::decode_base_fee_from_bytes;
+use arc_primitives::{ArcBlock, ArcPrimitives};
 
 /// Arc Network custom consensus implementation
 #[derive(Debug, Clone)]
@@ -50,7 +52,7 @@ where
         + Hardforks
         + BlockGasLimitProvider
         + BaseFeeConfigProvider,
-    H: BlockHeader,
+    H: BlockHeader + ArcHeaderFieldsView,
 {
     fn validate_header(&self, header: &SealedHeader<H>) -> Result<(), ConsensusError> {
         // Perform standard header validation (gas limits, etc.)
@@ -78,6 +80,9 @@ where
 
         // Reject blocks with a zero beneficiary.
         arc_validate_beneficiary_nonzero(header.header())?;
+
+        // A V1 header's Arc fields must agree with the execution fields beside them.
+        arc_validate_v1_fields(header.header())?;
 
         Ok(())
     }
@@ -255,51 +260,79 @@ fn arc_validate_beneficiary_nonzero<H: BlockHeader>(header: &H) -> Result<(), Co
     Ok(())
 }
 
+/// Applies the V1 rules from
+/// [`ArcHeaderFieldsV1::validate`][arc_consensus_types::header::ArcHeaderFieldsV1::validate]:
+/// the consensus height is the execution block number, the execution timestamp is the
+/// whole-second floor of `timestamp_nanos`, and `fork_id` and `encrypted_aps_state_root` are
+/// zero.
+///
+/// Here rather than only at `engine_newPayload` because header validation is the one gate every
+/// ingress path shares. Pipeline sync and backfill insert downloaded blocks without ever building an
+/// `ExecutionPayload`, so a peer serving a header that breaks these rules would otherwise be
+/// accepted. Such a header hashes consistently, so no hash check catches it.
+///
+/// A no-op for Legacy headers, which carry no Arc fields.
+#[inline]
+fn arc_validate_v1_fields<H: BlockHeader + ArcHeaderFieldsView>(
+    header: &H,
+) -> Result<(), ConsensusError> {
+    let Some(fields) = header.arc_fields() else {
+        return Ok(());
+    };
+
+    fields
+        .validate(header.number(), header.timestamp())
+        .map_err(ConsensusError::other)
+}
+
 // Implement Consensus trait
-impl<ChainSpec, B> Consensus<B> for ArcConsensus<ChainSpec>
+impl<ChainSpec> Consensus<ArcBlock> for ArcConsensus<ChainSpec>
 where
     ChainSpec: EthChainSpec
         + EthereumHardforks
         + Hardforks
         + BlockGasLimitProvider
         + BaseFeeConfigProvider,
-    B: Block,
 {
     fn validate_body_against_header(
         &self,
-        body: &B::Body,
-        header: &SealedHeader<B::Header>,
+        body: &<ArcBlock as Block>::Body,
+        header: &SealedHeader<<ArcBlock as Block>::Header>,
     ) -> Result<(), ConsensusError> {
         // Perform standard body validation (transaction root, etc.)
         validate_body_against_header(body, header.header())
     }
 
-    // Use the standard pre-execution validation from reth
-    fn validate_block_pre_execution(&self, block: &SealedBlock<B>) -> Result<(), ConsensusError> {
+    fn validate_block_pre_execution(
+        &self,
+        block: &SealedBlock<ArcBlock>,
+    ) -> Result<(), ConsensusError> {
+        // Use the standard pre-execution validation from reth
         validate_block_pre_execution(block, self.chain_spec.as_ref())
     }
 }
 
-impl<ChainSpec, N> FullConsensus<N> for ArcConsensus<ChainSpec>
+impl<ChainSpec> FullConsensus<ArcPrimitives> for ArcConsensus<ChainSpec>
 where
     ChainSpec: EthChainSpec
         + EthereumHardforks
         + Hardforks
         + BlockGasLimitProvider
         + BaseFeeConfigProvider,
-    N: NodePrimitives,
 {
     fn validate_block_post_execution(
         &self,
-        block: &RecoveredBlock<N::Block>,
-        receipts: &BlockExecutionResult<N::Receipt>,
+        block: &RecoveredBlock<<ArcPrimitives as NodePrimitives>::Block>,
+        receipts: &BlockExecutionResult<<ArcPrimitives as NodePrimitives>::Receipt>,
         receipt_root_bloom: Option<(B256, Bloom)>,
+        block_access_list_hash: Option<B256>,
     ) -> Result<(), ConsensusError> {
         reth_ethereum::consensus::validate_block_post_execution(
             block,
             self.chain_spec.as_ref(),
             receipts,
             receipt_root_bloom,
+            block_access_list_hash,
         )
     }
 }
@@ -308,13 +341,16 @@ where
 mod tests {
     use super::*;
     use alloy_eips::eip7685::Requests;
-    use alloy_primitives::{Bloom, B256};
+    use alloy_primitives::{address, Bloom, B256};
+    use arc_consensus_types::header::{
+        ArcHeader, ArcHeaderFieldsError, ArcHeaderFieldsV1, ArcHeaderV1, EncryptedApsStateRoot,
+    };
     use arc_execution_config::chainspec::{ArcChainSpec, BlockGasLimitProvider, LOCAL_DEV};
     use arc_execution_config::gas_fee::encode_base_fee_to_bytes;
     use arc_execution_config::hardforks::ArcHardfork;
+    use arc_primitives::{ArcBlock, ArcPrimitives, ArcReceipt, ArcTxEnvelope, ArcTxType};
     use reth_chainspec::{ChainSpecBuilder, ForkCondition};
     use reth_ethereum::primitives::Header;
-    use reth_ethereum_primitives::{EthPrimitives, Receipt};
 
     #[test]
     fn test_circle_consensus_creation() {
@@ -553,12 +589,12 @@ mod tests {
     /// Helper to call validate_block_post_execution and satisfy type constraints.
     fn run_validate_block_post_execution(
         consensus: &ArcConsensus<arc_execution_config::chainspec::ArcChainSpec>,
-        block: &reth_primitives_traits::RecoveredBlock<reth_ethereum_primitives::Block>,
-        result: &BlockExecutionResult<Receipt>,
+        block: &reth_primitives_traits::RecoveredBlock<ArcBlock>,
+        result: &BlockExecutionResult<ArcReceipt>,
     ) -> Result<(), ConsensusError> {
         use reth_consensus::FullConsensus;
-        FullConsensus::<EthPrimitives>::validate_block_post_execution(
-            consensus, block, result, None,
+        FullConsensus::<ArcPrimitives>::validate_block_post_execution(
+            consensus, block, result, None, None,
         )
     }
 
@@ -571,16 +607,15 @@ mod tests {
         override_receipts_root: Option<alloy_primitives::B256>,
         override_logs_bloom: Option<alloy_primitives::Bloom>,
     ) -> (
-        reth_primitives_traits::RecoveredBlock<reth_ethereum_primitives::Block>,
-        Vec<reth_ethereum_primitives::Receipt>,
+        reth_primitives_traits::RecoveredBlock<ArcBlock>,
+        Vec<ArcReceipt>,
     ) {
         use alloy_consensus::{proofs::calculate_receipt_root, BlockBody, TxReceipt};
         use alloy_eips::eip7685::EMPTY_REQUESTS_HASH;
-        use reth_ethereum_primitives::{Block, Receipt, TransactionSigned};
         use reth_primitives_traits::RecoveredBlock;
 
-        let receipts = vec![Receipt {
-            tx_type: alloy_consensus::TxType::Legacy,
+        let receipts = vec![ArcReceipt {
+            tx_type: ArcTxType::Ethereum(alloy_consensus::TxType::Legacy),
             success: true,
             cumulative_gas_used: receipt_gas,
             logs,
@@ -603,9 +638,9 @@ mod tests {
         };
 
         let block = RecoveredBlock::new_unhashed(
-            Block::new(
-                header,
-                BlockBody::<TransactionSigned> {
+            ArcBlock::new(
+                ArcHeader::legacy(header),
+                BlockBody::<ArcTxEnvelope, ArcHeader> {
                     transactions: vec![],
                     ommers: vec![],
                     withdrawals: None,
@@ -631,7 +666,7 @@ mod tests {
         let execution_result = BlockExecutionResult {
             receipts,
             requests: Requests::default(),
-            gas_used: block.header().gas_used,
+            gas_used: block.header().inner().gas_used,
             blob_gas_used: 0,
         };
         let result = run_validate_block_post_execution(&consensus, &block, &execution_result);
@@ -668,7 +703,7 @@ mod tests {
         let execution_result = BlockExecutionResult {
             receipts,
             requests: Requests::default(),
-            gas_used: block.header().gas_used,
+            gas_used: block.header().inner().gas_used,
             blob_gas_used: 0,
         };
         let result = run_validate_block_post_execution(&consensus, &block, &execution_result);
@@ -687,7 +722,7 @@ mod tests {
         let execution_result = BlockExecutionResult {
             receipts,
             requests: Requests::default(),
-            gas_used: block.header().gas_used,
+            gas_used: block.header().inner().gas_used,
             blob_gas_used: 0,
         };
         let result = run_validate_block_post_execution(&consensus, &block, &execution_result);
@@ -932,6 +967,141 @@ mod tests {
             matches!(result, Err(ConsensusError::Other(_))),
             "validate_header should reject zero beneficiary: {result:?}"
         );
+    }
+
+    /// A fixed timestamp the V1 field tests compare against `timestamp_nanos`.
+    const HEADER_TIMESTAMP: u64 = 1_700_000_000;
+    const HEADER_NUMBER: u64 = 1;
+
+    /// A standard header that passes every rule other than the V1 field ones.
+    fn valid_standard_header() -> Header {
+        let gas_limit = LOCAL_DEV.block_gas_limit_config(HEADER_NUMBER).default();
+        let base_fee = LOCAL_DEV
+            .base_fee_config(HEADER_NUMBER)
+            .absolute_min_base_fee;
+
+        Header {
+            number: HEADER_NUMBER,
+            timestamp: HEADER_TIMESTAMP,
+            beneficiary: address!("0x65E0a200006D4FF91bD59F9694220dafc49dbBC1"),
+            gas_limit,
+            base_fee_per_gas: Some(base_fee),
+            extra_data: encode_base_fee_to_bytes(base_fee),
+            ..Default::default()
+        }
+    }
+
+    fn arc_fields(height: u64, timestamp_nanos: u64) -> ArcHeaderFieldsV1 {
+        ArcHeaderFieldsV1 {
+            height,
+            fork_id: 0,
+            timestamp_nanos,
+            proposer: alloy_primitives::Address::ZERO.into(),
+            encrypted_aps_state_root: EncryptedApsStateRoot::ZERO,
+            next_block_validator_set_hash: B256::ZERO,
+        }
+    }
+
+    fn validate_arc_header(header: ArcHeader) -> Result<(), ConsensusError> {
+        let consensus = ArcConsensus::new(LOCAL_DEV.clone());
+        let sealed = SealedHeader::new_unhashed(header);
+        <ArcConsensus<_> as HeaderValidator<ArcHeader>>::validate_header(&consensus, &sealed)
+    }
+
+    /// The typed error behind a [`ConsensusError::Other`].
+    fn fields_error(result: Result<(), ConsensusError>) -> ArcHeaderFieldsError {
+        let err = result.expect_err("expected the V1 field rules to reject this header");
+        *err.as_other()
+            .and_then(|source| source.downcast_ref::<ArcHeaderFieldsError>())
+            .unwrap_or_else(|| panic!("expected an ArcHeaderFieldsError, got {err:?}"))
+    }
+
+    /// Header validation, not only `engine_newPayload`, applies the V1 field rules. Pipeline
+    /// sync and backfill reach this path without ever building a payload.
+    #[test]
+    fn validate_header_rejects_a_v1_height_that_disagrees_with_the_block_number() {
+        let header = ArcHeader::V1(ArcHeaderV1::new(
+            valid_standard_header(),
+            arc_fields(HEADER_NUMBER + 1, HEADER_TIMESTAMP * 1_000_000_000),
+        ));
+
+        assert_eq!(
+            fields_error(validate_arc_header(header)),
+            ArcHeaderFieldsError::HeightMismatch {
+                height: HEADER_NUMBER + 1,
+                block_number: HEADER_NUMBER,
+            }
+        );
+    }
+
+    #[test]
+    fn validate_header_rejects_v1_nanos_that_floor_to_a_different_second() {
+        let header = ArcHeader::V1(ArcHeaderV1::new(
+            valid_standard_header(),
+            arc_fields(HEADER_NUMBER, (HEADER_TIMESTAMP + 1) * 1_000_000_000),
+        ));
+
+        assert_eq!(
+            fields_error(validate_arc_header(header)),
+            ArcHeaderFieldsError::TimestampMismatch {
+                execution_seconds: HEADER_TIMESTAMP,
+                timestamp_nanos: (HEADER_TIMESTAMP + 1) * 1_000_000_000,
+                expected_seconds: HEADER_TIMESTAMP + 1,
+            }
+        );
+    }
+
+    #[test]
+    fn validate_header_rejects_a_non_zero_v1_fork_id() {
+        let fields = ArcHeaderFieldsV1 {
+            fork_id: 1,
+            ..arc_fields(HEADER_NUMBER, HEADER_TIMESTAMP * 1_000_000_000)
+        };
+        let header = ArcHeader::V1(ArcHeaderV1::new(valid_standard_header(), fields));
+
+        assert_eq!(
+            fields_error(validate_arc_header(header)),
+            ArcHeaderFieldsError::NonZeroForkId(1)
+        );
+    }
+
+    #[test]
+    fn validate_header_rejects_a_non_zero_v1_encrypted_aps_state_root() {
+        let fields = ArcHeaderFieldsV1 {
+            encrypted_aps_state_root: EncryptedApsStateRoot::with_last_byte(1),
+            ..arc_fields(HEADER_NUMBER, HEADER_TIMESTAMP * 1_000_000_000)
+        };
+        let header = ArcHeader::V1(ArcHeaderV1::new(valid_standard_header(), fields));
+
+        assert_eq!(
+            fields_error(validate_arc_header(header)),
+            ArcHeaderFieldsError::NonZeroEncryptedApsStateRoot
+        );
+    }
+
+    /// The rule floors nanoseconds, so a sub-second remainder agrees with the execution timestamp.
+    #[test]
+    fn validate_header_accepts_a_well_formed_v1_header() {
+        let header = ArcHeader::V1(ArcHeaderV1::new(
+            valid_standard_header(),
+            arc_fields(
+                HEADER_NUMBER,
+                HEADER_TIMESTAMP * 1_000_000_000 + 999_999_999,
+            ),
+        ));
+
+        let result = validate_arc_header(header);
+        assert!(
+            result.is_ok(),
+            "well-formed V1 header should pass: {result:?}"
+        );
+    }
+
+    /// A Legacy header carries no Arc fields, so the V1 rules cannot reject one.
+    #[test]
+    fn validate_header_accepts_a_legacy_header() {
+        let result = validate_arc_header(ArcHeader::Legacy(valid_standard_header()));
+        assert!(result.is_ok(), "Legacy header should pass: {result:?}");
     }
 
     // The proposer clock-skew guard moved to the consensus layer, so EL header

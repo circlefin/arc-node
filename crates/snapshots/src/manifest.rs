@@ -107,40 +107,22 @@ pub struct ExecutionDownload<'a> {
 /// the wrong explanation but at least stops before deleting anything.
 const MANIFEST_URL_FLAG: &str = "--manifest-url";
 
+/// The flag that asks reth to replace its existing snapshot data.
+const RETH_FORCE_FLAG: &str = "--force";
+
 /// The file reth leaves behind once a manifest download has finished.
 ///
 /// `reth.toml` is reth's config file, written by `write_config`. That is the
 /// first thing that reth does after every selected snapshot-manifest archive has
 /// been downloaded and verified, so finding the file means the download got to the
 /// end.
-///
-/// That holds only because [`clear_datadir`] empties the datadir immediately
-/// before the download runs. A node that has been running already has a
-/// `reth.toml` of its own, and reth's `write_config` leaves an existing file alone
-/// instead of replacing it. So without the wipe, that old file would still be
-/// there after a download that stopped halfway, and the check would read it as a
-/// success. Anything that stops wiping the datadir — making the download
-/// resumable, say — needs a different completion signal.
 const COMPLETION_FILE: &str = "reth.toml";
 
-/// Empties the execution datadir so a manifest restore starts from nothing.
-///
-/// `arc-node-execution download` writes only the files its manifest lists, and
-/// straight into the datadir — there is no staging step. Anything already there
-/// survives and mixes with the new data, so it has to go first, which also means
-/// a restore that fails leaves the datadir empty.
-pub fn clear_datadir(datadir: &Path) -> Result<()> {
-    crate::download::remove_restore_dir(datadir)
-}
-
 /// Build the argument vector for `arc-node-execution download` from `opts`.
-///
-/// `--force` is intentionally absent: reth's download has no such flag, so the
-/// manifest path achieves a clean restore by wiping the datadir before
-/// invoking.
 pub fn build_execution_argv(opts: &ExecutionDownload) -> Vec<OsString> {
     vec![
         "download".into(),
+        RETH_FORCE_FLAG.into(),
         "--chain".into(),
         opts.chain.arc_chain_arg().into(),
         "--datadir".into(),
@@ -156,13 +138,10 @@ pub fn build_execution_argv(opts: &ExecutionDownload) -> Vec<OsString> {
 /// This is a trait so tests can swap in a fake that records how it was
 /// called instead of actually launching the binary.
 pub trait ExecutionDownloader {
-    /// Fail unless `binary` can carry out a manifest download.
+    /// Fails unless `binary` can carry out a manifest download.
     ///
-    /// Called before a restore deletes anything. The execution datadir is
-    /// removed before reth writes into it, so this has to establish more than
-    /// "the binary starts": a build predating reth's `download` command, or
-    /// predating its manifest support, would pass that and still fail after the
-    /// data was gone.
+    /// Called before a restore changes anything, so a binary too old for the
+    /// flags this restore needs is rejected up front rather than partway through.
     fn ensure_available(&self, binary: &OsStr) -> Result<()>;
 
     /// Run `binary` with the given arguments. Returns an error if the binary
@@ -195,9 +174,16 @@ impl ExecutionDownloader for CommandDownloader {
                 output.status
             );
         }
-        if !String::from_utf8_lossy(&output.stdout).contains(MANIFEST_URL_FLAG) {
+        let help = String::from_utf8_lossy(&output.stdout);
+        if !help.contains(MANIFEST_URL_FLAG) {
             eyre::bail!(
                 "`{name} download` does not accept {MANIFEST_URL_FLAG}; a manifest \
+                 restore needs a newer execution binary"
+            );
+        }
+        if !help.contains(RETH_FORCE_FLAG) {
+            eyre::bail!(
+                "`{name} download` does not accept {RETH_FORCE_FLAG}; a manifest \
                  restore needs a newer execution binary"
             );
         }
@@ -314,6 +300,7 @@ mod tests {
             calls[0].1,
             argv(&[
                 "download",
+                "--force",
                 "--chain",
                 "arc-devnet",
                 "--datadir",
@@ -388,6 +375,31 @@ mod tests {
         assert!(
             err.to_string().contains(MANIFEST_URL_FLAG),
             "unexpected: {err}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ensure_available_rejects_a_binary_without_force_support() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let binary = dir.path().join("execution-fixture");
+        std::fs::write(&binary, "#!/bin/sh\nprintf '%s\\n' --manifest-url\n").unwrap();
+        let mut permissions = std::fs::metadata(&binary).unwrap().permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&binary, permissions).unwrap();
+
+        let err = CommandDownloader
+            .ensure_available(binary.as_os_str())
+            .unwrap_err();
+        assert!(
+            err.to_string().contains(RETH_FORCE_FLAG),
+            "unexpected: {err}"
+        );
+        assert!(
+            !err.to_string().contains(MANIFEST_URL_FLAG),
+            "fixture must be missing only {RETH_FORCE_FLAG}: {err}"
         );
     }
 

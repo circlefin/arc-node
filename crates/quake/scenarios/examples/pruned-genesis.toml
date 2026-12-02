@@ -1,0 +1,45 @@
+# Genesis History Expiry — CL restart against an EL that no longer serves block 0
+#
+# The consensus layer resolves chain identity on every start by asking the EL for
+# block 0. Once genesis falls below the EL's static-file floor that call fails with
+# the pruned-history error (JSON-RPC code 4444), and the node never finishes
+# starting.
+#
+# Making genesis expire inside a short run takes two settings, both load-bearing:
+#
+#   Jar size. Reth expires body history one whole jar at a time, deleting every jar
+#   whose last block is at or below `tip - bodies.distance`. At the 500k default a
+#   test chain never fills a jar, so nothing is ever deleted. With 100-block jars
+#   the first one (0..99) goes at tip 199. Only the Transactions segment is shrunk,
+#   because the floor that gates `eth_getBlockByNumber` comes from that segment
+#   alone.
+#
+#   No prune preset. Bodies pruning waits on transaction-lookup pruning, which can
+#   only advance by pruning actual transactions. This chain has none, so enabling
+#   that segment (as every preset does) stalls bodies forever. Do not add a preset
+#   here without also generating sustained load.
+#
+# Test:
+#   ./quake test prune:genesis_expiry
+
+el.config.prune.bodies.distance = 100
+el.config.prune.block-interval = 5
+el.config.static_files.blocks_per_file.transactions = 100
+
+# CL certificate pruning is deliberately left at the default. Capping it would
+# shrink the range peers can serve, and the restarted node has to sync the gap it
+# missed while down.
+
+# Five validators to match the localdev default. A different count makes the
+# tooling regenerate assets/localdev/genesis.json, which dirties a tracked file
+# and slows every start.
+[nodes.validator1]
+[nodes.validator2]
+[nodes.validator3]
+[nodes.validator4]
+[nodes.validator5]
+
+# Sync-only full node, restarted by the test. Keeping it out of the validator
+# set means the restart never touches voting power.
+[nodes.follower]
+cl.config.no_consensus = true

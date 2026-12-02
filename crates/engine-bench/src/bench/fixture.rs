@@ -17,7 +17,7 @@
 use super::helpers::fmt_hash;
 use alloy_genesis::Genesis;
 use alloy_primitives::B256;
-use alloy_rpc_types_engine::ExecutionPayloadV3;
+use arc_consensus_types::payload::ArcPayload;
 use eyre::{bail, Context};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -111,7 +111,7 @@ impl PayloadFixtureWriter {
         })
     }
 
-    pub(crate) fn write_payload(&mut self, payload: &ExecutionPayloadV3) -> eyre::Result<()> {
+    pub(crate) fn write_payload(&mut self, payload: &ArcPayload) -> eyre::Result<()> {
         serde_json::to_writer(&mut self.payloads_writer, payload)
             .wrap_err("failed to serialize payload fixture entry")?;
         self.payloads_writer
@@ -157,6 +157,7 @@ impl PayloadFixtureWriter {
     }
 }
 
+#[derive(Debug)]
 pub(crate) struct PayloadFixture {
     #[allow(dead_code)]
     genesis: Genesis,
@@ -200,14 +201,14 @@ impl PayloadFixture {
         &self.metadata
     }
 
-    pub(crate) fn next_payload(&mut self) -> eyre::Result<Option<ExecutionPayloadV3>> {
+    pub(crate) fn next_payload(&mut self) -> eyre::Result<Option<ArcPayload>> {
         if self.exhausted {
             return Ok(None);
         }
 
         if self.yielded == self.metadata.payload_count {
             if let Some(extra_payload) = self.payload_reader.next_payload()? {
-                let extra_block = extra_payload.payload_inner.payload_inner.block_number;
+                let extra_block = extra_payload.execution_block_number();
                 bail!(
                     "payload fixture contains more payloads than expected: first extra block is {extra_block}"
                 );
@@ -224,20 +225,18 @@ impl PayloadFixture {
             )
         })?;
 
-        let block = &payload.payload_inner.payload_inner;
-        if block.block_number != self.expected_next_block {
+        let block_number = payload.execution_block_number();
+        if block_number != self.expected_next_block {
             bail!(
-                "payload fixture block sequence mismatch: expected block {}, got {}",
+                "payload fixture block sequence mismatch: expected block {}, got {block_number}",
                 self.expected_next_block,
-                block.block_number
             );
         }
-        if block.parent_hash != self.expected_parent_hash {
+        if payload.parent_hash() != self.expected_parent_hash {
             bail!(
-                "payload fixture parent hash mismatch for block {}: expected parent {}, got {}",
-                block.block_number,
+                "payload fixture parent hash mismatch for block {block_number}: expected parent {}, got {}",
                 fmt_hash(self.expected_parent_hash),
-                fmt_hash(block.parent_hash),
+                fmt_hash(payload.parent_hash()),
             );
         }
 
@@ -246,7 +245,7 @@ impl PayloadFixture {
             .expected_next_block
             .checked_add(1)
             .ok_or_else(|| eyre::eyre!("payload fixture block number overflow"))?;
-        self.expected_parent_hash = block.block_hash;
+        self.expected_parent_hash = payload.block_hash();
 
         Ok(Some(payload))
     }
@@ -324,6 +323,7 @@ fn remove_file_if_exists(path: &Path) -> eyre::Result<()> {
     Ok(())
 }
 
+#[derive(Debug)]
 struct PayloadJsonlReader {
     path: PathBuf,
     reader: BufReader<File>,
@@ -341,7 +341,7 @@ impl PayloadJsonlReader {
         })
     }
 
-    fn next_payload(&mut self) -> eyre::Result<Option<ExecutionPayloadV3>> {
+    fn next_payload(&mut self) -> eyre::Result<Option<ArcPayload>> {
         let mut line = String::new();
         let bytes_read = self
             .reader
@@ -375,6 +375,7 @@ impl PayloadJsonlReader {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use arc_shared::assertions::{assert_err, assert_none, assert_ok, assert_some};
     use serde_json::json;
     use tempfile::TempDir;
 
@@ -394,8 +395,8 @@ mod tests {
         format!("0x{value:064x}")
     }
 
-    fn payload(block_number: u64, parent_hash: u64, block_hash: u64) -> ExecutionPayloadV3 {
-        serde_json::from_value(json!({
+    fn payload(block_number: u64, parent_hash: u64, block_hash: u64) -> ArcPayload {
+        assert_ok!(serde_json::from_value(json!({
             "parentHash": hash_hex(parent_hash),
             "feeRecipient": zero_address(),
             "stateRoot": hash_hex(1_000 + block_number),
@@ -413,22 +414,21 @@ mod tests {
             "withdrawals": [],
             "blobGasUsed": "0x0",
             "excessBlobGas": "0x0"
-        }))
-        .unwrap()
+        })))
     }
 
     fn metadata_for(
-        first_payload: &ExecutionPayloadV3,
+        first_payload: &ArcPayload,
         to_block: u64,
         payload_count: u64,
     ) -> PayloadFixtureMetadata {
         PayloadFixtureMetadata {
-            from_block: first_payload.payload_inner.payload_inner.block_number,
+            from_block: first_payload.execution_block_number(),
             to_block,
             payload_count,
             expected_parent: ExpectedParentBlock {
-                block_number: first_payload.payload_inner.payload_inner.block_number - 1,
-                block_hash: first_payload.payload_inner.payload_inner.parent_hash,
+                block_number: first_payload.execution_block_number() - 1,
+                block_hash: first_payload.parent_hash(),
             },
         }
     }
@@ -438,8 +438,8 @@ mod tests {
         let first_payload = payload(5, 44, 55);
         let metadata = metadata_for(&first_payload, 6, 2);
 
-        let encoded = serde_json::to_string(&metadata).unwrap();
-        let decoded: PayloadFixtureMetadata = serde_json::from_str(&encoded).unwrap();
+        let encoded = assert_ok!(serde_json::to_string(&metadata));
+        let decoded: PayloadFixtureMetadata = assert_ok!(serde_json::from_str(&encoded));
 
         assert_eq!(decoded, metadata);
     }
@@ -450,7 +450,7 @@ mod tests {
         let mut metadata = metadata_for(&first_payload, 6, 2);
         metadata.payload_count = 3;
 
-        let err = metadata.validate().unwrap_err();
+        let err = assert_err!(metadata.validate());
 
         assert_eq!(
             err.to_string(),
@@ -460,32 +460,29 @@ mod tests {
 
     #[test]
     fn payload_fixture_writer_and_reader_round_trip() {
-        let temp_dir = TempDir::new().unwrap();
+        let temp_dir = assert_ok!(TempDir::new());
         let payload1 = payload(7, 66, 77);
         let payload2 = payload(8, 77, 88);
         let metadata = metadata_for(&payload1, 8, 2);
 
-        let mut writer = PayloadFixtureWriter::new(temp_dir.path()).unwrap();
-        writer.write_payload(&payload1).unwrap();
-        writer.write_payload(&payload2).unwrap();
-        writer.finish(&metadata, &test_genesis()).unwrap();
+        let mut writer = assert_ok!(PayloadFixtureWriter::new(temp_dir.path()));
+        assert_ok!(writer.write_payload(&payload1));
+        assert_ok!(writer.write_payload(&payload2));
+        assert_ok!(writer.finish(&metadata, &test_genesis()));
 
-        let mut fixture = PayloadFixture::open(temp_dir.path()).unwrap();
+        let mut fixture = assert_ok!(PayloadFixture::open(temp_dir.path()));
 
         assert_eq!(fixture.metadata(), &metadata);
-        assert_eq!(fixture.next_payload().unwrap(), Some(payload1));
-        assert_eq!(fixture.next_payload().unwrap(), Some(payload2));
-        assert_eq!(fixture.next_payload().unwrap(), None);
+        assert_eq!(assert_some!(assert_ok!(fixture.next_payload())), payload1);
+        assert_eq!(assert_some!(assert_ok!(fixture.next_payload())), payload2);
+        assert_none!(assert_ok!(fixture.next_payload()));
     }
 
     #[test]
     fn payload_fixture_open_fails_when_files_are_missing() {
-        let temp_dir = TempDir::new().unwrap();
+        let temp_dir = assert_ok!(TempDir::new());
 
-        let err = match PayloadFixture::open(temp_dir.path()) {
-            Ok(_) => panic!("expected missing fixture files to fail"),
-            Err(err) => err,
-        };
+        let err = assert_err!(PayloadFixture::open(temp_dir.path()));
 
         assert_eq!(
             err.to_string(),
@@ -498,20 +495,20 @@ mod tests {
 
     #[test]
     fn payload_fixture_rejects_block_gaps() {
-        let temp_dir = TempDir::new().unwrap();
+        let temp_dir = assert_ok!(TempDir::new());
         let payload1 = payload(10, 99, 100);
         let payload3 = payload(12, 100, 101);
         let metadata = metadata_for(&payload1, 11, 2);
 
-        let mut writer = PayloadFixtureWriter::new(temp_dir.path()).unwrap();
-        writer.write_payload(&payload1).unwrap();
-        writer.write_payload(&payload3).unwrap();
-        writer.finish(&metadata, &test_genesis()).unwrap();
+        let mut writer = assert_ok!(PayloadFixtureWriter::new(temp_dir.path()));
+        assert_ok!(writer.write_payload(&payload1));
+        assert_ok!(writer.write_payload(&payload3));
+        assert_ok!(writer.finish(&metadata, &test_genesis()));
 
-        let mut fixture = PayloadFixture::open(temp_dir.path()).unwrap();
-        assert_eq!(fixture.next_payload().unwrap(), Some(payload1));
+        let mut fixture = assert_ok!(PayloadFixture::open(temp_dir.path()));
+        assert_eq!(assert_some!(assert_ok!(fixture.next_payload())), payload1);
 
-        let err = fixture.next_payload().unwrap_err();
+        let err = assert_err!(fixture.next_payload());
         assert_eq!(
             err.to_string(),
             "payload fixture block sequence mismatch: expected block 11, got 12"
@@ -520,20 +517,20 @@ mod tests {
 
     #[test]
     fn payload_fixture_rejects_extra_payloads() {
-        let temp_dir = TempDir::new().unwrap();
+        let temp_dir = assert_ok!(TempDir::new());
         let payload1 = payload(20, 199, 200);
         let payload2 = payload(21, 200, 201);
         let metadata = metadata_for(&payload1, 20, 1);
 
-        let mut writer = PayloadFixtureWriter::new(temp_dir.path()).unwrap();
-        writer.write_payload(&payload1).unwrap();
-        writer.write_payload(&payload2).unwrap();
-        writer.finish(&metadata, &test_genesis()).unwrap();
+        let mut writer = assert_ok!(PayloadFixtureWriter::new(temp_dir.path()));
+        assert_ok!(writer.write_payload(&payload1));
+        assert_ok!(writer.write_payload(&payload2));
+        assert_ok!(writer.finish(&metadata, &test_genesis()));
 
-        let mut fixture = PayloadFixture::open(temp_dir.path()).unwrap();
-        assert_eq!(fixture.next_payload().unwrap(), Some(payload1));
+        let mut fixture = assert_ok!(PayloadFixture::open(temp_dir.path()));
+        assert_eq!(assert_some!(assert_ok!(fixture.next_payload())), payload1);
 
-        let err = fixture.next_payload().unwrap_err();
+        let err = assert_err!(fixture.next_payload());
         assert_eq!(
             err.to_string(),
             "payload fixture contains more payloads than expected: first extra block is 21"

@@ -52,7 +52,9 @@ via sync with no permanent stall and no restart.
 
 Concretely:
 
-1. The proposer timestamps `max(parent_block.timestamp, now())` from its local clock.
+1. The proposer derives the block timestamp from the parent, per
+   [ADR-0007](0007-stable-block-times.md); with block-time control disabled it falls back to
+   `max(parent_block.timestamp, now())`. Either way it is non-decreasing.
 2. A validator **prevotes nil** on a block iff `header.timestamp > local_time + 30s`. The block's persisted validity
    (the execution verdict) is unaffected; only the vote is downgraded.
 3. No lower-bound timeliness check is performed.
@@ -60,13 +62,17 @@ Concretely:
 
 ### Where the timestamp comes from
 
-The proposer timestamps a block from its own local clock, clamped to be non-decreasing relative to the parent:
+With stable block times disabled, the proposer stamps a block from its own local clock, clamped to be
+non-decreasing relative to the parent:
 
 ```
 timestamp = max(parent_block.timestamp, now())
 ```
 
-This guarantees monotonicity even if a proposer's clock briefly runs behind the parent block's time.
+[ADR-0007](0007-stable-block-times.md) supersedes this rule when stable block times are enabled: the
+timestamp is then derived from the parent's, with the local clock consulted only to detect a parent
+ahead of it or a schedule far enough behind to abandon. Both are non-decreasing relative to the
+parent, which is all the validation below relies on.
 
 ### How a validator checks it
 
@@ -91,9 +97,8 @@ fn header_timestamp_exceeds_skew(header_timestamp: u64, local_time: u64) -> bool
 
 Only the **upper** bound is enforced: a proposal may not be more than 30 seconds ahead of the validator's local clock.
 There is no lower-bound ("too far in the past") check, because monotonicity already constrains that direction and a
-stale timestamp carries no comparable risk. Arc also targets sub-second block times (~0.5s), so an honest proposer's
-`now()` is never meaningfully behind the parent; a "too far in the past" bound would guard against a situation that does
-not arise in practice.
+stale timestamp carries no comparable risk. Both stamping rules are non-decreasing relative to the parent, so a proposal
+cannot rewind time; a "too far in the past" bound would guard against a situation that does not arise in practice.
 
 ### Simplifications relative to PBTS
 
@@ -184,9 +189,11 @@ Suppose a proposer chooses a timestamp `T`. For a validator with local time `L`,
 - `T <= L_B + 30` → **B accepts** (prevotes the block).
 - `T > L_A + 30` → **A rejects** (prevotes nil).
 
-An honest proposer stamps `T ≈ now()`, comfortably inside 30s for every correctly-synced validator, so this split does
-not arise in normal operation. Only a **malicious or compromised proposer** can deliberately pick a `T` near the
-boundary to maximize the set of validators that reject while others accept.
+An honest proposer's chosen timestamp `T` tracks the parent-derived schedule, which trails real time
+rather than leading it, so it stays comfortably inside 30s for every correctly-synced validator and
+this split does not arise in normal operation. Only a
+**malicious or compromised proposer** can deliberately pick a `T` near the boundary to maximize the set of validators
+that reject while others accept.
 
 ### Impact and classification
 

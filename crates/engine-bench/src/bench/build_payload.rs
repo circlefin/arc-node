@@ -18,6 +18,8 @@ use std::time::{Duration, Instant};
 
 use alloy_primitives::B256;
 use alloy_rpc_types_engine::{ExecutionPayloadV3, PayloadAttributes, PayloadId};
+use arc_consensus_types::payload::ArcPayload;
+use arc_consensus_types::payload_attributes::ArcPayloadAttributes;
 use arc_eth_engine::engine::EngineAPI;
 use arc_eth_engine::{
     ENGINE_FORKCHOICE_UPDATED_TIMEOUT, ENGINE_GET_PAYLOAD_TIMEOUT, ENGINE_NEW_PAYLOAD_TIMEOUT,
@@ -53,6 +55,7 @@ pub(crate) fn payload_attributes_from(
         withdrawals: Some(recorded.payload_inner.withdrawals.clone()),
         parent_beacon_block_root: Some(parent_hash),
         slot_number: None,
+        target_gas_limit: None,
     }
 }
 
@@ -70,7 +73,7 @@ pub(crate) async fn get_payload_with_version(
     engine: &dyn EngineAPI,
     payload_id: PayloadId,
     version: GetPayloadVersion,
-) -> eyre::Result<ExecutionPayloadV3> {
+) -> eyre::Result<ArcPayload> {
     match use_v5_for(version) {
         Some(use_v5) => {
             engine
@@ -178,25 +181,29 @@ pub async fn run(args: BuildPayloadArgs) -> eyre::Result<()> {
     let mut rows: Vec<CombinedBuildLatencyRow> = Vec::with_capacity(row_capacity);
     let mut csv = CsvWriter::new(&context.output_dir().join(COMBINED_BUILD_LATENCY_FILE_NAME))?;
 
-    while let Some(payload) = fixture.next_payload()? {
-        let block_number = payload.payload_inner.payload_inner.block_number;
-        let recorded_gas = payload.payload_inner.payload_inner.gas_used;
-        let recorded_tx_count = payload.payload_inner.payload_inner.transactions.len() as u64;
-        let recorded_block_hash = payload.payload_inner.payload_inner.block_hash;
+    while let Some(recorded) = fixture.next_payload()? {
+        let block_number = recorded.execution_block_number();
+        let recorded_gas = recorded.gas_used();
+        let recorded_tx_count = recorded.transactions().len() as u64;
+        let recorded_block_hash = recorded.block_hash();
 
         let rejected = inject_transactions(
             &submitter,
-            &payload,
+            recorded.payload_inner(),
             block_number,
             args.disallow_tx_rejections,
         )
         .await?;
 
         // Start a build on the parent using the recorded block's attributes.
-        let attrs = payload_attributes_from(&payload, parent_hash);
+        let attrs = payload_attributes_from(recorded.payload_inner(), parent_hash);
         let t0 = Instant::now();
         let fcu = engine
-            .forkchoice_updated(parent_hash, Some(attrs), ENGINE_FORKCHOICE_UPDATED_TIMEOUT)
+            .forkchoice_updated(
+                parent_hash,
+                Some(ArcPayloadAttributes::with_placeholder_proposer(attrs)),
+                ENGINE_FORKCHOICE_UPDATED_TIMEOUT,
+            )
             .await
             .wrap_err_with(|| format!("FCU-with-attrs failed at block {block_number}"))?;
         let fcu_attrs_ms = duration_to_ms(t0.elapsed());
@@ -217,15 +224,15 @@ pub async fn run(args: BuildPayloadArgs) -> eyre::Result<()> {
             .await
             .wrap_err_with(|| format!("getPayload failed at block {block_number}"))?;
         let get_payload_ms = duration_to_ms(t1.elapsed());
-        let built_gas = built.payload_inner.payload_inner.gas_used;
-        let built_tx_count = built.payload_inner.payload_inner.transactions.len() as u64;
-        let built_hash = built.payload_inner.payload_inner.block_hash;
+        let built_gas = built.gas_used();
+        let built_tx_count = built.transactions().len() as u64;
+        let built_hash = built.block_hash();
 
         // The built block is discarded; committing the recorded block keeps state on real
         // history and identical across flag variants.
         let status = engine
             .new_payload(
-                &payload,
+                &recorded,
                 Vec::new(),
                 parent_hash,
                 ENGINE_NEW_PAYLOAD_TIMEOUT,

@@ -1,0 +1,98 @@
+# EL pipeline-sync A/B scenario
+#
+# Brings up a 4-validator network, lets it build a chain, then starts
+# late-joining non-validator nodes once the network has reached height 50
+# (`start_at`). They join an *established* network with their local EL at
+# genesis, so their peers already sit ~50 blocks ahead. The difference
+# between them is the sync path used to catch up:
+#
+#   full-baseline ── pipeline sync OFF: catches up block-by-block via CL value sync
+#   full-pipeline ── pipeline sync ON,  CL `--full`: pre-consensus probe finds the
+#                                       network tip and drives the EL there over
+#                                       devp2p, then consensus starts at tip+1
+#   follow        ── RPC-sync (follow-mode) full node, pipeline sync ON,  joins at h=50
+#
+# `scripts/scenarios/pipeline-sync.sh` measures each node's catch-up speed
+# (`quake test sync:speed`) and prints the baseline-vs-pipeline comparison.
+#
+# To re-test from genesis without recreating the whole network, use
+# `scripts/scenarios/pipeline-sync-restart.sh`, which wipes a full node's data
+# and restarts it against the (now much higher) network tip.
+#
+# Topology:
+#   validator1..4 ── produce blocks from genesis
+#   full-baseline ── non-validator libp2p full node, pipeline sync OFF, joins at h=50
+#   full-pipeline ── non-validator libp2p full node, pipeline sync ON + CL `--full`, joins at h=50
+#   follow        ── RPC-sync (follow-mode) full node, pipeline sync ON + CL `--full`, joins at h=50
+#
+# Why non-validator *with* consensus (not `no_consensus`/sync-only):
+#   Pipeline sync is driven from the consensus-startup handshake (`ConsensusReady`)
+#   and needs the value-sync actor. A non-validator that runs consensus (no voting
+#   power) fires `ConsensusReady`, has `value_sync = true` (the default), and
+#   catches up via the sync protocol when it falls behind — exactly the path
+#   pipeline sync hooks into. The baseline keeps pipeline sync off; the pipeline
+#   and follow arms set `cl_prune_preset = "full"` because `--pipeline-sync`
+#   requires CL certificate pruning (archive + flag is a hard start error).
+#
+# EL devp2p peering:
+#   Quake wires a full mesh of EL `--trusted-peers` (enodes) by default, so both
+#   full nodes' ELs can download blocks over devp2p from the validators without
+#   any extra config.
+
+[nodes.validator1]
+[nodes.validator2]
+[nodes.validator3]
+[nodes.validator4]
+
+# Baseline: pipeline sync OFF (default). Catches up purely via CL value sync,
+# replaying decided values block-by-block. This is the control arm.
+[nodes.full-baseline]
+start_at = 50
+cl.config.log_level = "debug"
+cl.config.pipeline_sync = false
+
+# EL pipeline sync enabled. `min_gap` is lowered from the 256-block production
+# default so the ~50-block join gap reliably crosses the threshold.
+#
+# `peer_probe_timeout` is kept at the 30s production default: a freshly started
+# node needs ~10-15s for its libp2p sync mesh to form and deliver the first peer
+# `Status`, so a shorter window can miss the tip and skip pipeline sync.
+# The probe runs on its own task (it does not block `ConsensusReady`), so a longer
+# window does not delay consensus startup beyond when a usable tip actually
+# arrives.
+#
+# `cl_prune_preset = "full"` is required: `--pipeline-sync` without CL certificate
+# pruning is rejected at process start.
+[nodes.full-pipeline]
+start_at = 50
+cl_prune_preset = "full"
+cl.config.log_level = "debug"
+cl.config.pipeline_sync = true
+cl.config.pipeline_sync_min_gap = 32
+cl.config.pipeline_sync_peer_probe_timeout = "30s"
+
+# Follow (RPC-sync) full node with pipeline sync ON.
+#
+# Follow mode (`follow = true`) disables the libp2p consensus/gossip stack and
+# fetches decided values from `follow_endpoints` over RPC/WS. It is NOT a
+# separate code path for pipeline sync: the engine still starts the default
+# consensus + sync actors (only the network layer is swapped for the RPC network
+# actor), still runs the `ConsensusReady` handshake, and still feeds the sync
+# actor `NetworkEvent::Status` from its RPC peers. So the pipeline-sync probe
+# works here exactly as on a libp2p node.
+#
+# CRITICAL: a follow node normally sets `el.config.trusted_peers = []` and relies
+# on `arc.tx.relays`, which leaves its EL with no devp2p peers. Pipeline sync
+# backfills the EL over devp2p (staged sync to a target hash), so the follow
+# node's EL MUST have real peers — we point it at the validators — otherwise the
+# staged pipeline has nothing to download from and pipeline sync stalls.
+[nodes.follow]
+start_at = 50
+follow = true
+follow_endpoints = ["validator1", "validator2", "validator3", "validator4"]
+el.config.trusted_peers = ["validator1", "validator2", "validator3", "validator4"]
+cl_prune_preset = "full"
+cl.config.log_level = "debug"
+cl.config.pipeline_sync = true
+cl.config.pipeline_sync_min_gap = 32
+cl.config.pipeline_sync_peer_probe_timeout = "30s"

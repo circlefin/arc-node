@@ -34,7 +34,7 @@ use tracing::{debug, warn};
 /// does not need (e.g. round starts, WAL replays, vote broadcasts).
 fn map_event(event: Event<ArcContext>) -> Option<ArcEvent> {
     match event {
-        Event::StartedHeight(height, false) => Some(ArcEvent::ConsensusStartedHeight { height }),
+        Event::StartedHeight(height) => Some(ArcEvent::ConsensusStartedHeight { height }),
         Event::Decided { commit_certificate } => {
             let height = commit_certificate.height;
             Some(ArcEvent::ConsensusDecided {
@@ -142,7 +142,7 @@ mod tests {
         let mut rx = tx.subscribe();
 
         let bridge_task = spawn_event_bridge(tx_event.clone(), tx);
-        tx_event.send(|| Event::StartedHeight(Height::new(3), false));
+        tx_event.send(|| Event::StartedHeight(Height::new(3)));
 
         recv_started_height(&mut rx, Height::new(3)).await;
 
@@ -157,11 +157,11 @@ mod tests {
         let bridge_task = spawn_event_bridge(tx_event.clone(), tx.clone());
         tokio::task::yield_now().await;
 
-        tx_event.send(|| Event::StartedHeight(Height::new(1), false));
+        tx_event.send(|| Event::StartedHeight(Height::new(1)));
         tokio::task::yield_now().await;
 
         let mut rx = tx.subscribe();
-        tx_event.send(|| Event::StartedHeight(Height::new(2), false));
+        tx_event.send(|| Event::StartedHeight(Height::new(2)));
 
         recv_started_height(&mut rx, Height::new(2)).await;
 

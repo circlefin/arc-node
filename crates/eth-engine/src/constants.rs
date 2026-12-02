@@ -71,8 +71,15 @@ pub const ETH_BATCH_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 // IPC client-level timeout (upper-bound safety net set at jsonrpsee Client construction)
 pub const IPC_CLIENT_TIMEOUT: Duration = Duration::from_secs(60);
 
-// Retry policy for eth_call requests (validator set, consensus params).
+// Retry policy for eth_call requests (validator set, consensus params,
+// blocklist check).
 pub const ETH_CALL_RETRY: backon::FibonacciBuilder = backon::FibonacciBuilder::new()
+    .with_max_times(5)
+    .with_min_delay(Duration::from_millis(100))
+    .with_max_delay(Duration::from_secs(1));
+
+// Retry policy for eth_getBlockByNumber. Same fibonacci bounds as eth_call.
+pub const ETH_GET_BLOCK_RETRY: backon::FibonacciBuilder = backon::FibonacciBuilder::new()
     .with_max_times(5)
     .with_min_delay(Duration::from_millis(100))
     .with_max_delay(Duration::from_secs(1));
@@ -87,17 +94,14 @@ pub const ENGINE_EXCHANGE_CAPABILITIES_RETRY_IPC: backon::FibonacciBuilder =
         .with_max_times(30);
 
 // Retry policy for IPC Engine API calls (newPayload, forkchoiceUpdated).
-// Both are idempotent per the Engine API spec.
+// Both are idempotent per the Engine API spec. `EngineIPC` also caps the
+// complete retry sequence to the caller's timeout (the per-attempt
+// timeout does not), so a hung EL cannot occupy consensus for
+// ~`max_times * ENGINE_*_TIMEOUT`.
 pub const ENGINE_API_RETRY_IPC: backon::FibonacciBuilder = backon::FibonacciBuilder::new()
     .with_min_delay(Duration::from_millis(200))
     .with_max_delay(Duration::from_secs(2))
     .with_max_times(5);
-
-// Engine API retries for RPC -- First call to `reth`, keep retrying indefinitely.
-pub const ENGINE_EXCHANGE_CAPABILITIES_RETRY_RPC: backon::ConstantBuilder =
-    backon::ConstantBuilder::new()
-        .with_delay(INITIAL_RETRY_DELAY)
-        .without_max_times();
 
 // Engine API methods supported by this implementation
 pub static NODE_CAPABILITIES: &[&str] = &[
@@ -119,14 +123,10 @@ pub static NODE_CAPABILITIES: &[&str] = &[
     // ENGINE_GET_BLOBS_V1,
 ];
 
-/// ProtocolConfig, ValidatorRegistry and PermissionedValidatorManager are
-/// AdminUpgradeableProxy contracts. It means that their addresses will always
-/// stay the same. The underlying contract addresses might change, but the
-/// client code doesn't need to know about that.
-///
-/// see scripts/genesis/addresses.ts
-pub(crate) const VALIDATOR_REGISTRY_ADDRESS: AlloyAddress =
-    address!("0x3600000000000000000000000000000000000002");
+/// `ValidatorRegistry` proxy address, shared with the execution layer.
+pub(crate) use arc_consensus_types::validator_registry::VALIDATOR_REGISTRY_ADDRESS;
 
+/// `ProtocolConfig` is an AdminUpgradeableProxy: the proxy address is fixed even if the
+/// implementation behind it changes. See scripts/genesis/addresses.ts.
 pub(crate) const PROTOCOL_CONFIG_ADDRESS: AlloyAddress =
     address!("0x3600000000000000000000000000000000000001");

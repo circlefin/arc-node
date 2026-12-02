@@ -19,8 +19,13 @@ use std::collections::HashMap;
 
 // Metric name prefixes we need from Prometheus exposition text.
 const ROUND_HISTOGRAM: &str = "malachitebft_core_consensus_consensus_round";
-const HEIGHT_RESTART: &str = "arc_malachite_app_height_restart_count";
+const FINALIZATION_REJECTED: &str = "arc_malachite_app_finalization_rejected";
 const SYNC_FELL_BEHIND: &str = "arc_malachite_app_sync_fell_behind_count";
+
+fn is_round_count_line(line: &str) -> bool {
+    line.strip_prefix(ROUND_HISTOGRAM)
+        .is_some_and(|rest| rest.starts_with("_count"))
+}
 
 /// Parse raw Prometheus text into health metrics for a single node.
 ///
@@ -32,7 +37,7 @@ pub fn parse_health_metrics(node_name: &str, raw: &str) -> NodeHealthData {
     let mut le_0: Option<f64> = None;
     let mut le_1: Option<f64> = None;
     let mut hist_count: Option<f64> = None;
-    let mut height_restarts: f64 = 0.0;
+    let mut finalization_rejected = false;
     let mut sync_fell_behind: f64 = 0.0;
 
     for line in raw.lines() {
@@ -46,13 +51,13 @@ pub fn parse_health_metrics(node_name: &str, raw: &str) -> NodeHealthData {
                     le_0 = Some(val);
                 } else if line.contains(r#"le="1""#) || line.contains(r#"le="1.0""#) {
                     le_1 = Some(val);
-                } else if line.starts_with(&format!("{ROUND_HISTOGRAM}_count")) {
+                } else if is_round_count_line(line) {
                     hist_count = Some(val);
                 }
             }
-        } else if line.starts_with(HEIGHT_RESTART) {
+        } else if line.starts_with(FINALIZATION_REJECTED) {
             if let Some(val) = parse_line_value(line) {
-                height_restarts = val;
+                finalization_rejected = val > 0.0;
             }
         } else if line.starts_with(SYNC_FELL_BEHIND) {
             if let Some(val) = parse_line_value(line) {
@@ -74,24 +79,100 @@ pub fn parse_health_metrics(node_name: &str, raw: &str) -> NodeHealthData {
         round_1,
         round_gt1,
         total_decisions: total,
-        height_restarts: height_restarts as u64,
+        finalization_rejected,
         sync_fell_behind: sync_fell_behind as u64,
     }
 }
 
-/// Parse all `(node_name, raw_text)` pairs into health data.
+/// Parse `(node_name, raw_text)` pairs that contain a consensus health sample.
+///
+/// A body that [`required_health_sample_error`] rejects is skipped. An empty
+/// scrape and a nonempty body with no usable consensus-round count are both
+/// skipped, so they cannot become a zero-filled snapshot.
 pub fn parse_all_health_metrics(raw_metrics: &[(String, String)]) -> Vec<NodeHealthData> {
     raw_metrics
         .iter()
-        .filter(|(_, body)| !body.is_empty())
+        .filter(|(_, body)| required_health_sample_error(body).is_none())
         .map(|(name, body)| parse_health_metrics(name, body))
         .collect()
+}
+
+/// Names whose scrape body was empty (fetch failure / down metrics endpoint).
+fn empty_health_scrape_names(raw_metrics: &[(String, String)]) -> Vec<String> {
+    raw_metrics
+        .iter()
+        .filter(|(_, body)| body.is_empty())
+        .map(|(name, _)| name.clone())
+        .collect()
+}
+
+/// Returns why `body` is not a consensus health sample.
+///
+/// A sample is present when the consensus-round histogram count is a number.
+/// Height-restart and sync-behind series may be absent. Those counters stay at
+/// zero until the node records an event.
+pub fn required_health_sample_error(body: &str) -> Option<&'static str> {
+    let mut saw_count_line = false;
+    for line in body.lines() {
+        if line.starts_with('#') || line.is_empty() || !is_round_count_line(line) {
+            continue;
+        }
+        saw_count_line = true;
+        if parse_line_value(line).is_some_and(|value| value.is_finite() && value >= 0.0) {
+            return None;
+        }
+    }
+    if saw_count_line {
+        Some("invalid consensus-round count")
+    } else {
+        Some("missing consensus-round count")
+    }
+}
+
+/// Returns an error string when scrapes are missing or incomplete vs `expected_node_count`.
+///
+/// Call before computing deltas so empty scrapes cannot disappear from health checks.
+/// A nonempty body still fails when it has no numeric consensus-round count.
+pub fn incomplete_health_scrape_error(
+    raw_metrics: &[(String, String)],
+    expected_node_count: usize,
+) -> Option<String> {
+    let empty = empty_health_scrape_names(raw_metrics);
+    if !empty.is_empty() {
+        return Some(format!(
+            "empty consensus metrics scrape for: {}",
+            empty.join(", ")
+        ));
+    }
+
+    let incomplete: Vec<String> = raw_metrics
+        .iter()
+        .filter_map(|(name, body)| {
+            required_health_sample_error(body).map(|reason| format!("{name} ({reason})"))
+        })
+        .collect();
+    if !incomplete.is_empty() {
+        return Some(format!(
+            "incomplete consensus metrics scrape for: {}",
+            incomplete.join(", ")
+        ));
+    }
+
+    let scrape_count = raw_metrics.len();
+    if scrape_count != expected_node_count {
+        return Some(format!(
+            "expected {expected_node_count} consensus metrics scrapes, got {scrape_count}"
+        ));
+    }
+
+    None
 }
 
 /// Compute deltas between two ordered health snapshots.
 ///
 /// Pairs are matched by node name. Nodes present only in one snapshot
-/// are silently skipped.
+/// are silently skipped. Callers that need full coverage should use
+/// [`incomplete_health_scrape_error`] first.
 pub fn compute_health_deltas(
     before: &[NodeHealthData],
     after: &[NodeHealthData],
@@ -109,7 +190,7 @@ pub fn compute_health_deltas(
                 delta_round_1: a.round_1 as i64 - b.round_1 as i64,
                 delta_round_gt1: a.round_gt1 as i64 - b.round_gt1 as i64,
                 delta_decisions: a.total_decisions as i64 - b.total_decisions as i64,
-                delta_height_restarts: a.height_restarts as i64 - b.height_restarts as i64,
+                finalization_rejected: a.finalization_rejected,
                 delta_sync_fell_behind: a.sync_fell_behind as i64 - b.sync_fell_behind as i64,
             })
         })
@@ -120,19 +201,31 @@ pub fn compute_health_deltas(
 
 /// Assert that no unhealthy events occurred during the observation window.
 ///
-/// Checks each node's delta for:
+/// Checks each node for:
 /// - `delta_round_1 + delta_round_gt1 == 0`  (all decisions at round 0)
-/// - `delta_height_restarts == 0`
+/// - `finalization_rejected == false`
 /// - `delta_sync_fell_behind == 0`
+///
+/// A node whose counters reset mid-window fails: the observation window has no
+/// planned restarts, and a node that exits on a finalization failure shows up
+/// only as that reset.
 pub fn check_health_deltas(deltas: &[NodeHealthDelta]) -> Report {
     let checks: Vec<CheckResult> = deltas
         .iter()
         .map(|d| {
-            if d.delta_decisions < 0 {
+            // A restart resets the counters, so every delta below it is meaningless.
+            // The rejection gauge is not a delta — it is read off the later scrape —
+            // so a node that restarted and then halted still reports it here.
+            if d.counters_reset() {
                 return CheckResult {
                     name: d.name.clone(),
-                    passed: true,
-                    message: "counter reset detected (node restart?), skipped".to_string(),
+                    passed: false,
+                    message: if d.finalization_rejected {
+                        "counter reset detected (node restart), halted on a rejected block"
+                            .to_string()
+                    } else {
+                        "counter reset detected (node restart)".to_string()
+                    },
                 };
             }
 
@@ -145,8 +238,8 @@ pub fn check_health_deltas(deltas: &[NodeHealthDelta]) -> Report {
                     round_gt0, d.delta_round_1, d.delta_round_gt1
                 ));
             }
-            if d.delta_height_restarts != 0 {
-                issues.push(format!("restarts: {}", d.delta_height_restarts));
+            if d.finalization_rejected {
+                issues.push("halted on a rejected block".to_string());
             }
             if d.delta_sync_fell_behind != 0 {
                 issues.push(format!("sync behind: {}", d.delta_sync_fell_behind));
@@ -155,7 +248,7 @@ pub fn check_health_deltas(deltas: &[NodeHealthDelta]) -> Report {
             let passed = issues.is_empty();
             let message = if passed {
                 format!(
-                    "{} decisions, all round 0, no restarts, no sync behind",
+                    "{} decisions, all round 0, no rejected finalization, no sync behind",
                     d.delta_decisions
                 )
             } else {
@@ -176,7 +269,8 @@ pub fn check_health_deltas(deltas: &[NodeHealthDelta]) -> Report {
 /// Format a human-readable health report for `quake info health` / MCP.
 ///
 /// Nodes are grouped by `group` field (validators first). Output shows
-/// round breakdown, height restart count, and sync-fell-behind count.
+/// round breakdown, whether the node halted on a rejected block, and
+/// sync-fell-behind count.
 pub fn format_health_report(nodes: &[NodeHealthData]) -> String {
     if nodes.is_empty() {
         return "No health metrics available.\n".to_string();
@@ -194,10 +288,10 @@ pub fn format_health_report(nodes: &[NodeHealthData]) -> String {
     // Column widths: R0/R1/R>1 need space for "1004(100%)" = 10 chars + padding
     let rnd_w = 12;
     let tot_w = 8;
-    let hr_w = 16;
+    let halt_w = 8;
     let sf_w = 16;
     // name + 2-space gap + 3 round cols + total + hr + sf (each preceded by 2-space gap)
-    let line_w = name_w + 2 + rnd_w + 2 + rnd_w + 2 + rnd_w + 2 + tot_w + 2 + hr_w + 2 + sf_w;
+    let line_w = name_w + 2 + rnd_w + 2 + rnd_w + 2 + rnd_w + 2 + tot_w + 2 + halt_w + 2 + sf_w;
 
     let mut out = String::new();
 
@@ -209,8 +303,8 @@ pub fn format_health_report(nodes: &[NodeHealthData]) -> String {
     out.push('\n');
 
     out.push_str(&format!(
-        "{:<name_w$}  {:^rnd_w$}  {:^rnd_w$}  {:^rnd_w$}  {:^tot_w$}  {:^hr_w$}  {:^sf_w$}\n",
-        "Node", "R0", "R1", "R>1", "Total", "Height Restart", "Sync Fell Behind",
+        "{:<name_w$}  {:^rnd_w$}  {:^rnd_w$}  {:^rnd_w$}  {:^tot_w$}  {:^halt_w$}  {:^sf_w$}\n",
+        "Node", "R0", "R1", "R>1", "Total", "Halted", "Sync Fell Behind",
     ));
     out.push_str(&"-".repeat(line_w));
     out.push('\n');
@@ -234,13 +328,17 @@ pub fn format_health_report(nodes: &[NodeHealthData]) -> String {
         };
 
         out.push_str(&format!(
-            "{:<name_w$}  {:^rnd_w$}  {:^rnd_w$}  {:^rnd_w$}  {:^tot_w$}  {:^hr_w$}  {:^sf_w$}\n",
+            "{:<name_w$}  {:^rnd_w$}  {:^rnd_w$}  {:^rnd_w$}  {:^tot_w$}  {:^halt_w$}  {:^sf_w$}\n",
             node.name,
             format!("{}({:.0}%)", node.round_0, pct(node.round_0)),
             format!("{}({:.0}%)", node.round_1, pct(node.round_1)),
             format!("{}({:.0}%)", node.round_gt1, pct(node.round_gt1)),
             node.total_decisions,
-            node.height_restarts,
+            if node.finalization_rejected {
+                "yes"
+            } else {
+                "no"
+            },
             node.sync_fell_behind,
         ));
     }
@@ -265,9 +363,9 @@ pub fn format_health_delta_report(deltas: &[NodeHealthDelta]) -> String {
 
     let dec_w = 12;
     let rgt0_w = 12;
-    let hr_w = 16;
+    let halt_w = 8;
     let sf_w = 18;
-    let line_w = name_w + 2 + dec_w + 2 + rgt0_w + 2 + hr_w + 2 + sf_w;
+    let line_w = name_w + 2 + dec_w + 2 + rgt0_w + 2 + halt_w + 2 + sf_w;
 
     let mut sorted: Vec<&NodeHealthDelta> = deltas.iter().collect();
     sorted.sort_by(|a, b| {
@@ -278,19 +376,19 @@ pub fn format_health_delta_report(deltas: &[NodeHealthDelta]) -> String {
 
     let mut out = String::new();
     out.push_str(&format!(
-        "{:<name_w$}  {:^dec_w$}  {:^rgt0_w$}  {:^hr_w$}  {:^sf_w$}\n",
-        "Node", "Decisions", "Round > 0", "Height Restart", "Sync Fell Behind",
+        "{:<name_w$}  {:^dec_w$}  {:^rgt0_w$}  {:^halt_w$}  {:^sf_w$}\n",
+        "Node", "Decisions", "Round > 0", "Halted", "Sync Fell Behind",
     ));
     out.push_str(&"-".repeat(line_w));
     out.push('\n');
 
     for d in &sorted {
         out.push_str(&format!(
-            "{:<name_w$}  {:^dec_w$}  {:^rgt0_w$}  {:^hr_w$}  {:^sf_w$}\n",
+            "{:<name_w$}  {:^dec_w$}  {:^rgt0_w$}  {:^halt_w$}  {:^sf_w$}\n",
             d.name,
             d.delta_decisions,
             d.delta_round_1 + d.delta_round_gt1,
-            d.delta_height_restarts,
+            if d.finalization_rejected { "yes" } else { "no" },
             d.delta_sync_fell_behind,
         ));
     }
@@ -333,9 +431,9 @@ malachitebft_core_consensus_consensus_round_bucket{le="5"} 100
 malachitebft_core_consensus_consensus_round_bucket{le="+Inf"} 100
 malachitebft_core_consensus_consensus_round_sum 7
 malachitebft_core_consensus_consensus_round_count 100
-# HELP arc_malachite_app_height_restart_count The number of times the consensus height has been restarted
-# TYPE arc_malachite_app_height_restart_count counter
-arc_malachite_app_height_restart_count_total 2
+# HELP arc_malachite_app_finalization_rejected 1 once the execution layer rejected an already-decided block and the node halted.
+# TYPE arc_malachite_app_finalization_rejected gauge
+arc_malachite_app_finalization_rejected 1
 # HELP arc_malachite_app_sync_fell_behind_count Number of times the node fell behind
 # TYPE arc_malachite_app_sync_fell_behind_count counter
 arc_malachite_app_sync_fell_behind_count_total 1
@@ -352,9 +450,9 @@ arc_malachite_app_sync_fell_behind_count_total 1
     }
 
     #[test]
-    fn parse_health_counters() {
+    fn parse_health_halt_and_sync_signals() {
         let data = parse_health_metrics("validator1", sample_prometheus_text());
-        assert_eq!(data.height_restarts, 2);
+        assert!(data.finalization_rejected);
         assert_eq!(data.sync_fell_behind, 1);
     }
 
@@ -363,7 +461,7 @@ arc_malachite_app_sync_fell_behind_count_total 1
         let data = parse_health_metrics("empty", "");
         assert_eq!(data.total_decisions, 0);
         assert_eq!(data.round_0, 0);
-        assert_eq!(data.height_restarts, 0);
+        assert!(!data.finalization_rejected);
         assert_eq!(data.sync_fell_behind, 0);
     }
 
@@ -376,7 +474,7 @@ arc_malachite_app_sync_fell_behind_count_total 1
             round_1: 2,
             round_gt1: 0,
             total_decisions: 52,
-            height_restarts: 1,
+            finalization_rejected: true,
             sync_fell_behind: 0,
         }];
 
@@ -387,7 +485,7 @@ arc_malachite_app_sync_fell_behind_count_total 1
             round_1: 3,
             round_gt1: 1,
             total_decisions: 104,
-            height_restarts: 1,
+            finalization_rejected: true,
             sync_fell_behind: 0,
         }];
 
@@ -399,8 +497,11 @@ arc_malachite_app_sync_fell_behind_count_total 1
         assert_eq!(d.delta_round_1, 1);
         assert_eq!(d.delta_round_gt1, 1);
         assert_eq!(d.delta_decisions, 52);
-        assert_eq!(d.delta_height_restarts, 0);
         assert_eq!(d.delta_sync_fell_behind, 0);
+        assert!(
+            d.finalization_rejected,
+            "a node already halted when the window opened is still halted at the end of it",
+        );
     }
 
     #[test]
@@ -412,7 +513,7 @@ arc_malachite_app_sync_fell_behind_count_total 1
             round_1: 0,
             round_gt1: 0,
             total_decisions: 10,
-            height_restarts: 0,
+            finalization_rejected: false,
             sync_fell_behind: 0,
         }];
 
@@ -423,7 +524,7 @@ arc_malachite_app_sync_fell_behind_count_total 1
             round_1: 0,
             round_gt1: 0,
             total_decisions: 20,
-            height_restarts: 0,
+            finalization_rejected: false,
             sync_fell_behind: 0,
         }];
 
@@ -441,7 +542,7 @@ arc_malachite_app_sync_fell_behind_count_total 1
                 round_1: 1,
                 round_gt1: 0,
                 total_decisions: 11,
-                height_restarts: 0,
+                finalization_rejected: false,
                 sync_fell_behind: 0,
             },
             NodeHealthData {
@@ -451,7 +552,7 @@ arc_malachite_app_sync_fell_behind_count_total 1
                 round_1: 0,
                 round_gt1: 0,
                 total_decisions: 20,
-                height_restarts: 1,
+                finalization_rejected: true,
                 sync_fell_behind: 0,
             },
         ];
@@ -464,7 +565,7 @@ arc_malachite_app_sync_fell_behind_count_total 1
                 round_1: 2,
                 round_gt1: 0,
                 total_decisions: 42,
-                height_restarts: 1,
+                finalization_rejected: true,
                 sync_fell_behind: 0,
             },
             NodeHealthData {
@@ -474,7 +575,7 @@ arc_malachite_app_sync_fell_behind_count_total 1
                 round_1: 1,
                 round_gt1: 0,
                 total_decisions: 31,
-                height_restarts: 0,
+                finalization_rejected: false,
                 sync_fell_behind: 0,
             },
         ];
@@ -490,7 +591,8 @@ arc_malachite_app_sync_fell_behind_count_total 1
         assert_eq!(d2.delta_round_0, 20);
         assert_eq!(d2.delta_round_1, 2);
         assert_eq!(d2.delta_decisions, 22);
-        assert_eq!(d2.delta_height_restarts, 0);
+        assert!(!d1.finalization_rejected);
+        assert!(d2.finalization_rejected);
     }
 
     #[test]
@@ -502,7 +604,7 @@ arc_malachite_app_sync_fell_behind_count_total 1
             round_1: 5,
             round_gt1: 2,
             total_decisions: 107,
-            height_restarts: 3,
+            finalization_rejected: true,
             sync_fell_behind: 1,
         }];
 
@@ -513,7 +615,7 @@ arc_malachite_app_sync_fell_behind_count_total 1
             round_1: 0,
             round_gt1: 0,
             total_decisions: 10,
-            height_restarts: 0,
+            finalization_rejected: false,
             sync_fell_behind: 0,
         }];
 
@@ -525,7 +627,10 @@ arc_malachite_app_sync_fell_behind_count_total 1
             "negative delta indicates counter reset"
         );
         assert!(d.delta_round_0 < 0);
-        assert!(d.delta_height_restarts < 0);
+        assert!(
+            !d.finalization_rejected,
+            "a restarted node is no longer halted, whatever it reported before",
+        );
     }
 
     #[test]
@@ -537,7 +642,7 @@ arc_malachite_app_sync_fell_behind_count_total 1
             delta_round_1: 0,
             delta_round_gt1: 0,
             delta_decisions: 50,
-            delta_height_restarts: 0,
+            finalization_rejected: false,
             delta_sync_fell_behind: 0,
         }];
 
@@ -554,7 +659,7 @@ arc_malachite_app_sync_fell_behind_count_total 1
             delta_round_1: 2,
             delta_round_gt1: 1,
             delta_decisions: 50,
-            delta_height_restarts: 0,
+            finalization_rejected: false,
             delta_sync_fell_behind: 0,
         }];
 
@@ -563,7 +668,7 @@ arc_malachite_app_sync_fell_behind_count_total 1
     }
 
     #[test]
-    fn check_deltas_height_restart_fails() {
+    fn check_deltas_halted_node_fails() {
         let deltas = vec![NodeHealthDelta {
             name: "v1".into(),
             group: None,
@@ -571,12 +676,61 @@ arc_malachite_app_sync_fell_behind_count_total 1
             delta_round_1: 0,
             delta_round_gt1: 0,
             delta_decisions: 50,
-            delta_height_restarts: 1,
+            finalization_rejected: true,
             delta_sync_fell_behind: 0,
         }];
 
         let report = check_health_deltas(&deltas);
         assert!(!report.passed());
+    }
+
+    /// A restart resets the decision counters, so the deltas say nothing. The
+    /// rejection gauge is read off the later scrape and survives that reset, so
+    /// a node that restarted and then halted must not be skipped as a reset.
+    #[test]
+    fn check_deltas_halted_node_fails_despite_a_counter_reset() {
+        let deltas = vec![NodeHealthDelta {
+            name: "v1".into(),
+            group: None,
+            delta_round_0: -99,
+            delta_round_1: 0,
+            delta_round_gt1: 0,
+            delta_decisions: -99,
+            finalization_rejected: true,
+            delta_sync_fell_behind: 0,
+        }];
+
+        let report = check_health_deltas(&deltas);
+        assert!(!report.passed());
+        assert!(
+            report.checks[0].message.contains("rejected block"),
+            "got: {}",
+            report.checks[0].message
+        );
+    }
+
+    /// A node that exits on a finalization failure and is restarted by its
+    /// supervisor leaves no other trace in the scrapes.
+    #[test]
+    fn check_deltas_counter_reset_fails() {
+        let deltas = vec![NodeHealthDelta {
+            name: "v1".into(),
+            group: None,
+            delta_round_0: -99,
+            delta_round_1: 0,
+            delta_round_gt1: 0,
+            delta_decisions: -99,
+            finalization_rejected: false,
+            delta_sync_fell_behind: 0,
+        }];
+
+        let report = check_health_deltas(&deltas);
+        assert!(!report.passed());
+        assert!(
+            report.checks[0].message.contains("counter reset"),
+            "got: {}",
+            report.checks[0].message
+        );
     }
 
     #[test]
@@ -588,12 +742,118 @@ arc_malachite_app_sync_fell_behind_count_total 1
             delta_round_1: 0,
             delta_round_gt1: 0,
             delta_decisions: 50,
-            delta_height_restarts: 0,
+            finalization_rejected: false,
             delta_sync_fell_behind: 2,
         }];
 
         let report = check_health_deltas(&deltas);
         assert!(!report.passed());
+    }
+
+    #[test]
+    fn check_deltas_reset_on_any_counter_fails() {
+        let deltas = vec![NodeHealthDelta {
+            name: "v1".into(),
+            group: None,
+            delta_round_0: 50,
+            delta_round_1: 0,
+            delta_round_gt1: 0,
+            delta_decisions: 50,
+            finalization_rejected: false,
+            delta_sync_fell_behind: -1,
+        }];
+
+        let report = check_health_deltas(&deltas);
+        assert!(!report.passed());
+        assert!(
+            report.checks[0].message.contains("counter reset"),
+            "got: {}",
+            report.checks[0].message
+        );
+    }
+
+    #[test]
+    fn empty_health_scrape_names_lists_failures() {
+        let data = vec![
+            ("v1".into(), sample_prometheus_text().into()),
+            ("v2".into(), String::new()),
+            ("v3".into(), String::new()),
+        ];
+        assert_eq!(
+            empty_health_scrape_names(&data),
+            vec!["v2".to_string(), "v3".to_string()]
+        );
+    }
+
+    #[test]
+    fn incomplete_health_scrape_error_on_empty_body() {
+        let data = vec![
+            ("v1".into(), sample_prometheus_text().into()),
+            ("v2".into(), String::new()),
+        ];
+        let err = incomplete_health_scrape_error(&data, 2).expect("should error");
+        assert!(err.contains("v2"));
+        assert!(err.contains("empty consensus metrics scrape"));
+    }
+
+    #[test]
+    fn incomplete_health_scrape_error_on_count_mismatch() {
+        let data = vec![("v1".into(), sample_prometheus_text().into())];
+        let err = incomplete_health_scrape_error(&data, 2).expect("should error");
+        assert!(err.contains("expected 2"));
+        assert!(err.contains("got 1"));
+    }
+
+    #[test]
+    fn incomplete_health_scrape_ok_when_complete() {
+        let data = vec![
+            ("v1".into(), sample_prometheus_text().into()),
+            ("v2".into(), sample_prometheus_text().into()),
+        ];
+        assert!(incomplete_health_scrape_error(&data, 2).is_none());
+    }
+
+    #[test]
+    fn incomplete_health_scrape_allows_absent_restart_series() {
+        let body = "malachitebft_core_consensus_consensus_round_count 4\n";
+        let data = vec![("v1".into(), body.into()), ("v2".into(), body.into())];
+        assert!(incomplete_health_scrape_error(&data, 2).is_none());
+    }
+
+    #[test]
+    fn incomplete_health_scrape_error_on_nonempty_body_without_health_sample() {
+        let data = vec![
+            ("v1".into(), sample_prometheus_text().into()),
+            ("v2".into(), "up 1\n".into()),
+        ];
+        let err = incomplete_health_scrape_error(&data, 2).expect("should error");
+        assert!(err.contains("v2"));
+        assert!(err.contains("missing consensus-round count"));
+        assert!(err.contains("incomplete consensus metrics scrape"));
+    }
+
+    #[test]
+    fn incomplete_health_scrape_error_on_invalid_round_count() {
+        let data = vec![(
+            "v1".into(),
+            "malachitebft_core_consensus_consensus_round_count not-a-number\n".into(),
+        )];
+        let err = incomplete_health_scrape_error(&data, 1).expect("should error");
+        assert!(err.contains("v1"));
+        assert!(err.contains("invalid consensus-round count"));
+    }
+
+    #[test]
+    fn incomplete_health_scrape_error_on_non_finite_or_negative_round_count() {
+        for value in ["NaN", "+Inf", "-Inf", "-1"] {
+            let body = format!("malachitebft_core_consensus_consensus_round_count {value}\n");
+            let data = vec![("v1".to_string(), body)];
+            let err = incomplete_health_scrape_error(&data, 1).expect("should error");
+            assert!(
+                err.contains("invalid consensus-round count"),
+                "{value}: {err}"
+            );
+        }
     }
 
     #[test]
@@ -606,7 +866,7 @@ arc_malachite_app_sync_fell_behind_count_total 1
                 round_1: 3,
                 round_gt1: 2,
                 total_decisions: 100,
-                height_restarts: 0,
+                finalization_rejected: false,
                 sync_fell_behind: 0,
             },
             NodeHealthData {
@@ -616,7 +876,7 @@ arc_malachite_app_sync_fell_behind_count_total 1
                 round_1: 5,
                 round_gt1: 5,
                 total_decisions: 100,
-                height_restarts: 1,
+                finalization_rejected: true,
                 sync_fell_behind: 0,
             },
         ];
@@ -647,6 +907,17 @@ arc_malachite_app_sync_fell_behind_count_total 1
     }
 
     #[test]
+    fn parse_all_skips_bodies_without_a_health_sample() {
+        let data = vec![
+            ("v1".into(), sample_prometheus_text().into()),
+            ("v2".into(), "up 1\n".into()),
+        ];
+        let results = parse_all_health_metrics(&data);
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].name, "v1");
+    }
+
+    #[test]
     fn parse_health_all_round_zero() {
         let raw = r#"# TYPE malachitebft_core_consensus_consensus_round histogram
 malachitebft_core_consensus_consensus_round_bucket{le="0"} 100
@@ -662,16 +933,16 @@ malachitebft_core_consensus_consensus_round_count 100
     }
 
     #[test]
-    fn parse_health_only_counters_no_histogram() {
-        let raw = r#"# TYPE arc_malachite_app_height_restart_count counter
-arc_malachite_app_height_restart_count_total 5
+    fn parse_health_only_signals_no_histogram() {
+        let raw = r#"# TYPE arc_malachite_app_finalization_rejected gauge
+arc_malachite_app_finalization_rejected 1
 # TYPE arc_malachite_app_sync_fell_behind_count counter
 arc_malachite_app_sync_fell_behind_count_total 3
 "#;
         let data = parse_health_metrics("v1", raw);
         assert_eq!(data.total_decisions, 0);
         assert_eq!(data.round_0, 0);
-        assert_eq!(data.height_restarts, 5);
+        assert!(data.finalization_rejected);
         assert_eq!(data.sync_fell_behind, 3);
     }
 
@@ -688,7 +959,7 @@ malachitebft_core_consensus_consensus_round_count 70
         assert_eq!(data.round_1, 10);
         assert_eq!(data.round_gt1, 10);
         assert_eq!(data.total_decisions, 70);
-        assert_eq!(data.height_restarts, 0);
+        assert!(!data.finalization_rejected);
         assert_eq!(data.sync_fell_behind, 0);
     }
 
@@ -703,14 +974,14 @@ malachitebft_core_consensus_consensus_round_bucket{le="0"} 40
 malachitebft_core_consensus_consensus_round_bucket{le="1"} 40
 malachitebft_core_consensus_consensus_round_bucket{le="+Inf"} 40
 malachitebft_core_consensus_consensus_round_count 40
-arc_malachite_app_height_restart_count_total 0
+arc_malachite_app_finalization_rejected 0
 "#;
         let data = parse_health_metrics("v1", raw);
         assert_eq!(data.round_0, 40);
         assert_eq!(data.round_1, 0);
         assert_eq!(data.round_gt1, 0);
         assert_eq!(data.total_decisions, 40);
-        assert_eq!(data.height_restarts, 0);
+        assert!(!data.finalization_rejected);
     }
 
     #[test]

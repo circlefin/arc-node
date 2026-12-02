@@ -27,12 +27,13 @@ use crate::latency::{Region, AWS_LATENCY_MATRIX};
 use crate::manifest::subnets::Subnets;
 use crate::manifest::{
     self, DockerImages, ElBuilderConfig, ElConfigOverride, ElEngineConfig, ElTxpoolConfig,
-    EngineApiConnection, Manifest, Node, NodeType,
+    Manifest, Node, NodeType,
 };
 use crate::node::{NodeName, SubnetName};
 use color_eyre::eyre::{eyre, Context, Result};
 use indexmap::IndexMap;
 use rand::{rngs::StdRng, seq::SliceRandom, Rng, SeedableRng};
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use strum::IntoEnumIterator;
 use strum_macros::{Display, EnumIter, EnumString};
@@ -215,17 +216,11 @@ impl Manifest {
     fn random_parameters(seed: u64, config: &GenerationConfig) -> Result<Self> {
         let mut rng = StdRng::seed_from_u64(seed);
 
-        // Spec: 70% rpc, 30% ipc
-        let engine_api_connection = if rng.gen_bool(0.7) {
-            EngineApiConnection::Rpc
-        } else {
-            EngineApiConnection::Ipc
-        };
-        // Spec: 95% zero6, 5% zero5
+        // Spec: 80% zero9, 20% zero8
         let el_init_hardfork = Some(
             match rng.gen_range(0..20u32) {
-                0 => "zero5",
-                _ => "zero6",
+                0..4 => "zero8",
+                _ => "zero9",
             }
             .to_string(),
         );
@@ -241,6 +236,8 @@ impl Manifest {
             node.cl_config = Self::random_cl_node_config(&mut rng, allow_no_consensus);
             node.el_config = Self::random_el_node_config(&mut rng);
         }
+
+        Self::ensure_followers_keep_full_history_peer(&mut nodes);
 
         let config_suffix = format!(
             "{}-{}-{}",
@@ -260,7 +257,6 @@ impl Manifest {
             )),
             latency_emulation: true,
             monitoring_bind_host: None,
-            engine_api_connection: Some(engine_api_connection),
             subnets: Subnets::new(&node_subnets),
             images: DockerImages::default(),
             nodes,
@@ -272,6 +268,7 @@ impl Manifest {
             cc_disk_gb: None,
             extra_account_balance_usdc: None,
             block_gas_limit: None,
+            consensus_params: None,
             node_volume_type: None,
             node_volume_iops: None,
             node_data_on_instance_store: false,
@@ -295,6 +292,138 @@ impl Manifest {
         match topology {
             NetworkTopology::Complex => name.starts_with("full"),
             NetworkTopology::Single | NetworkTopology::FiveNodes => false,
+        }
+    }
+
+    /// Guarantee every value-sync follower keeps at least one persistent peer that retains
+    /// the full certificate history from genesis.
+    ///
+    /// A follower here is any node that must obtain blocks it did not produce itself: every
+    /// non-validator (sentries, relayer, full nodes), plus any validator that joins after
+    /// genesis and has to catch up the pre-join range. Such a node advances by value-syncing
+    /// certificates from its persistent peers. Certificate pruning is randomized per node
+    /// independently of the run height, so a peer can draw a `prune_certificates_before`
+    /// above the run's tip (or a `prune_certificates_distance` that drops early heights) and
+    /// discard its whole store. If every peer of a follower prunes the range it needs,
+    /// value-sync returns zero values and the follower never leaves genesis.
+    ///
+    /// A retaining peer only helps if it actually holds that history: a genesis validator
+    /// does natively, anyone else only if it could sync it from a peer that holds it. So a
+    /// follower is covered only by a peer linked back to a retaining genesis validator through
+    /// retaining nodes. Where that link is missing, force a peer to retain: a genesis
+    /// validator if the follower has one, otherwise the peer closest to one.
+    fn ensure_followers_keep_full_history_peer(nodes: &mut IndexMap<String, Node>) {
+        fn retains_full_history(node: &Node) -> bool {
+            node.cl_config.prune_certificates_distance == 0
+                && node.cl_config.prune_certificates_before == 0
+        }
+
+        // Validators that start at genesis sign every certificate themselves; everyone else
+        // (non-validators, and validators joining late) depends on value-sync to catch up.
+        fn needs_full_history_peer(node: &Node) -> bool {
+            node.node_type != NodeType::Validator || node.start_at.is_some_and(|h| h > 0)
+        }
+
+        fn is_genesis_validator(node: &Node) -> bool {
+            node.node_type == NodeType::Validator && node.start_at.unwrap_or(0) == 0
+        }
+
+        /// Nodes holding the full history: retaining genesis validators, plus retaining nodes
+        /// with a peer that holds it.
+        fn full_history_holders(
+            nodes: &IndexMap<String, Node>,
+            peers: &IndexMap<String, Vec<String>>,
+        ) -> HashSet<String> {
+            let mut holders: HashSet<String> = nodes
+                .iter()
+                .filter(|(_, node)| is_genesis_validator(node) && retains_full_history(node))
+                .map(|(name, _)| name.clone())
+                .collect();
+            loop {
+                let newly_linked: Vec<String> = nodes
+                    .iter()
+                    .filter(|(name, node)| {
+                        retains_full_history(node)
+                            && !holders.contains(*name)
+                            && peers[*name].iter().any(|peer| holders.contains(peer))
+                    })
+                    .map(|(name, _)| name.clone())
+                    .collect();
+                if newly_linked.is_empty() {
+                    return holders;
+                }
+                holders.extend(newly_linked);
+            }
+        }
+
+        // A node without an explicit peer list is peered with every node sharing a subnet,
+        // and generated nodes all share the default one.
+        let peers: IndexMap<String, Vec<String>> = nodes
+            .iter()
+            .map(|(name, node)| {
+                let peers = node.cl_persistent_peers.clone().unwrap_or_else(|| {
+                    nodes.keys().filter(|peer| *peer != name).cloned().collect()
+                });
+                let peers = peers
+                    .into_iter()
+                    .filter(|peer| nodes.contains_key(peer))
+                    .collect();
+                (name.clone(), peers)
+            })
+            .collect();
+
+        // Peer hops from the nearest genesis validator.
+        let mut hops: HashMap<String, usize> = nodes
+            .iter()
+            .filter(|(_, node)| is_genesis_validator(node))
+            .map(|(name, _)| (name.clone(), 0))
+            .collect();
+        loop {
+            let mut changed = false;
+            for (name, node_peers) in &peers {
+                let via_peer = node_peers
+                    .iter()
+                    .filter_map(|peer| hops.get(peer))
+                    .min()
+                    .map(|h| h + 1);
+                if let Some(h) = via_peer.filter(|h| hops.get(name).is_none_or(|cur| h < cur)) {
+                    hops.insert(name.clone(), h);
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        let hops_of = |name: &String| hops.get(name).copied().unwrap_or(usize::MAX);
+
+        // Nearest first: a follower's closest peer is then already linked to the history
+        // when the follower is reached, so making it retain is enough to cover the follower.
+        let mut followers: Vec<String> = nodes
+            .iter()
+            .filter(|(_, node)| needs_full_history_peer(node))
+            .map(|(name, _)| name.clone())
+            .collect();
+        followers.sort_by_key(hops_of);
+
+        for follower in &followers {
+            let holders = full_history_holders(nodes, &peers);
+            let follower_peers = &peers[follower];
+            if follower_peers.iter().any(|peer| holders.contains(peer)) {
+                continue;
+            }
+
+            let chosen = follower_peers
+                .iter()
+                .find(|peer| is_genesis_validator(&nodes[peer.as_str()]))
+                .or_else(|| follower_peers.iter().min_by_key(|peer| hops_of(peer)))
+                .cloned();
+
+            if let Some(peer_name) = chosen {
+                let peer = &mut nodes[&peer_name];
+                peer.cl_config.prune_certificates_distance = 0;
+                peer.cl_config.prune_certificates_before = 0;
+            }
         }
     }
 
@@ -372,7 +501,7 @@ impl Manifest {
             engine: ElEngineConfig {
                 disable_state_cache: Some(rng.gen_bool(0.1)),
                 cross_block_cache_size: Some(rng.gen_range(2048..=8192)),
-                legacy_state_root: Some(rng.gen_bool(0.1)),
+                state_root_fallback: Some(rng.gen_bool(0.1)),
                 ..ElEngineConfig::default()
             },
             ..ElConfigOverride::default()
@@ -992,12 +1121,12 @@ mod tests {
                 (2048..=8192).contains(&cache),
                 "cross-block-cache-size = {cache}"
             );
-            assert!(g.engine.legacy_state_root.is_some());
+            assert!(g.engine.state_root_fallback.is_some());
         }
     }
 
     #[test]
-    fn test_el_init_hardfork_and_engine_api_connection() {
+    fn test_el_init_hardfork() {
         let config = GenerationConfig {
             topology: NetworkTopology::Single,
             height_strategy: HeightStrategy::AllZero,
@@ -1010,16 +1139,8 @@ mod tests {
             .as_deref()
             .expect("el_init_hardfork should be set");
         assert!(
-            hardfork == "zero5" || hardfork == "zero6",
+            hardfork == "zero8" || hardfork == "zero9",
             "el_init_hardfork = {hardfork}"
-        );
-
-        let conn = manifest
-            .engine_api_connection
-            .expect("engine_api_connection should be set");
-        assert!(
-            matches!(conn, EngineApiConnection::Rpc | EngineApiConnection::Ipc),
-            "engine_api_connection = {conn:?}"
         );
     }
 
@@ -1070,15 +1191,221 @@ mod tests {
             region_strategy: RegionStrategy::SingleRegion,
         };
 
-        let m1 = Manifest::generate_random(500, &config).unwrap();
-        let m2 = Manifest::generate_random(501, &config).unwrap();
+        let mut m1 = Manifest::generate_random(500, &config).unwrap();
+        let mut m2 = Manifest::generate_random(501, &config).unwrap();
 
-        // At least one of global_config, global_el_config, el_init_hardfork, or engine_api_connection should differ
-        let configs_differ = m1.el_init_hardfork != m2.el_init_hardfork
-            || m1.engine_api_connection != m2.engine_api_connection;
+        // Both fields embed the seed by construction, so clear them: leaving
+        // them in would make the comparison pass whether or not the generated
+        // configuration actually differs.
+        m1.name = None;
+        m1.description = None;
+        m2.name = None;
+        m2.description = None;
+
+        assert_ne!(m1, m2, "different seeds should yield different configs");
+    }
+
+    /// Persistent peers of `name`, resolving an omitted list to every other node as quake does
+    /// on the shared default subnet.
+    fn resolved_peers(manifest: &Manifest, name: &str) -> Vec<String> {
+        manifest.nodes[name]
+            .cl_persistent_peers
+            .clone()
+            .unwrap_or_else(|| {
+                manifest
+                    .nodes
+                    .keys()
+                    .filter(|p| *p != name)
+                    .cloned()
+                    .collect()
+            })
+    }
+
+    /// Whether any of `peers` can serve the full certificate history from genesis: it retains
+    /// every certificate and is a genesis validator, or reaches one through peers that also
+    /// retain. A retaining non-validator on its own only holds what it managed to sync.
+    fn has_full_history_peer(manifest: &Manifest, peers: &[String]) -> bool {
+        let retains = |node: &Node| {
+            node.cl_config.prune_certificates_distance == 0
+                && node.cl_config.prune_certificates_before == 0
+        };
+        let mut holders: HashSet<&str> = manifest
+            .nodes
+            .iter()
+            .filter(|(_, node)| {
+                node.node_type == NodeType::Validator
+                    && node.start_at.unwrap_or(0) == 0
+                    && retains(node)
+            })
+            .map(|(name, _)| name.as_str())
+            .collect();
+        while let Some(name) = manifest
+            .nodes
+            .iter()
+            .find(|(name, node)| {
+                !holders.contains(name.as_str())
+                    && retains(node)
+                    && resolved_peers(manifest, name)
+                        .iter()
+                        .any(|peer| holders.contains(peer.as_str()))
+            })
+            .map(|(name, _)| name.as_str())
+        {
+            holders.insert(name);
+        }
+        peers.iter().any(|peer| holders.contains(peer.as_str()))
+    }
+
+    /// Nightly seed offset 4 (`quake-random-40056`) put `full-1` on `no_consensus` with
+    /// `relayer` as its only CL peer, and `relayer` randomly pruned its entire certificate
+    /// store, starving `full-1`'s from-genesis value-sync so `start` timed out. Pin that
+    /// exact topology: the follower must keep a peer retaining genesis-onward certificates.
+    #[test]
+    fn test_seed_40056_follower_keeps_full_history_peer() {
+        let config = GenerationConfig {
+            topology: NetworkTopology::Complex,
+            height_strategy: HeightStrategy::AllZero,
+            region_strategy: RegionStrategy::SingleRegion,
+        };
+        let manifest = Manifest::generate_random(40056, &config).unwrap();
+        assert_eq!(
+            manifest.name.as_deref(),
+            Some("quake-random-40056-complex-h0-singleregion")
+        );
+
+        let full_1 = manifest
+            .nodes
+            .get("full-1")
+            .expect("seed 40056 must produce full-1");
         assert!(
-            configs_differ,
-            "different seeds should yield different configs"
+            full_1.cl_config.no_consensus,
+            "seed 40056: full-1 is expected to be a no_consensus follower"
+        );
+        let peers = full_1
+            .cl_persistent_peers
+            .as_ref()
+            .expect("full-1 must have persistent peers");
+        assert!(
+            has_full_history_peer(&manifest, peers),
+            "seed 40056: full-1's peers {peers:?} must include one retaining genesis-onward certificates"
+        );
+    }
+
+    /// Nightly seed offset 7 (`quake-random-70058`) exposed a gap the `no_consensus`-only
+    /// guard missed: `full-1` is a plain non-validator follower (not flagged `no_consensus`),
+    /// its only CL peer is `relayer`, and `relayer` randomly drew `prune_certificates_before`
+    /// above the run's tip — pruning its whole store and starving `full-1`'s from-genesis
+    /// value-sync so `start` timed out. Pin that topology: a non-`no_consensus` follower must
+    /// still keep a peer retaining genesis-onward certificates.
+    #[test]
+    fn test_seed_70058_nonvalidator_follower_keeps_full_history_peer() {
+        let config = GenerationConfig {
+            topology: NetworkTopology::Complex,
+            height_strategy: HeightStrategy::SomeAtHundred,
+            region_strategy: RegionStrategy::SingleRegion,
+        };
+        let manifest = Manifest::generate_random(70058, &config).unwrap();
+        assert_eq!(
+            manifest.name.as_deref(),
+            Some("quake-random-70058-complex-h100-singleregion")
+        );
+
+        let full_1 = manifest
+            .nodes
+            .get("full-1")
+            .expect("seed 70058 must produce full-1");
+        assert_eq!(
+            full_1.node_type,
+            NodeType::NonValidator,
+            "seed 70058: full-1 is expected to be a non-validator follower"
+        );
+        assert!(
+            !full_1.cl_config.no_consensus,
+            "seed 70058: full-1 is the non-`no_consensus` follower this case guards"
+        );
+        let peers = full_1
+            .cl_persistent_peers
+            .as_ref()
+            .expect("full-1 must have persistent peers");
+        assert!(
+            has_full_history_peer(&manifest, peers),
+            "seed 70058: full-1's peers {peers:?} must include one retaining genesis-onward certificates"
+        );
+    }
+
+    /// Complex seeds where every genesis validator drew certificate pruning while all
+    /// non-validators retained, so followers looked covered only through each other although
+    /// no node held the early certificates to sync from. Pin them: every follower must reach a
+    /// retaining genesis validator through retaining peers.
+    #[test]
+    fn test_followers_covered_only_by_each_other_get_a_validator_backed_peer() {
+        for (seed, height_strategy) in [
+            (3750, HeightStrategy::AllZero),
+            (6266, HeightStrategy::SomeAtHundred),
+        ] {
+            let config = GenerationConfig {
+                topology: NetworkTopology::Complex,
+                height_strategy,
+                region_strategy: RegionStrategy::SingleRegion,
+            };
+            let manifest = Manifest::generate_random(seed, &config).unwrap();
+            for (name, node) in &manifest.nodes {
+                let is_follower =
+                    node.node_type != NodeType::Validator || node.start_at.is_some_and(|h| h > 0);
+                if !is_follower {
+                    continue;
+                }
+                let peers = resolved_peers(&manifest, name);
+                assert!(
+                    has_full_history_peer(&manifest, &peers),
+                    "seed {seed}: follower {name} peers {peers:?} lack a validator-backed full-history peer"
+                );
+            }
+        }
+    }
+
+    /// A value-sync follower — every non-validator, plus any validator joining after genesis
+    /// — advances only by value-syncing certificates from its persistent peers, so the
+    /// generator must always leave it at least one peer that retains the full history from
+    /// genesis. Sweep the topologies that produce followers across seeds and height strategies
+    /// and assert the invariant holds for every follower, resolving an omitted peer list to
+    /// every other node as quake does on the shared default subnet.
+    #[test]
+    fn test_value_sync_followers_always_keep_a_full_history_peer() {
+        let mut saw_explicit_peers = false;
+        let mut saw_implicit_peers = false;
+        for topology in [NetworkTopology::Complex, NetworkTopology::FiveNodes] {
+            for height_strategy in [HeightStrategy::AllZero, HeightStrategy::SomeAtHundred] {
+                let config = GenerationConfig {
+                    topology,
+                    height_strategy,
+                    region_strategy: RegionStrategy::SingleRegion,
+                };
+                for seed in 0..500 {
+                    let manifest = Manifest::generate_random(seed, &config).unwrap();
+                    for (name, node) in &manifest.nodes {
+                        let is_follower = node.node_type != NodeType::Validator
+                            || node.start_at.is_some_and(|h| h > 0);
+                        if !is_follower {
+                            continue;
+                        }
+                        if node.cl_persistent_peers.is_some() {
+                            saw_explicit_peers = true;
+                        } else {
+                            saw_implicit_peers = true;
+                        }
+                        let peers = resolved_peers(&manifest, name);
+                        assert!(
+                            has_full_history_peer(&manifest, &peers),
+                            "{topology} seed {seed}: follower {name} peers {peers:?} lack a full-history peer"
+                        );
+                    }
+                }
+            }
+        }
+        assert!(
+            saw_explicit_peers && saw_implicit_peers,
+            "sweep must cover followers with both explicit and implicit peer lists"
         );
     }
 }

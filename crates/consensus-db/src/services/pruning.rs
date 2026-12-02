@@ -122,6 +122,7 @@ mod tests {
     use arbitrary::Unstructured;
     use arc_consensus_types::block::ConsensusBlock;
     use arc_consensus_types::evidence::StoredMisbehaviorEvidence;
+    use arc_consensus_types::payload::ArcPayload;
     use arc_consensus_types::proposal_monitor::ProposalMonitor;
     use arc_consensus_types::{Address, ArcContext, Round, ValueId};
     use bytesize::ByteSize;
@@ -145,22 +146,24 @@ mod tests {
         .unwrap()
     }
 
-    fn arbitrary_payload() -> ExecutionPayloadV3 {
-        Unstructured::new(&[0xab; 1024])
-            .arbitrary::<ExecutionPayloadV3>()
-            .unwrap()
+    fn arbitrary_payload() -> ArcPayload {
+        ArcPayload::Legacy(
+            Unstructured::new(&[0xab; 1024])
+                .arbitrary::<ExecutionPayloadV3>()
+                .unwrap(),
+        )
     }
 
     async fn seed_all_tables_at_height(store: &Store, height: Height) {
         let round = Round::new(0);
         let payload = arbitrary_payload();
-        let block_hash = payload.payload_inner.payload_inner.block_hash;
+        let block_hash = payload.block_hash();
         let value_id = ValueId::new(block_hash);
         let cert = CommitCertificate::<ArcContext>::new(height, round, value_id, vec![]);
         let block = ConsensusBlock {
             height,
             round,
-            valid_round: round,
+            valid_round: Round::Nil,
             proposer: Address::new([0u8; 20]),
             validity: Validity::Valid,
             execution_payload: payload,

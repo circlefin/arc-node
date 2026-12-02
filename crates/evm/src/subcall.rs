@@ -39,6 +39,9 @@ pub struct SubcallContinuation {
     pub(crate) init_subcall_gas_overhead: u64,
     /// The original call's return memory offset.
     pub(crate) return_memory_offset: std::ops::Range<usize>,
+    /// EIP-8037: the original call's `charged_new_account_state_gas`, mirrored onto the
+    /// outcome so the parent refunds its reservoir when the subcall reverts or halts.
+    pub(crate) charged_new_account_state_gas: bool,
     /// Opaque state carried from `init_subcall` to `complete_subcall`.
     pub(crate) continuation_data: SubcallContinuationData,
     /// Journal checkpoint taken before child dispatch. Used to revert the child's

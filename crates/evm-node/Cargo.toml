@@ -16,11 +16,14 @@ integration = ["arc-evm/integration"]
 [dependencies]
 alloy-consensus = { workspace = true, features = ["serde"] }
 alloy-eips.workspace = true
+alloy-evm.workspace = true
+alloy-json-rpc.workspace = true
 alloy-network.workspace = true
 alloy-primitives.workspace = true
 alloy-rpc-client.workspace = true
 alloy-rpc-types-engine.workspace = true
 alloy-rpc-types-eth.workspace = true
+alloy-serde.workspace = true
 alloy-transport.workspace = true
 arc-consensus-types.workspace = true
 arc-evm.workspace = true
@@ -28,29 +31,34 @@ arc-execution-config.workspace = true
 arc-execution-payload.workspace = true
 arc-execution-txpool.workspace = true
 arc-execution-validation.workspace = true
+arc-primitives.workspace = true
 arc-version.workspace = true
 async-trait.workspace = true
 backon.workspace = true
 eyre.workspace = true
-jsonrpsee.workspace = true
+jsonrpsee = { workspace = true, features = ["macros", "server"] }
 metrics.workspace = true
 reqwest.workspace = true
 reth-chainspec.workspace = true
 reth-engine-primitives.workspace = true
+reth-errors.workspace = true
 reth-ethereum = { workspace = true, features = ["node-api", "node", "provider", "network", "evm", "pool", "cli", "js-tracer"] }
 reth-ethereum-engine-primitives.workspace = true
-reth-ethereum-payload-builder.workspace = true
 reth-ethereum-primitives.workspace = true
 reth-evm.workspace = true
 reth-network.workspace = true
 reth-node-api.workspace = true
 reth-node-builder.workspace = true
+reth-payload-builder.workspace = true
 reth-payload-primitives.workspace = true
+reth-payload-validator.workspace = true
 reth-primitives-traits.workspace = true
 reth-provider.workspace = true
+reth-revm.workspace = true
 reth-rpc.workspace = true
 reth-rpc-api.workspace = true
 reth-rpc-builder.workspace = true
+reth-rpc-engine-api.workspace = true
 reth-rpc-eth-api.workspace = true
 reth-rpc-eth-types.workspace = true
 reth-rpc-server-types.workspace = true
@@ -61,7 +69,7 @@ serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 serde_with.workspace = true
 thiserror.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["sync"] }
 tower.workspace = true
 tracing.workspace = true
 
@@ -70,9 +78,19 @@ alloy-rlp.workspace = true
 alloy-rpc-types-engine = { workspace = true, features = ["ssz"] }
 arc-execution-config = { path = "../execution-config", features = ["test-utils"] }
 bytesize.workspace = true
+claims.workspace = true
 ethereum_ssz.workspace = true
+jsonrpsee = { workspace = true, features = ["server"] }
 reth-consensus-common.workspace = true
+reth-network-api.workspace = true
+reth-node-builder = { workspace = true, features = ["test-utils"] }
+reth-provider = { workspace = true, features = ["test-utils"] }
+reth-tasks.workspace = true
 revm-primitives.workspace = true
+rstest.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["io-util", "net"] }
+wiremock.workspace = true
 
 [lints]
 workspace = true

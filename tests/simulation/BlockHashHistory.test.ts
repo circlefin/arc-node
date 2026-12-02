@@ -52,16 +52,16 @@ describe('BlockHashHistory (EIP-2935) simulation', () => {
     // The contract stores it at slot (block.number - 1) % 8191.
     const fakeParentHash: Hex = pad('0xdeadbeef', { size: 32 })
 
-    // Need a future block to pass the simulation call.
-    // In the simulated block (blockNumber + 10), the contract will store
-    // fakeParentHash at slot (blockNumber + 10 - 1) % 8191.
-    // To read it back, we query with blockNumber as calldata.
-    const readCalldata = toHex(blockNumber + 9n, { size: 32 })
+    // Read the slot the system call wrote to: (block.number - 1).
+    const readCalldata = toHex(blockNumber, { size: 32 })
 
     const result = await client.simulateBlocks({
       blocks: [
         {
-          blockOverrides: { number: blockNumber + 10n },
+          // Only jump 1 block ahead: reth v2.3.0's eth_simulateV1 inserts empty filler
+          // blocks for any number gap > 1, making the response longer than this 1-block
+          // request, which viem's simulateBlocks cannot map.
+          blockOverrides: { number: blockNumber + 1n },
           calls: [
             // Set: system caller writes the parent hash
             {

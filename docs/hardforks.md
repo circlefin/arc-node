@@ -17,8 +17,6 @@ This page has no minimum-version column. A hardfork number is not a release numb
 | Zero7 | `1789052400` (2026-09-10 15:00:00 UTC) | `1781791200` (2026-06-18 14:00:00 UTC) |
 | Zero8 | `1789052400` (2026-09-10 15:00:00 UTC) | `1788447600` (2026-09-03 15:00:00 UTC) |
 | Zero9 | `1797346800` (2026-12-15 15:00:00 UTC) | `1796655600` (2026-12-07 15:00:00 UTC) |
-| Zero10 | Not yet scheduled | Not yet scheduled |
-| PoS | Not yet scheduled | Not yet scheduled |
 | Osaka | Genesis | `1779890400` (2026-05-27 14:00:00 UTC) |
 
 Mainnet Zero7 and Zero8 activated at `1789052400` (2026-09-10 15:00:00 UTC), before public launch on 2026-09-16. Mainnet has carried both since public operation began.

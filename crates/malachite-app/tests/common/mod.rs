@@ -21,6 +21,7 @@ use std::sync::Arc;
 
 use arc_consensus_types::ArcContext;
 use arc_node_consensus::request::AppRequest;
+use malachitebft_app_channel::app::metrics::prometheus::metrics::gauge::Gauge;
 use malachitebft_app_channel::{ConsensusRequest, NetworkRequest};
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, Mutex};
@@ -59,11 +60,11 @@ impl TestServer {
         let router = arc_node_consensus::rpc::build_router(consensus_tx, app_tx, network_tx, true);
 
         // Spawn the server
-        let server_handle = tokio::spawn(async move {
-            axum::serve(listener, router)
-                .await
-                .expect("Server failed to start");
-        });
+        let server_handle = tokio::spawn(arc_node_consensus_cli::http::serve(
+            listener,
+            router,
+            Gauge::default(),
+        ));
 
         Self {
             addr,

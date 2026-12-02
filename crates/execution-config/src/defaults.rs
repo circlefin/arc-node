@@ -32,18 +32,25 @@ pub const RPC_MAX_CONNECTIONS: u32 = 250;
 /// Max subscriptions per RPC connection. Real-world clients multiplex ~5 over one WS socket.
 pub const RPC_MAX_SUBSCRIPTIONS_PER_CONNECTION: u32 = 32;
 
+/// Max concurrent RPC tasks holding a blocking-IO permit: `eth_call`, `eth_callMany`,
+/// `eth_simulateV1`, and `eth_getLogs` range scans. Excess requests wait for a permit.
+pub const RPC_MAX_BLOCKING_IO_REQUESTS: usize = 64;
+
+// Every request needs a connection, so a permit pool at or above the connection cap never fills.
+const _: () = assert!(RPC_MAX_BLOCKING_IO_REQUESTS < RPC_MAX_CONNECTIONS as usize);
+
 fn init_download_urls() {
     let download_defaults = DownloadDefaults {
-        available_snapshots: vec![
-            Cow::Borrowed("https://snapshots.arc.network/5042002 (testnet)"),
-            Cow::Borrowed("https://snapshots.arc.network/5042001 (devnet)"),
-        ],
+        available_snapshots: vec![Cow::Borrowed(
+            "https://snapshots.arc.network/5042002 (testnet)",
+        )],
         default_base_url: Cow::Borrowed(DEFAULT_DOWNLOAD_URL),
         default_chain_aware_base_url: None,
         // Reth's built-in snapshot-API discovery is left disabled; arc-snapshots
         // resolves snapshot locations itself.
         snapshot_api_url: Cow::Borrowed(""),
         long_help: None,
+        full_preset_includes_rocksdb_indices: false,
     };
     let _ = download_defaults.try_init();
 }
@@ -52,6 +59,7 @@ fn init_rpc_defaults() {
     let _ = DefaultRpcServerArgs::default()
         .with_rpc_max_connections(RPC_MAX_CONNECTIONS.into())
         .with_rpc_max_subscriptions_per_connection(RPC_MAX_SUBSCRIPTIONS_PER_CONNECTION.into())
+        .with_rpc_max_blocking_io_requests(RPC_MAX_BLOCKING_IO_REQUESTS)
         .try_init();
 }
 
@@ -88,6 +96,22 @@ mod tests {
             args.rpc_max_subscriptions_per_connection.get(),
             RPC_MAX_SUBSCRIPTIONS_PER_CONNECTION,
         );
+        assert_eq!(
+            args.rpc_max_blocking_io_requests,
+            RPC_MAX_BLOCKING_IO_REQUESTS
+        );
+    }
+
+    #[test]
+    fn rpc_max_blocking_io_requests_cli_override_wins() {
+        ensure_initialized();
+        let args = CommandParser::<RpcServerArgs>::parse_from([
+            "arc-node-execution",
+            "--rpc.max-blocking-io-requests",
+            "256",
+        ])
+        .args;
+        assert_eq!(args.rpc_max_blocking_io_requests, 256);
     }
 
     #[test]
@@ -139,14 +163,10 @@ mod tests {
         assert!(global.default_chain_aware_base_url.is_none());
         assert!(global.snapshot_api_url.is_empty());
         assert!(global.long_help.is_none());
-        assert_eq!(global.available_snapshots.len(), 2);
+        assert_eq!(global.available_snapshots.len(), 1);
         assert!(global
             .available_snapshots
             .iter()
             .any(|s| s.contains("5042002") && s.contains("testnet")));
-        assert!(global
-            .available_snapshots
-            .iter()
-            .any(|s| s.contains("5042001") && s.contains("devnet")));
     }
 }

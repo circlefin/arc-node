@@ -21,7 +21,7 @@ alloy-signer-local = { workspace = true }
 alloy-sol-types = { workspace = true }
 arc-version = { workspace = true }
 chrono = { workspace = true }
-clap = { workspace = true, features = ["derive"] }
+clap = { workspace = true, features = ["derive", "env"] }
 clap-verbosity-flag = { workspace = true, features = ["tracing"] }
 color-eyre = { workspace = true }
 futures-util = { workspace = true }

@@ -23,7 +23,8 @@
 use malachitebft_app_channel::app::metrics::prometheus::metrics::counter::Counter;
 use malachitebft_app_channel::app::metrics::SharedRegistry;
 
-/// Metrics for the `abi_decode_validator_set` decoder living in `arc-eth-engine`.
+/// Metrics for validator-set decoding. `abi_decode_validator_set` (in `arc-consensus-types`)
+/// returns the skipped keys; `EthereumIPC::get_signing_validator_set` records each one here.
 #[derive(Clone, Debug, Default)]
 pub struct ValidatorSetMetrics {
     /// Active validators skipped because their on-chain public key was malformed.

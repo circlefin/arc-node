@@ -36,7 +36,8 @@ use reth_evm::revm::{
         instructions::utility::IntoAddress,
         interpreter_action::InterpreterAction,
         interpreter_types::{InputsTr, RuntimeFlag, StackTr},
-        popn, require_non_staticcall, InstructionContext, InstructionResult, InterpreterTypes,
+        popn, require_non_staticcall, state_gas, InstructionContext, InstructionResult,
+        InterpreterTypes,
     },
     primitives::hardfork::SpecId,
 };
@@ -65,7 +66,7 @@ fn arc_network_selfdestruct_impl<WIRE: InterpreterTypes, DB: Database>(
     mut context: InstructionContext<'_, EthEvmContext<DB>, WIRE>,
     blocklist_read_policy: BlocklistReadPolicy,
     target_warmth_policy: TargetWarmthPolicy,
-) {
+) -> Result<(), InstructionResult> {
     require_non_staticcall!(context.interpreter);
     popn!([target], context.interpreter);
     let target = target.into_address();
@@ -87,29 +88,24 @@ fn arc_network_selfdestruct_impl<WIRE: InterpreterTypes, DB: Database>(
                         helpers::revert_message_to_bytes(ERR_ZERO_ADDRESS),
                         context.interpreter.gas,
                     ));
-                return;
+                return Err(InstructionResult::Revert);
             }
 
             // Checks the source and target account is valid or not.
-            let Ok(is_target_cold) = check_selfdestruct_accounts(
+            check_selfdestruct_accounts(
                 &mut context,
                 addr,
                 target,
                 skip_cold_load,
                 blocklist_read_policy,
                 target_warmth_policy,
-            ) else {
-                // The next action is set in the check_selfdestruct_accounts.
-                return;
-            };
-
-            is_target_cold
+            )?
         }
         None => {
             context
                 .interpreter
                 .halt(InstructionResult::FatalExternalError);
-            return;
+            return Err(InstructionResult::FatalExternalError);
         }
         _ => None,
     };
@@ -126,8 +122,14 @@ fn arc_network_selfdestruct_impl<WIRE: InterpreterTypes, DB: Database>(
             is_cold: is_cold.unwrap_or(res.is_cold),
         }) {
         Ok(res) => res,
-        Err(LoadError::ColdLoadSkipped) => return context.interpreter.halt_oog(),
-        Err(LoadError::DBError) => return context.interpreter.halt_fatal(),
+        Err(LoadError::ColdLoadSkipped) => {
+            context.interpreter.halt_oog();
+            return Err(InstructionResult::OutOfGas);
+        }
+        Err(LoadError::DBError) => {
+            context.interpreter.halt_fatal();
+            return Err(InstructionResult::FatalExternalError);
+        }
     };
 
     // Emit the transfer log after host.selfdestruct() succeeds, matching REVM's ordering
@@ -157,6 +159,14 @@ fn arc_network_selfdestruct_impl<WIRE: InterpreterTypes, DB: Database>(
             .selfdestruct_cost(should_charge_topup, res.is_cold)
     );
 
+    // TODO: unreachable until Amsterdam is scheduled; add a test with the activation.
+    if context.host.is_amsterdam_eip8037_enabled() && should_charge_topup {
+        state_gas!(
+            context.interpreter,
+            context.host.gas_params().new_account_state_gas()
+        );
+    }
+
     if !res.previously_destroyed {
         context
             .interpreter
@@ -165,39 +175,40 @@ fn arc_network_selfdestruct_impl<WIRE: InterpreterTypes, DB: Database>(
     }
 
     context.interpreter.halt(InstructionResult::SelfDestruct);
+    Err(InstructionResult::SelfDestruct)
 }
 
 /// Pre-Zero7 SELFDESTRUCT handler with fail-open blocklist reads.
 pub(crate) fn arc_network_selfdestruct<WIRE: InterpreterTypes, DB: Database>(
     context: InstructionContext<'_, EthEvmContext<DB>, WIRE>,
-) {
+) -> Result<(), InstructionResult> {
     arc_network_selfdestruct_impl(
         context,
         BlocklistReadPolicy::FailOpen,
         TargetWarmthPolicy::AccessListOnly,
-    );
+    )
 }
 
 /// Zero7+ SELFDESTRUCT handler with fail-closed blocklist reads.
 pub(crate) fn arc_network_selfdestruct_zero7<WIRE: InterpreterTypes, DB: Database>(
     context: InstructionContext<'_, EthEvmContext<DB>, WIRE>,
-) {
+) -> Result<(), InstructionResult> {
     arc_network_selfdestruct_impl(
         context,
         BlocklistReadPolicy::FailClosed,
         TargetWarmthPolicy::AccessListOnly,
-    );
+    )
 }
 
 /// Zero8+ SELFDESTRUCT handler with transaction-warm target checks.
 pub(crate) fn arc_network_selfdestruct_zero8<WIRE: InterpreterTypes, DB: Database>(
     context: InstructionContext<'_, EthEvmContext<DB>, WIRE>,
-) {
+) -> Result<(), InstructionResult> {
     arc_network_selfdestruct_impl(
         context,
         BlocklistReadPolicy::FailClosed,
         TargetWarmthPolicy::Transaction,
-    );
+    )
 }
 
 /// Checks whether a given account is currently on the blocklist
@@ -247,17 +258,21 @@ fn is_blocklisted<WIRE: InterpreterTypes, H: Host + ?Sized>(
     }
 }
 
-/// Checks the source and target addresses are valid or not, and return target is cold or warm if the target account is loaded.
+/// Checks the source and target addresses are valid or not, and returns whether the target account is cold or warm.
 ///
 /// Checking rules
 /// - source and target is not the same
 /// - source and target are not blocklisted.
 /// - target is not self-destructed.
 ///
-/// - returns Ok(None) pass the check, and we did not load the target account.
-/// - returns Ok(bool) pass the check, return `true` if the account is cold, `false` if it is warm.
-/// - returns Err(()) if the source or target account is invalid. The error should update in the context.interpreter.
-/// - returns Err(()) if a fail-closed blocklist load fails; the interpreter is halted fatally.
+/// Every `Err` is also applied to the interpreter (halt or return action) before returning, so
+/// the caller can propagate it with `?` and stop the run loop.
+///
+/// - returns Ok(Some(bool)) pass the check, return `true` if the account is cold, `false` if it is warm.
+/// - returns Ok(None) if the account is not loaded. Currently, this is never returned. Every success path loads the target account.
+/// - returns Err(InstructionResult::Revert) if the source or target account is invalid.
+/// - returns Err(InstructionResult::FatalExternalError) if a fail-closed blocklist load fails; the interpreter is halted fatally.
+/// - returns Err(InstructionResult::OutOfGas) if the target cold load is skipped for insufficient gas; the interpreter is halted out-of-gas.
 fn check_selfdestruct_accounts<WIRE: InterpreterTypes, DB: Database>(
     context: &mut InstructionContext<'_, EthEvmContext<DB>, WIRE>,
     source: alloy_primitives::Address,
@@ -265,11 +280,11 @@ fn check_selfdestruct_accounts<WIRE: InterpreterTypes, DB: Database>(
     skip_cold_load: bool,
     blocklist_read_policy: BlocklistReadPolicy,
     target_warmth_policy: TargetWarmthPolicy,
-) -> Result<Option<bool>, ()> {
+) -> Result<Option<bool>, InstructionResult> {
     // Disallow selfdestruct if target == source
     if source == target {
         context.interpreter.halt(InstructionResult::Revert);
-        return Err(());
+        return Err(InstructionResult::Revert);
     }
 
     let target_blocklisted = match is_blocklisted(context, target, blocklist_read_policy) {
@@ -281,7 +296,7 @@ fn check_selfdestruct_accounts<WIRE: InterpreterTypes, DB: Database>(
                 "blocklist read failed for selfdestruct target"
             );
             context.interpreter.halt_fatal();
-            return Err(());
+            return Err(InstructionResult::FatalExternalError);
         }
     };
     if target_blocklisted {
@@ -293,7 +308,7 @@ fn check_selfdestruct_accounts<WIRE: InterpreterTypes, DB: Database>(
                 helpers::revert_message_to_bytes(ERR_BLOCKED_ADDRESS),
                 context.interpreter.gas,
             ));
-        return Err(());
+        return Err(InstructionResult::Revert);
     }
 
     let source_blocklisted = match is_blocklisted(context, source, blocklist_read_policy) {
@@ -305,7 +320,7 @@ fn check_selfdestruct_accounts<WIRE: InterpreterTypes, DB: Database>(
                 "blocklist read failed for selfdestruct source"
             );
             context.interpreter.halt_fatal();
-            return Err(());
+            return Err(InstructionResult::FatalExternalError);
         }
     };
     if source_blocklisted {
@@ -317,7 +332,7 @@ fn check_selfdestruct_accounts<WIRE: InterpreterTypes, DB: Database>(
                 helpers::revert_message_to_bytes(ERR_BLOCKED_ADDRESS),
                 context.interpreter.gas,
             ));
-        return Err(());
+        return Err(InstructionResult::Revert);
     }
 
     if matches!(target_warmth_policy, TargetWarmthPolicy::Transaction) {
@@ -337,19 +352,19 @@ fn check_selfdestruct_accounts<WIRE: InterpreterTypes, DB: Database>(
                             helpers::revert_message_to_bytes(ERR_SELFDESTRUCTED_BALANCE_INCREASED),
                             context.interpreter.gas,
                         ));
-                    return Err(());
+                    return Err(InstructionResult::Revert);
                 }
                 Ok(Some(acc.is_cold))
             }
             Err(JournalLoadError::ColdLoadSkipped) => {
                 context.interpreter.halt_oog();
-                Err(())
+                Err(InstructionResult::OutOfGas)
             }
             Err(JournalLoadError::DBError(e)) => {
                 // Follow the original error handling on Host::selfdestruct for Context,
                 tracing::error!("load account failed: {:?}", e);
                 context.interpreter.halt_fatal();
-                Err(())
+                Err(InstructionResult::FatalExternalError)
             }
         }
     } else {
@@ -361,7 +376,7 @@ fn check_selfdestruct_accounts<WIRE: InterpreterTypes, DB: Database>(
             .is_err()
         {
             context.interpreter.halt_oog();
-            return Err(());
+            return Err(InstructionResult::OutOfGas);
         }
 
         // Load target account and check if it is destructed.
@@ -376,7 +391,7 @@ fn check_selfdestruct_accounts<WIRE: InterpreterTypes, DB: Database>(
                             helpers::revert_message_to_bytes(ERR_SELFDESTRUCTED_BALANCE_INCREASED),
                             context.interpreter.gas,
                         ));
-                    return Err(());
+                    return Err(InstructionResult::Revert);
                 }
                 Ok(Some(acc.is_cold))
             }
@@ -384,7 +399,7 @@ fn check_selfdestruct_accounts<WIRE: InterpreterTypes, DB: Database>(
                 // Follow the original error handling on Host::selfdestruct for Context,
                 tracing::error!("load account failed: {:?}", e);
                 context.interpreter.halt_fatal();
-                Err(())
+                Err(InstructionResult::FatalExternalError)
             }
         }
     }
@@ -691,11 +706,11 @@ mod tests {
                 interpreter: &mut interpreter,
                 host: &mut self.host,
             };
-            match handler {
+            let _ = match handler {
                 SelfdestructHandler::Legacy => arc_network_selfdestruct(context),
                 SelfdestructHandler::Zero7 => arc_network_selfdestruct_zero7(context),
                 SelfdestructHandler::Zero8 => arc_network_selfdestruct_zero8(context),
-            }
+            };
 
             // The selfdestruct should halt and return a Return action.
             let next_action = interpreter.take_next_action();
@@ -703,6 +718,63 @@ mod tests {
                 InterpreterAction::Return(result, ..) => result,
                 _ => panic!("Expected Return action"),
             }
+        }
+
+        /// Drives `PUSH20 target; SELFDESTRUCT; PUSH1 0x2a; PUSH1 0x00; SSTORE; STOP`
+        /// through `run_plain` with the Zero8 SELFDESTRUCT override installed. Returns
+        /// the frame's terminal action and the value at slot 0 of `source`. The trailing
+        /// SSTORE sentinel writes 0x2a to that slot, so a zero proves `run_plain` halted at
+        /// SELFDESTRUCT instead of executing past it.
+        fn run_selfdestruct_then_sstore_sentinel(
+            &mut self,
+            source: Address,
+            target: Address,
+        ) -> (InterpreterAction, U256) {
+            use revm::bytecode::opcode::SELFDESTRUCT;
+            use revm::handler::instructions::EthInstructions;
+            use revm_interpreter::interpreter::{ExtBytecode, InputsImpl};
+            use revm_interpreter::{bytecode::Bytecode, Instruction, SharedMemory};
+
+            let mut code = vec![0x73u8]; // PUSH20
+            code.extend_from_slice(target.as_slice());
+            code.push(0xff); // SELFDESTRUCT
+            code.extend_from_slice(&[0x60, 0x2a, 0x60, 0x00, 0x55, 0x00]); // PUSH1 42; PUSH1 0; SSTORE; STOP
+
+            let mut interpreter = Interpreter::<EthInterpreter>::new(
+                SharedMemory::new(),
+                ExtBytecode::new(Bytecode::new_legacy(code.into())),
+                InputsImpl {
+                    target_address: source,
+                    caller_address: source,
+                    ..Default::default()
+                },
+                false,
+                SpecId::PRAGUE,
+                1_000_000,
+            );
+
+            let mut instructions: EthInstructions<EthInterpreter, EthEvmContext<DB>> =
+                EthInstructions::new_mainnet_with_spec(SpecId::PRAGUE);
+            instructions.insert_instruction(
+                SELFDESTRUCT,
+                Instruction::new(arc_network_selfdestruct_zero8),
+                STATIC_GAS_COST as u16,
+            );
+
+            let action = interpreter.run_plain(
+                instructions.instruction_table(),
+                instructions.gas_table(),
+                &mut self.host,
+            );
+
+            let stored = self
+                .host
+                .journal_mut()
+                .sload(source, U256::ZERO)
+                .expect("sload slot 0")
+                .data;
+
+            (action, stored)
         }
     }
 
@@ -1552,6 +1624,63 @@ mod tests {
         assert!(
             logs.is_empty(),
             "SELFDESTRUCT with zero balance should emit no logs"
+        );
+    }
+
+    /// Regression for the revm 40 upgrade: an instruction handler must return
+    /// `Err(InstructionResult)` to stop `run_plain`'s loop. The SELFDESTRUCT
+    /// override used to `halt(...)` and `return Ok(())`, so the loop kept executing
+    /// the bytecode after SELFDESTRUCT — fine when SELFDESTRUCT is terminal, but in a
+    /// constructor it ran the remaining init code against a destructed account. The
+    /// `simulate_arc_selfdestruct_*` harness cannot catch this: it calls the handler
+    /// directly and never drives `run_plain`. This test runs real bytecode through
+    /// `run_plain` and proves the trailing SSTORE sentinel never executes.
+    #[test]
+    fn selfdestruct_halts_run_plain_loop_before_trailing_bytecode() {
+        let mut env = HostTestEnv::new(InMemoryDB::default());
+        // Zero balance takes the `_ => None` arm, skipping `check_selfdestruct_accounts`
+        // and falling straight to `halt(SelfDestruct); return Ok(())` — the site that
+        // failed to stop the loop.
+        env.set_account_balance(ACCOUNT, U256::ZERO);
+
+        let (action, stored) = env.run_selfdestruct_then_sstore_sentinel(ACCOUNT, TARGET);
+
+        assert!(
+            matches!(&action, InterpreterAction::Return(result, ..) if result.result == InstructionResult::SelfDestruct),
+            "expected the frame to halt with SELFDESTRUCT, got {action:?}"
+        );
+        assert_eq!(
+            stored,
+            U256::ZERO,
+            "trailing SSTORE executed: run_plain did not halt at SELFDESTRUCT"
+        );
+    }
+
+    /// Companion to the zero-balance case: a non-zero balance routes through
+    /// `check_selfdestruct_accounts(...)?`, the more complex `Ok(()) → Err(...)` site.
+    /// A valid, non-blocklisted target (different from source, empty blocklist in the
+    /// default DB) makes the check return `Ok(Some(..))`, and the impl falls through to
+    /// the terminal `halt(SelfDestruct); Err(...)`. Proves that path also stops `run_plain`.
+    #[test]
+    fn selfdestruct_nonzero_balance_halts_run_plain_loop_before_trailing_bytecode() {
+        let mut env = HostTestEnv::new(InMemoryDB::default());
+        env.set_account_balance(ACCOUNT, U256::from(1));
+        // Zero8's fail-closed blocklist reads require NativeCoinControl to be loaded.
+        env.host
+            .journal_mut()
+            .load_account(native_coin_control::NATIVE_COIN_CONTROL_ADDRESS)
+            .expect("preload NativeCoinControl");
+
+        let (action, stored) = env.run_selfdestruct_then_sstore_sentinel(ACCOUNT, TARGET);
+
+        assert!(
+            matches!(&action, InterpreterAction::Return(result, ..) if result.result == InstructionResult::SelfDestruct),
+            "expected the frame to halt with SELFDESTRUCT, got {action:?}"
+        );
+        assert_eq!(
+            stored,
+            U256::ZERO,
+            "trailing SSTORE executed: run_plain did not halt at SELFDESTRUCT"
         );
     }
 }

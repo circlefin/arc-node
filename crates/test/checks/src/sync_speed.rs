@@ -85,6 +85,12 @@ pub struct SyncSpeedConfig {
     pub max_duration: Duration,
 }
 
+/// Reports whether a node's height is within `delta` blocks of the reference
+/// tip, as required by the catch-up stability check.
+pub fn within_delta(node: u64, reference: u64, delta: u64) -> bool {
+    node.abs_diff(reference) <= delta
+}
+
 fn format_secs(secs: u64) -> String {
     if secs < 60 {
         format!("{secs}s")
@@ -281,4 +287,39 @@ pub fn check_sync_speed(result: &SyncSpeedResult, min_bps: f64) -> Report {
     }];
 
     Report { checks }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::within_delta;
+
+    #[test]
+    fn within_delta_accepts_equal_heights() {
+        assert!(within_delta(100, 100, 3));
+    }
+
+    #[test]
+    fn within_delta_accepts_off_by_one() {
+        assert!(within_delta(99, 100, 1));
+    }
+
+    #[test]
+    fn within_delta_rejects_exceeded_delta() {
+        assert!(!within_delta(96, 100, 3));
+    }
+
+    #[test]
+    fn within_delta_accepts_exact_match_with_zero_delta() {
+        assert!(within_delta(100, 100, 0));
+    }
+
+    #[test]
+    fn within_delta_accepts_node_ahead() {
+        assert!(within_delta(102, 100, 2));
+    }
+
+    #[test]
+    fn within_delta_rejects_node_behind() {
+        assert!(!within_delta(95, 100, 4));
+    }
 }

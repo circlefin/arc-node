@@ -46,6 +46,18 @@ use crate::sender::TxSender;
 use crate::ws::WsClientBuilder;
 use crate::{Config, ResumeConfig};
 
+/// Parse a JSON-RPC hex quantity (`0x539`) into a `u64`.
+pub(crate) fn parse_hex_u64(value: &str) -> Result<u64> {
+    let hex = value
+        .trim()
+        .trim_start_matches("0x")
+        .trim_start_matches("0X");
+    if hex.is_empty() {
+        eyre::bail!("empty hex quantity '{value}'");
+    }
+    u64::from_str_radix(hex, 16).map_err(|err| eyre::eyre!("invalid hex quantity '{value}': {err}"))
+}
+
 /// Mnemonic for wallet generation.
 ///
 /// This must match the mnemonic used in the genesis file to ensure the generated
@@ -269,6 +281,12 @@ impl Spammer {
             config.num_generators,
         ));
 
+        let chain_id = match config.chain_id {
+            Some(id) => id,
+            None => Self::detect_chain_id(&ws_client_builders).await?,
+        };
+        info!("using chain id {chain_id}");
+
         // Create transaction generators and senders
         let (tx_generators, tx_senders, tx_ack_receivers) = if config.fire_and_forget {
             Self::make_spammers(
@@ -277,6 +295,7 @@ impl Spammer {
                 tx_latency_sender,
                 &rate_limiter,
                 config,
+                chain_id,
             )
             .await?
         } else {
@@ -286,6 +305,7 @@ impl Spammer {
                 tx_latency_sender,
                 &rate_limiter,
                 config,
+                chain_id,
             )
             .await?;
             (gens, sends, Vec::new())
@@ -311,6 +331,19 @@ impl Spammer {
         })
     }
 
+    /// Read `eth_chainId` from the first target.
+    async fn detect_chain_id(builders: &[WsClientBuilder]) -> Result<u64> {
+        let builder = builders
+            .first()
+            .cloned()
+            .ok_or_else(|| eyre::eyre!("No RPC endpoints available"))?;
+        let mut client = builder.build().await?;
+        let value: String = client
+            .request_response("eth_chainId", serde_json::json!([]))
+            .await?;
+        parse_hex_u64(&value)
+    }
+
     /// Create all transaction generators and senders.
     ///
     /// Partitions the account space among generators according to the configured
@@ -322,6 +355,7 @@ impl Spammer {
         tx_latency_sender: Option<Sender<TxSubmitted>>,
         rate_limiter: &Arc<RateLimiter>,
         config: &Config,
+        chain_id: u64,
     ) -> Result<(Vec<TxGenerator>, Vec<TxSender>, Vec<Receiver<AckOutcome>>)> {
         // Partition account space among generators
         let ranges = config
@@ -333,7 +367,8 @@ impl Spammer {
             ranges
         );
 
-        let account_builder = AccountBuilder::new(TEST_MNEMONIC.to_string());
+        let account_builder = AccountBuilder::new(config.mnemonic.clone())
+            .with_derivation_path(config.derivation_path.clone())?;
 
         let mut tx_generators = Vec::new();
         let mut tx_senders = Vec::new();
@@ -348,6 +383,7 @@ impl Spammer {
                 tx_latency_sender.clone(),
                 rate_limiter,
                 config,
+                chain_id,
             )
             .await?;
 
@@ -370,6 +406,7 @@ impl Spammer {
         tx_latency_sender: Option<Sender<TxSubmitted>>,
         rate_limiter: &Arc<RateLimiter>,
         config: &Config,
+        chain_id: u64,
     ) -> Result<(TxGenerator, TxSender, Receiver<AckOutcome>)> {
         // Buffered channel to send transactions from generator to sender
         let (tx_sender, tx_receiver) = mpsc::channel::<(TxEnvelope, usize)>(10000);
@@ -381,19 +418,17 @@ impl Spammer {
         let (ack_sender, ack_receiver) = mpsc::channel::<AckOutcome>(10000);
 
         debug!("TxGenerator {i}: creating with signers in range {range:?}...");
-        let mut tx_gen = TxGenerator::new(
-            i,
-            range.clone(),
-            account_builder.clone(),
-            ws_client_builders.to_owned(),
-            Some(tx_sender.clone()),
-            config.max_txs_per_account,
-            config.query_latest_nonce,
-            config.tx_input_size,
-            config.guzzler_fn_weights,
-            config.erc20_fn_weights,
-            config.tx_type_mix,
-        );
+        let mut tx_gen = TxGenerator::new(i, range.clone(), account_builder.clone())
+            .with_ws_client_builders(ws_client_builders.to_owned())
+            .with_tx_sender(tx_sender.clone())
+            .with_max_txs_per_account(config.max_txs_per_account)
+            .with_query_latest_nonce(config.query_latest_nonce)
+            .with_tx_input_size(config.tx_input_size)
+            .with_guzzler_fn_weights(config.guzzler_fn_weights)
+            .with_erc20_fn_weights(config.erc20_fn_weights)
+            .with_tx_type_mix(config.tx_type_mix)
+            .with_chain_id(chain_id)
+            .with_max_fees(config.max_fee_per_gas, config.max_priority_fee_per_gas);
 
         if config.preinit_accounts {
             debug!(
@@ -437,6 +472,7 @@ impl Spammer {
         tx_latency_sender: Option<Sender<TxSubmitted>>,
         rate_limiter: &Arc<RateLimiter>,
         config: &Config,
+        chain_id: u64,
     ) -> Result<(Vec<TxGenerator>, Vec<TxSender>)> {
         let ranges = config
             .partition_mode
@@ -447,26 +483,24 @@ impl Spammer {
             ranges
         );
 
-        let account_builder = AccountBuilder::new(TEST_MNEMONIC.to_string());
+        let account_builder = AccountBuilder::new(config.mnemonic.clone())
+            .with_derivation_path(config.derivation_path.clone())?;
 
         let mut tx_senders = Vec::new();
         for (i, (start, end)) in ranges.into_iter().enumerate() {
             let range = start..end;
             debug!("TxGenerator {i}: creating (backpressure) with signers in range {range:?}...");
-            let mut tx_gen = TxGenerator::new(
-                i,
-                range.clone(),
-                account_builder.clone(),
-                ws_client_builders.to_owned(),
-                None,
-                config.max_txs_per_account,
-                config.query_latest_nonce,
-                config.tx_input_size,
-                config.guzzler_fn_weights,
-                config.erc20_fn_weights,
-                config.tx_type_mix,
-            )
-            .with_query_nonces_on_init(true);
+            let mut tx_gen = TxGenerator::new(i, range.clone(), account_builder.clone())
+                .with_ws_client_builders(ws_client_builders.to_owned())
+                .with_max_txs_per_account(config.max_txs_per_account)
+                .with_query_latest_nonce(config.query_latest_nonce)
+                .with_tx_input_size(config.tx_input_size)
+                .with_guzzler_fn_weights(config.guzzler_fn_weights)
+                .with_erc20_fn_weights(config.erc20_fn_weights)
+                .with_tx_type_mix(config.tx_type_mix)
+                .with_chain_id(chain_id)
+                .with_max_fees(config.max_fee_per_gas, config.max_priority_fee_per_gas)
+                .with_query_nonces_on_init(true);
 
             if config.preinit_accounts {
                 debug!(
@@ -786,5 +820,13 @@ mod tests {
             msg.contains("zero generators"),
             "unexpected error message: {msg}"
         );
+    }
+
+    #[test]
+    fn parse_hex_u64_reads_chain_id() {
+        assert_eq!(parse_hex_u64("0x539").unwrap(), 1337);
+        assert_eq!(parse_hex_u64("0xa").unwrap(), 10);
+        assert!(parse_hex_u64("0x").is_err());
+        assert!(parse_hex_u64("nope").is_err());
     }
 }

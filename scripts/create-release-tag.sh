@@ -120,11 +120,7 @@ validate_tag() {
 }
 
 format_final_tag() {
-  if [[ -z "${RELEASE_DOMAIN}" ]]; then
-    printf '%s%s.%s.%s\n' "${TAG_PREFIX}" "$1" "$2" "$3"
-  else
-    printf '%s%s.%s.%s-%s\n' "${TAG_PREFIX}" "$1" "$2" "$3" "${RELEASE_DOMAIN}"
-  fi
+  release_format_final_tag "${RELEASE_DOMAIN}" "$1" "$2" "$3"
 }
 
 format_rc_tag() {
@@ -171,6 +167,18 @@ configure_tag_identity() {
   if ! git config user.email >/dev/null; then
     git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
   fi
+}
+
+verify_public_malachite_for_final() {
+  local tag="$1"
+  local target_ref="$2"
+  local version
+
+  [[ -n "${RELEASE_DOMAIN}" ]] && return
+  version="$(tag_version "${tag}")"
+  [[ "${version}" =~ -rc[0-9]+$ ]] && return
+
+  python3 "${SCRIPT_DIR}/check_public_malachite_release.py" --ref "${target_ref}"
 }
 
 latest_release_branch() {
@@ -247,22 +255,7 @@ normalize_branch_name() {
 }
 
 latest_global_tag() {
-  local tag version final_tag
-
-  while IFS= read -r tag; do
-    [[ -z "${tag}" ]] && continue
-
-    version="$(tag_version "${tag}")" || continue
-    if [[ "${version}" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)-rc[0-9]+$ ]]; then
-      final_tag="$(format_final_tag "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}" "${BASH_REMATCH[3]}")"
-      if git rev-parse --verify --quiet "refs/tags/${final_tag}" >/dev/null; then
-        continue
-      fi
-    fi
-
-    echo "${tag}"
-    return
-  done < <(git tag --list "${TAG_PREFIX}[0-9]*" --sort=-v:refname)
+  release_latest_tag "${RELEASE_DOMAIN}"
 }
 
 latest_tag() {
@@ -605,8 +598,9 @@ if [[ -n "${RELEASE_KIND}" ]]; then
   validate_tag "${TAG}" || { echo "Generated invalid tag: ${TAG}" >&2; exit 1; }
   if git rev-parse --verify "refs/tags/${TAG}" >/dev/null 2>&1; then
     TAG_TARGET_SHA="$(git rev-parse "${TAG_TARGET_REF}^{commit}")"
-    ensure_candidate_has_diff_from_previous_final "${TAG}" "${TAG_TARGET_SHA}"
     if tag_points_to_ref "${TAG}" "${TAG_TARGET_REF}"; then
+      verify_public_malachite_for_final "${TAG}" "${TAG_TARGET_SHA}"
+      ensure_candidate_has_diff_from_previous_final "${TAG}" "${TAG_TARGET_SHA}"
       echo "Tag already exists at target commit: ${TAG}" >&2
     else
       echo "Tag already exists: ${TAG}" >&2
@@ -622,6 +616,7 @@ if [[ -n "${RELEASE_KIND}" ]]; then
     fi
     configure_tag_identity
     TAG_TARGET_SHA="$(git rev-parse "${TAG_TARGET_REF}^{commit}")"
+    verify_public_malachite_for_final "${TAG}" "${TAG_TARGET_SHA}"
     ensure_candidate_has_diff_from_previous_final "${TAG}" "${TAG_TARGET_SHA}"
     git -c tag.gpgSign=false tag -a "${TAG}" -m "Release ${TAG}" "${TAG_TARGET_SHA}"
     CREATED_NEW_TAG=true
@@ -632,6 +627,7 @@ else
     echo "Explicit tag does not exist: ${TAG}" >&2
     exit 1
   fi
+  verify_public_malachite_for_final "${TAG}" "${TAG}"
   RESOLVED_SOURCE_REF="${TAG}"
   SOURCE_BRANCH="$(normalize_branch_name "${TAG}")"
 fi
@@ -662,6 +658,8 @@ elif git branch --contains "${SHA}" --format='%(refname:short)' 2>/dev/null | gr
   CHANNEL="release"
 fi
 
+PREVIOUS_FINAL_TAG="$(latest_final_tag_for_candidate "${TAG}" 2>/dev/null || true)"
+
 {
   echo "release_domain=${RELEASE_DOMAIN}"
   echo "tag_prefix=${TAG_PREFIX}"
@@ -677,6 +675,7 @@ fi
   echo "source_ref=${RESOLVED_SOURCE_REF}"
   echo "source_branch=${SOURCE_BRANCH}"
   echo "release_branch=${RELEASE_BRANCH}"
+  echo "previous_final_tag=${PREVIOUS_FINAL_TAG}"
 } > release.env
 
 cat release.env

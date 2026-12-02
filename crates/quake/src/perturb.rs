@@ -16,6 +16,7 @@
 
 use std::collections::BTreeSet;
 use std::io::Write;
+use std::num::NonZeroUsize;
 use std::path::Path;
 use std::time::Duration;
 
@@ -81,9 +82,9 @@ pub(crate) enum Perturbation {
     ///
     /// Perturbations are applied during a specified time, at random intervals.
     ///
-    /// Each perturbation is picked at random from an allowed list of perturbations and applied to a random subset of the targets.
-    /// The subset of targets are at most 1/3 of all the targets.
-    /// A target is either a Consensus Layer (CL) container or an Execution Layer (EL) container.
+    /// Each perturbation is picked at random from an allowed list of perturbations and applied to a random subset of the matched targets.
+    /// By default, the subset size is capped at the smaller of the matched target count and one third of the cluster's CL and EL containers.
+    /// Targets are containers matched by node or container selectors.
     ///
     /// The time the targets are offline before recovering from the last perturbation
     /// is a random value between the configured minimum and maximum time-off values.
@@ -113,6 +114,10 @@ pub(crate) enum Perturbation {
         /// Maximum time to wait before applying the next perturbation
         #[arg(short = 'W', long, value_parser = parse_duration, default_value = CHAOS_MAX_WAIT_BETWEEN_PERTURBATIONS)]
         max_wait: Duration,
+        /// Additional cap on the number of containers to perturb simultaneously per round.
+        /// The cluster and matched-target caps still apply.
+        #[arg(short = 'm', long)]
+        max_targets: Option<NonZeroUsize>,
     },
 }
 
@@ -156,8 +161,13 @@ impl Perturbation {
         min_time_off: Duration,
         max_time_off: Duration,
         num_nodes: usize,
-    ) -> Result<()> {
+    ) -> Result<Vec<ContainerName>> {
+        if nodes_metadata.contains_signer_container(containers) && !self.supports_signer_targets() {
+            bail!("disconnect and upgrade perturbations do not support signer container targets");
+        }
+
         let mut rng = StdRng::seed_from_u64(seed);
+        let mut upgraded = Vec::new();
         match self {
             Perturbation::Disconnect { time_off, .. } => {
                 apply_disconnect(
@@ -196,7 +206,7 @@ impl Perturbation {
                 apply_restart(infra, containers).await?;
             }
             Perturbation::Upgrade { time_off, .. } => {
-                apply_upgrade(
+                upgraded = apply_upgrade(
                     infra,
                     containers,
                     *time_off,
@@ -211,6 +221,7 @@ impl Perturbation {
                 perturbations,
                 min_wait,
                 max_wait,
+                max_targets,
                 ..
             } => {
                 let containers_str = containers.join(", ");
@@ -227,6 +238,7 @@ impl Perturbation {
                     max_time_off,
                     min_wait,
                     max_wait,
+                    max_targets.map(NonZeroUsize::get),
                     &mut rng,
                 )
                 .await?;
@@ -234,7 +246,17 @@ impl Perturbation {
                 info!("🌪️ Finished chaos testing on {containers_str}");
             }
         };
-        Ok(())
+        Ok(upgraded)
+    }
+
+    fn supports_signer_targets(&self) -> bool {
+        match self {
+            Self::Kill { .. } | Self::Pause { .. } | Self::Restart { .. } => true,
+            Self::Chaos { perturbations, .. } => {
+                perturbations.iter().all(Self::supports_signer_targets)
+            }
+            Self::Disconnect { .. } | Self::Upgrade { .. } => false,
+        }
     }
 }
 
@@ -311,12 +333,30 @@ async fn apply_disconnect(
         .iter()
         .map(|(c, subnets)| (*c, subnets.as_slice()))
         .collect::<Vec<_>>();
+    let container_names = containers
+        .iter()
+        .map(|container| container.name().clone())
+        .collect::<Vec<_>>();
 
-    // Disconnect and reconnect the containers from all their subnets
-    infra.disconnect(&containers_subnets)?;
+    // Disconnect every target, then always reconnect them all. A target that is
+    // still detached after the start-and-retry path is fatal because it corrupts
+    // every later chaos round and liveness check.
+    if let Err(err) = infra.disconnect(&containers_subnets) {
+        warn!(
+            "Some or all containers may not have been disconnected; reconnecting them anyway: {err:#}"
+        );
+    }
     debug!("Waiting {time_off:?} before reconnecting...");
     tokio::time::sleep(time_off).await;
-    infra.connect(&containers_subnets)?;
+    if let Err(err) = infra.connect(&containers_subnets) {
+        warn!("Reconnect failed, starting targets without dependencies before retrying: {err:#}");
+        infra
+            .start_without_deps(&container_names)
+            .wrap_err_with(|| format!("failed to start disconnected targets: {containers_str}"))?;
+        infra.connect(&containers_subnets).wrap_err_with(|| {
+            format!("failed to reconnect containers after restart: {containers_str}")
+        })?;
+    }
 
     info!("🛜 Reconnected after {time_off:?}: {containers_str}");
     Ok(())
@@ -341,8 +381,11 @@ async fn apply_kill(
     }
     debug!("Waiting {time_off:?} before restarting...");
     tokio::time::sleep(time_off).await;
+    // Restore only the killed containers: their dependencies were left running,
+    // and resolving them would let an unrelated dependency's state — paused by a
+    // concurrent perturbation, or unhealthy because of it — fail the restore.
     infra
-        .start(containers)
+        .start_without_deps(containers)
         .wrap_err_with(|| format!("failed to restart containers after kill: {containers_str}"))?;
 
     info!("💀 Killed and restarted after {time_off:?}: {containers_str}");
@@ -362,12 +405,31 @@ async fn apply_pause(
     let containers_str = containers.join(", ");
     info!("⏯️  Pausing for {time_off:?}: {containers_str}");
 
-    infra.pause(containers)?;
+    // `unpause` fails on a container that is not paused, so freeze targets one at
+    // a time and unfreeze only the ones that actually froze. Freezing is
+    // best-effort; unfreezing what we froze is strict.
+    let mut frozen = Vec::new();
+    for container in containers {
+        match infra.pause(std::slice::from_ref(container)) {
+            Ok(()) => frozen.push(container.clone()),
+            Err(err) => warn!("Skipping {container}, could not pause it: {err:#}"),
+        }
+    }
+
     debug!("Waiting {time_off:?} before unpausing...");
     tokio::time::sleep(time_off).await;
-    infra.unpause(containers)?;
 
-    info!("⏯️  Unpaused after {time_off:?}: {containers_str}");
+    if frozen.is_empty() {
+        info!("⏯️  No containers were paused: {containers_str}");
+        return Ok(());
+    }
+
+    let frozen_str = frozen.join(", ");
+    infra
+        .unpause(&frozen)
+        .wrap_err_with(|| format!("failed to unpause containers after pause: {frozen_str}"))?;
+
+    info!("⏯️  Unpaused after {time_off:?}: {frozen_str}");
     Ok(())
 }
 
@@ -381,6 +443,9 @@ async fn apply_restart(infra: &dyn InfraProvider, containers: &[ContainerName]) 
     Ok(())
 }
 
+/// Returns the containers that were actually upgraded, which is what the caller
+/// must record: claiming an upgrade that did not happen would exclude the
+/// container from every later upgrade round.
 async fn apply_upgrade(
     infra: &dyn InfraProvider,
     containers: &[ContainerName],
@@ -388,26 +453,48 @@ async fn apply_upgrade(
     min_time_off: Duration,
     max_time_off: Duration,
     rng: &mut StdRng,
-) -> Result<()> {
+) -> Result<Vec<ContainerName>> {
     let time_off = time_off.unwrap_or_else(|| rand_duration(rng, min_time_off, max_time_off));
 
     let containers_str = containers.join(", ");
     info!("⬆️  Upgrading (waiting {time_off:?} before restart): {containers_str}");
 
-    infra.stop(containers)?;
+    // Stop targets one at a time and upgrade only the ones that actually stopped:
+    // a container and its `_u` variant share the validator identity, key and data
+    // volume, so starting the upgraded variant while the original still runs would
+    // run one validator twice. Stopping is best-effort; bringing up what we
+    // stopped is strict.
+    let mut stopped = Vec::new();
+    for container in containers {
+        match infra.stop(std::slice::from_ref(container)) {
+            Ok(()) => stopped.push(container.clone()),
+            Err(err) => warn!("Skipping {container}, could not stop it: {err:#}"),
+        }
+    }
+
     tokio::time::sleep(time_off).await;
+
+    if stopped.is_empty() {
+        info!("⬆️  No containers were stopped: {containers_str}");
+        return Ok(Vec::new());
+    }
 
     // Update the container names to use the '_u' suffix denoting the containers
     // using the upgraded image in the docker compose file.
-    let upgraded_containers: Vec<ContainerName> = containers
+    let upgraded_containers: Vec<ContainerName> = stopped
         .iter()
         .map(|c| format!("{c}_{UPGRADED_SUFFIX}"))
         .collect();
 
-    infra.start(&upgraded_containers)?;
+    let stopped_str = stopped.join(", ");
+    // The originals were stopped and their dependencies left running, so the
+    // upgraded variants must not resolve them; see `apply_kill`.
+    infra
+        .start_without_deps(&upgraded_containers)
+        .wrap_err_with(|| format!("failed to start upgraded containers: {stopped_str}"))?;
 
-    info!("⬆️  Upgraded after {time_off:?}: {containers_str}");
-    Ok(())
+    info!("⬆️  Upgraded after {time_off:?}: {stopped_str}");
+    Ok(stopped)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -422,6 +509,7 @@ async fn apply_chaos(
     max_time_off: Duration,
     min_wait: &Duration,
     max_wait: &Duration,
+    max_targets: Option<usize>,
     rng: &mut StdRng,
 ) -> Result<()> {
     let start = Instant::now();
@@ -429,9 +517,9 @@ async fn apply_chaos(
         // Pick a perturbation at random
         let perturbation = perturbations.iter().choose(&mut *rng).unwrap();
 
-        // Pick a subset of targets at random, with size at most 1/3 of all the containers
-        let num_containers = num_nodes * 2;
-        let num_targets = std::cmp::min(containers.len(), num_containers / 3);
+        // Pick a subset of targets at random, with size at most 1/3 of all the
+        // containers, further capped by --max-targets when provided.
+        let num_targets = chaos_target_limit(containers.len(), num_nodes, max_targets);
         let size = rng.gen_range(1..=num_targets);
         let targets = containers.iter().cloned().choose_multiple(&mut *rng, size);
 
@@ -461,6 +549,16 @@ async fn apply_chaos(
         tokio::time::sleep(duration).await;
     }
     Ok(())
+}
+
+/// Return the largest target set a chaos round may select.
+fn chaos_target_limit(target_count: usize, num_nodes: usize, max_targets: Option<usize>) -> usize {
+    // num_nodes * 2 (CL + EL per node) is the whole-cluster container budget.
+    // An explicit smaller target set, such as signer proxies, is bounded by
+    // target_count before the optional CLI cap is applied.
+    let cluster_limit = (num_nodes * 2) / 3;
+    let configured_limit = max_targets.unwrap_or(usize::MAX);
+    target_count.min(cluster_limit).min(configured_limit).max(1)
 }
 
 /// Load the set of upgraded containers recorded in the tracking file
@@ -606,7 +704,7 @@ pub(crate) async fn save_upgraded_containers_set<P: AsRef<Path>>(
 mod tests {
     use super::*;
     use crate::infra::BuildProfile;
-    use crate::node::NodeName;
+    use crate::node::{ContainerKind, NodeName, SubnetIps};
     use std::sync::Mutex;
     use std::{env, fs};
 
@@ -616,6 +714,21 @@ mod tests {
         kill_ok: bool,
         start_ok: bool,
         calls: Mutex<Vec<&'static str>>,
+        /// Containers whose `pause` fails; every other container pauses fine.
+        unpausable: Vec<ContainerName>,
+        /// Whether `unpause` succeeds.
+        unpause_ok: bool,
+        /// Containers passed to each `pause` / `unpause` call, in order.
+        paused: Mutex<Vec<ContainerName>>,
+        unpaused: Mutex<Vec<ContainerName>>,
+        /// Configured `disconnect` and `connect` outcomes.
+        disconnect_ok: bool,
+        connect_failures_remaining: Mutex<usize>,
+        /// Containers whose `stop` fails; every other container stops fine.
+        unstoppable: Vec<ContainerName>,
+        /// Containers passed to each `stop` / `start_without_deps` call, in order.
+        stopped: Mutex<Vec<ContainerName>>,
+        started: Mutex<Vec<ContainerName>>,
     }
 
     impl RecordingInfra {
@@ -624,11 +737,36 @@ mod tests {
                 kill_ok,
                 start_ok,
                 calls: Mutex::new(Vec::new()),
+                unpausable: Vec::new(),
+                unpause_ok: true,
+                paused: Mutex::new(Vec::new()),
+                unpaused: Mutex::new(Vec::new()),
+                disconnect_ok: true,
+                connect_failures_remaining: Mutex::new(0),
+                unstoppable: Vec::new(),
+                stopped: Mutex::new(Vec::new()),
+                started: Mutex::new(Vec::new()),
             }
         }
 
         fn calls(&self) -> Vec<&'static str> {
             self.calls.lock().unwrap().clone()
+        }
+
+        fn paused(&self) -> Vec<ContainerName> {
+            self.paused.lock().unwrap().clone()
+        }
+
+        fn unpaused(&self) -> Vec<ContainerName> {
+            self.unpaused.lock().unwrap().clone()
+        }
+
+        fn stopped(&self) -> Vec<ContainerName> {
+            self.stopped.lock().unwrap().clone()
+        }
+
+        fn started(&self) -> Vec<ContainerName> {
+            self.started.lock().unwrap().clone()
         }
     }
 
@@ -651,14 +789,32 @@ mod tests {
             }
         }
 
+        fn start_without_deps(&self, containers: &[ContainerName]) -> Result<()> {
+            self.calls.lock().unwrap().push("start_without_deps");
+            self.started
+                .lock()
+                .unwrap()
+                .extend(containers.iter().cloned());
+            if self.start_ok {
+                Ok(())
+            } else {
+                bail!("start failed")
+            }
+        }
+
         fn build(&self, _profile: BuildProfile) -> Result<()> {
             Ok(())
         }
         fn is_setup(&self, _nodes: &[NodeName]) -> Result<()> {
             Ok(())
         }
-        fn stop(&self, _targets: &[NodeOrContainerName]) -> Result<()> {
-            Ok(())
+        fn stop(&self, targets: &[NodeOrContainerName]) -> Result<()> {
+            self.calls.lock().unwrap().push("stop");
+            self.stopped.lock().unwrap().extend(targets.iter().cloned());
+            match targets.iter().find(|t| self.unstoppable.contains(t)) {
+                Some(target) => bail!("stop failed for {target}"),
+                None => Ok(()),
+            }
         }
         fn down(&self, _targets: &[NodeOrContainerName]) -> Result<()> {
             Ok(())
@@ -667,16 +823,44 @@ mod tests {
             Ok(())
         }
         fn disconnect(&self, _containers_subnets: &[(&Container, &[&SubnetName])]) -> Result<()> {
-            Ok(())
+            self.calls.lock().unwrap().push("disconnect");
+            if self.disconnect_ok {
+                Ok(())
+            } else {
+                bail!("disconnect failed")
+            }
         }
         fn connect(&self, _containers_subnets: &[(&Container, &[&SubnetName])]) -> Result<()> {
+            self.calls.lock().unwrap().push("connect");
+            let mut failures_remaining = self.connect_failures_remaining.lock().unwrap();
+            if *failures_remaining > 0 {
+                *failures_remaining -= 1;
+                bail!("connect failed")
+            }
             Ok(())
         }
-        fn pause(&self, _containers: &[ContainerName]) -> Result<()> {
-            Ok(())
+        fn pause(&self, containers: &[ContainerName]) -> Result<()> {
+            self.calls.lock().unwrap().push("pause");
+            self.paused
+                .lock()
+                .unwrap()
+                .extend(containers.iter().cloned());
+            match containers.iter().find(|c| self.unpausable.contains(c)) {
+                Some(container) => bail!("pause failed for {container}"),
+                None => Ok(()),
+            }
         }
-        fn unpause(&self, _containers: &[ContainerName]) -> Result<()> {
-            Ok(())
+        fn unpause(&self, containers: &[ContainerName]) -> Result<()> {
+            self.calls.lock().unwrap().push("unpause");
+            self.unpaused
+                .lock()
+                .unwrap()
+                .extend(containers.iter().cloned());
+            if self.unpause_ok {
+                Ok(())
+            } else {
+                bail!("unpause failed")
+            }
         }
         fn restart(&self, _containers: &[ContainerName]) -> Result<()> {
             Ok(())
@@ -711,7 +895,7 @@ mod tests {
         let infra = RecordingInfra::new(false, true);
         let result = run_apply_kill(&infra).await;
         assert!(result.is_ok());
-        assert_eq!(infra.calls(), vec!["kill", "start"]);
+        assert_eq!(infra.calls(), vec!["kill", "start_without_deps"]);
     }
 
     #[tokio::test]
@@ -719,7 +903,7 @@ mod tests {
         let infra = RecordingInfra::new(true, false);
         let result = run_apply_kill(&infra).await;
         assert!(result.is_err());
-        assert_eq!(infra.calls(), vec!["kill", "start"]);
+        assert_eq!(infra.calls(), vec!["kill", "start_without_deps"]);
     }
 
     #[tokio::test]
@@ -727,7 +911,211 @@ mod tests {
         let infra = RecordingInfra::new(true, true);
         let result = run_apply_kill(&infra).await;
         assert!(result.is_ok());
-        assert_eq!(infra.calls(), vec!["kill", "start"]);
+        assert_eq!(infra.calls(), vec!["kill", "start_without_deps"]);
+    }
+
+    #[tokio::test]
+    async fn apply_kill_restores_targets_without_resolving_dependencies() {
+        // `start` resolves each target's dependencies, so a dependency paused or
+        // made unhealthy by a concurrent perturbation would fail the restore.
+        let infra = RecordingInfra::new(true, true);
+        let result = run_apply_kill(&infra).await;
+        assert!(result.is_ok());
+        assert!(!infra.calls().contains(&"start"));
+    }
+
+    async fn run_apply_pause(infra: &RecordingInfra, containers: &[ContainerName]) -> Result<()> {
+        let mut rng = StdRng::seed_from_u64(0);
+        apply_pause(
+            infra,
+            containers,
+            Some(Duration::ZERO),
+            Duration::ZERO,
+            Duration::ZERO,
+            &mut rng,
+        )
+        .await
+    }
+
+    fn two_containers() -> Vec<ContainerName> {
+        vec!["validator1_cl".to_string(), "validator2_cl".to_string()]
+    }
+
+    #[tokio::test]
+    async fn apply_pause_unpauses_only_the_containers_it_froze() {
+        let containers = two_containers();
+        let infra = RecordingInfra {
+            unpausable: vec!["validator1_cl".to_string()],
+            ..RecordingInfra::new(true, true)
+        };
+
+        let result = run_apply_pause(&infra, &containers).await;
+
+        assert!(result.is_ok());
+        assert_eq!(infra.paused(), containers);
+        assert_eq!(infra.unpaused(), vec!["validator2_cl".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn apply_pause_skips_unpause_when_nothing_froze() {
+        let containers = two_containers();
+        let infra = RecordingInfra {
+            unpausable: containers.clone(),
+            ..RecordingInfra::new(true, true)
+        };
+
+        let result = run_apply_pause(&infra, &containers).await;
+
+        assert!(result.is_ok());
+        assert!(infra.unpaused().is_empty());
+        assert!(!infra.calls().contains(&"unpause"));
+    }
+
+    #[tokio::test]
+    async fn apply_pause_fails_when_a_frozen_container_cannot_be_unpaused() {
+        let containers = two_containers();
+        let infra = RecordingInfra {
+            unpause_ok: false,
+            ..RecordingInfra::new(true, true)
+        };
+
+        let result = run_apply_pause(&infra, &containers).await;
+
+        assert!(result.is_err());
+        assert_eq!(infra.unpaused(), containers);
+    }
+
+    async fn run_apply_disconnect(infra: &RecordingInfra) -> Result<()> {
+        let mut rng = StdRng::seed_from_u64(0);
+        let subnet = "default".to_string();
+        let subnet_ips = SubnetIps::from(ContainerKind::Consensus, &[(subnet, 21)], 1);
+        let container = Container::new(
+            &"validator1".to_string(),
+            ContainerKind::Consensus,
+            &subnet_ips,
+        );
+        apply_disconnect(
+            infra,
+            &[&container],
+            Some(Duration::ZERO),
+            Duration::ZERO,
+            Duration::ZERO,
+            &mut rng,
+        )
+        .await
+    }
+
+    async fn run_apply_upgrade(
+        infra: &RecordingInfra,
+        containers: &[ContainerName],
+    ) -> Result<Vec<ContainerName>> {
+        let mut rng = StdRng::seed_from_u64(0);
+        apply_upgrade(
+            infra,
+            containers,
+            Some(Duration::ZERO),
+            Duration::ZERO,
+            Duration::ZERO,
+            &mut rng,
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn apply_upgrade_starts_upgraded_variants_of_stopped_containers_only() {
+        // Starting `{c}_u` while `{c}` still runs would run one validator twice.
+        let containers = two_containers();
+        let infra = RecordingInfra {
+            unstoppable: vec!["validator1_cl".to_string()],
+            ..RecordingInfra::new(true, true)
+        };
+
+        let upgraded = run_apply_upgrade(&infra, &containers).await.unwrap();
+
+        assert_eq!(infra.stopped(), containers);
+        assert_eq!(upgraded, vec!["validator2_cl".to_string()]);
+        assert_eq!(
+            infra.started(),
+            vec![format!("validator2_cl_{UPGRADED_SUFFIX}")]
+        );
+    }
+
+    #[tokio::test]
+    async fn apply_upgrade_skips_start_when_nothing_stopped() {
+        let containers = two_containers();
+        let infra = RecordingInfra {
+            unstoppable: containers.clone(),
+            ..RecordingInfra::new(true, true)
+        };
+
+        let upgraded = run_apply_upgrade(&infra, &containers).await.unwrap();
+
+        assert!(upgraded.is_empty());
+        assert!(infra.started().is_empty());
+        assert!(!infra.calls().contains(&"start_without_deps"));
+    }
+
+    #[tokio::test]
+    async fn apply_upgrade_fails_when_an_upgraded_variant_cannot_start() {
+        let containers = two_containers();
+        let infra = RecordingInfra {
+            start_ok: false,
+            ..RecordingInfra::new(true, true)
+        };
+
+        let result = run_apply_upgrade(&infra, &containers).await;
+
+        assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn apply_upgrade_restores_variants_without_resolving_dependencies() {
+        let containers = two_containers();
+        let infra = RecordingInfra::new(true, true);
+
+        run_apply_upgrade(&infra, &containers).await.unwrap();
+
+        assert!(!infra.calls().contains(&"start"));
+    }
+
+    #[tokio::test]
+    async fn apply_disconnect_reconnects_when_disconnect_reports_errors() {
+        let infra = RecordingInfra {
+            disconnect_ok: false,
+            ..RecordingInfra::new(true, true)
+        };
+        let result = run_apply_disconnect(&infra).await;
+        assert!(result.is_ok());
+        assert_eq!(infra.calls(), vec!["disconnect", "connect"]);
+    }
+
+    #[tokio::test]
+    async fn apply_disconnect_starts_targets_and_retries_when_reconnect_fails() {
+        let infra = RecordingInfra {
+            connect_failures_remaining: Mutex::new(1),
+            ..RecordingInfra::new(true, true)
+        };
+        let result = run_apply_disconnect(&infra).await;
+        assert!(result.is_ok());
+        assert_eq!(
+            infra.calls(),
+            vec!["disconnect", "connect", "start_without_deps", "connect"]
+        );
+        assert_eq!(infra.started(), vec!["validator1_cl".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn apply_disconnect_fails_when_target_remains_detached() {
+        let infra = RecordingInfra {
+            connect_failures_remaining: Mutex::new(2),
+            ..RecordingInfra::new(true, true)
+        };
+        let result = run_apply_disconnect(&infra).await;
+        assert!(result.is_err());
+        assert_eq!(
+            infra.calls(),
+            vec!["disconnect", "connect", "start_without_deps", "connect"]
+        );
     }
 
     #[test]
@@ -843,6 +1231,39 @@ mod tests {
         }
     }
 
+    fn chaos_with(perturbations: Vec<Perturbation>) -> Perturbation {
+        Perturbation::Chaos {
+            targets: Vec::new(),
+            duration: Duration::ZERO,
+            perturbations,
+            min_wait: Duration::ZERO,
+            max_wait: Duration::ZERO,
+            max_targets: None,
+        }
+    }
+
+    #[test]
+    fn signer_targets_support_kill_pause_and_restart() {
+        let action = chaos_with(vec![
+            Perturbation::from_str("kill").unwrap(),
+            Perturbation::from_str("pause").unwrap(),
+            Perturbation::from_str("restart").unwrap(),
+        ]);
+
+        assert!(action.supports_signer_targets());
+    }
+
+    #[test]
+    fn signer_targets_reject_disconnect_and_upgrade() {
+        let disconnect = Perturbation::from_str("disconnect").unwrap();
+        let upgrade = Perturbation::from_str("upgrade").unwrap();
+
+        assert!(!disconnect.supports_signer_targets());
+        assert!(!upgrade.supports_signer_targets());
+        assert!(!chaos_with(vec![disconnect]).supports_signer_targets());
+        assert!(!chaos_with(vec![upgrade]).supports_signer_targets());
+    }
+
     #[test]
     fn rand_duration_returns_value_within_range() {
         let mut rng = StdRng::seed_from_u64(42);
@@ -899,5 +1320,18 @@ mod tests {
         let a = rand_duration(&mut rng, min, max);
         let b = rand_duration(&mut rng, min, max);
         assert_ne!(a, b);
+    }
+
+    #[test]
+    fn chaos_target_limit_applies_cluster_and_cli_caps() {
+        assert_eq!(chaos_target_limit(3, 12, None), 3);
+        assert_eq!(chaos_target_limit(3, 12, Some(2)), 2);
+        assert_eq!(chaos_target_limit(3, 12, Some(10)), 3);
+        assert_eq!(chaos_target_limit(20, 12, None), 8);
+    }
+
+    #[test]
+    fn chaos_target_limit_keeps_a_target_for_small_testnets() {
+        assert_eq!(chaos_target_limit(2, 1, None), 1);
     }
 }

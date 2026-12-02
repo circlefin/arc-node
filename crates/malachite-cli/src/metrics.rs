@@ -24,23 +24,24 @@ use tower_http::compression::CompressionLayer;
 use tracing::{error, info};
 
 use malachitebft_app::metrics::export;
+use malachitebft_app::metrics::prometheus::metrics::gauge::Gauge;
 
 const CONTENT_TYPE: &str = "application/openmetrics-text; version=1.0.0; charset=utf-8";
 
 #[tracing::instrument(name = "metrics", skip_all)]
-pub async fn serve(listen_addr: impl ToSocketAddrs) {
-    if let Err(e) = inner(listen_addr).await {
+pub async fn serve(listen_addr: impl ToSocketAddrs, open_connections: Gauge) {
+    if let Err(e) = inner(listen_addr, open_connections).await {
         error!("Metrics server failed: {e}");
     }
 }
 
-async fn inner(listen_addr: impl ToSocketAddrs) -> io::Result<()> {
+async fn inner(listen_addr: impl ToSocketAddrs, open_connections: Gauge) -> io::Result<()> {
     let app = metrics_router();
     let listener = TcpListener::bind(listen_addr).await?;
     let local_addr = listener.local_addr()?;
 
     info!(address = %local_addr, "Serving metrics");
-    axum::serve(listener, app).await?;
+    crate::http::serve(listener, app, open_connections).await;
 
     Ok(())
 }

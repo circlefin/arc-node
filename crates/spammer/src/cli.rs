@@ -205,6 +205,42 @@ pub struct SpammerArgs {
     /// When omitted (all weights 0), ERC-20 uses 100% transfer.
     #[clap(long = "erc20-fn-weights", global = true)]
     pub erc20_fn_weights: Option<Erc20FnWeights>,
+    /// BIP-39 mnemonic for the signing accounts.
+    ///
+    /// Defaults to the localdev genesis mnemonic. `ARC_TESTING_MNEMONIC`
+    /// overrides it, matching the k6 load generator.
+    #[clap(
+        long,
+        env = "ARC_TESTING_MNEMONIC",
+        default_value = crate::spammer::TEST_MNEMONIC,
+        global = true
+    )]
+    pub mnemonic: String,
+    /// BIP-32 path template. `{index}` is replaced with the account index.
+    ///
+    /// Localdev extra accounts use `m/44'/60'/1'/0/{index}`. Accounts funded
+    /// on the k6 path use `m/44'/60'/{index}'/1/0`.
+    #[clap(
+        long,
+        default_value = crate::accounts::DEFAULT_DERIVATION_PATH,
+        global = true
+    )]
+    pub derivation_path: String,
+    /// Chain id stamped on each transaction.
+    ///
+    /// When omitted, the spammer reads `eth_chainId` from the first target.
+    #[clap(long, global = true)]
+    pub chain_id: Option<u64>,
+    /// EIP-1559 max fee per gas, in wei.
+    #[clap(long, default_value_t = crate::generator::MAX_FEE_PER_GAS, global = true)]
+    pub max_fee_per_gas: u128,
+    /// EIP-1559 max priority fee per gas, in wei.
+    #[clap(
+        long,
+        default_value_t = crate::generator::MAX_PRIORITY_FEE_PER_GAS,
+        global = true
+    )]
+    pub max_priority_fee_per_gas: u128,
 }
 
 impl SpammerArgs {
@@ -352,6 +388,31 @@ impl SpammerArgs {
             );
         }
 
+        if self.mnemonic != crate::spammer::TEST_MNEMONIC {
+            args.extend(["--mnemonic".to_string(), self.mnemonic.clone()]);
+        }
+        if self.derivation_path != crate::accounts::DEFAULT_DERIVATION_PATH {
+            args.extend([
+                "--derivation-path".to_string(),
+                self.derivation_path.clone(),
+            ]);
+        }
+        if let Some(chain_id) = self.chain_id {
+            args.extend(["--chain-id".to_string(), chain_id.to_string()]);
+        }
+        flag!(
+            args,
+            "--max-fee-per-gas",
+            self.max_fee_per_gas,
+            crate::generator::MAX_FEE_PER_GAS
+        );
+        flag!(
+            args,
+            "--max-priority-fee-per-gas",
+            self.max_priority_fee_per_gas,
+            crate::generator::MAX_PRIORITY_FEE_PER_GAS
+        );
+
         args
     }
 
@@ -401,6 +462,11 @@ impl SpammerArgs {
             erc20_fn_weights,
             csv_dir: self.csv_dir.clone(),
             fire_and_forget,
+            mnemonic: self.mnemonic.clone(),
+            derivation_path: self.derivation_path.clone(),
+            chain_id: self.chain_id,
+            max_fee_per_gas: self.max_fee_per_gas,
+            max_priority_fee_per_gas: self.max_priority_fee_per_gas,
         }
     }
 }
@@ -435,6 +501,11 @@ mod tests {
             tx_type_mix: None,
             guzzler_fn_weights: GuzzlerFnWeights::default(),
             erc20_fn_weights: None,
+            mnemonic: crate::spammer::TEST_MNEMONIC.to_string(),
+            derivation_path: crate::accounts::DEFAULT_DERIVATION_PATH.to_string(),
+            chain_id: None,
+            max_fee_per_gas: crate::generator::MAX_FEE_PER_GAS,
+            max_priority_fee_per_gas: crate::generator::MAX_PRIORITY_FEE_PER_GAS,
         }
     }
 
@@ -462,6 +533,32 @@ mod tests {
         let t_idx = cli.iter().position(|a| a == "-t").unwrap();
         assert_eq!(cli[t_idx + 1], "60");
         assert!(cli.contains(&"-i".to_string()));
+    }
+
+    #[test]
+    fn to_cli_args_emits_devnet_overrides() {
+        let args = SpammerArgs {
+            mnemonic: "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about".to_string(),
+            derivation_path: "m/44'/60'/{index}'/1/0".to_string(),
+            chain_id: Some(5_042_001),
+            max_fee_per_gas: 2,
+            max_priority_fee_per_gas: 1,
+            ..default_args()
+        };
+        let cli = args.to_cli_args();
+        assert!(cli
+            .windows(2)
+            .any(|pair| pair[0] == "--chain-id" && pair[1] == "5042001"));
+        assert!(cli
+            .windows(2)
+            .any(|pair| { pair[0] == "--derivation-path" && pair[1] == "m/44'/60'/{index}'/1/0" }));
+        assert!(cli
+            .windows(2)
+            .any(|pair| pair[0] == "--max-fee-per-gas" && pair[1] == "2"));
+        assert!(cli
+            .windows(2)
+            .any(|pair| pair[0] == "--max-priority-fee-per-gas" && pair[1] == "1"));
+        assert!(cli.windows(2).any(|pair| pair[0] == "--mnemonic"));
     }
 
     #[test]

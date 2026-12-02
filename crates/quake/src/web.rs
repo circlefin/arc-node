@@ -876,7 +876,7 @@ fn build_node_list(
             GraphNode {
                 name: name.clone(),
                 node_type: node_type.to_string(),
-                consensus_enabled: !node.cl_config.no_consensus,
+                consensus_enabled: node.consensus_enabled(),
                 status: NODE_STATUS_OK.to_string(),
                 subnets,
                 height: None,
@@ -1607,8 +1607,8 @@ pub(crate) struct TopologyResponse {
 pub(crate) struct GraphNode {
     pub name: String,
     pub node_type: String,
-    /// Whether the consensus engine runs for this node. Sync-only followers
-    /// (`--no-consensus`) report `false`; frontend uses this to size nodes.
+    /// Whether the consensus engine runs for this node. No-consensus nodes and
+    /// follow nodes report `false`; the frontend uses this to size nodes.
     pub consensus_enabled: bool,
     pub status: String,
     pub subnets: Vec<String>,
