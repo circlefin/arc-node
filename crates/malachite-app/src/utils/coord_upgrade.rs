@@ -16,11 +16,16 @@
 
 use std::time::Duration;
 
+#[cfg(test)]
+use std::future::Future;
+
 use arc_consensus_types::Height;
 use tokio::time::sleep;
 use tracing::{info, warn};
 
 use crate::store::Store;
+
+const SLEEP_BEFORE_HALT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, thiserror::Error)]
 #[error("Halt and wait for external termination signal: {reason}")]
@@ -36,30 +41,115 @@ impl HaltAndWait {
     }
 }
 
-/// Check if the next height matches the configured halt height.
+/// Halt before starting a height at or above the configured halt height.
+///
+/// Heights above the cutoff are included so a node that resumes with the cutoff
+/// already behind it still stops.
 pub async fn check_halt_height(
     store: &Store,
     next_height: Height,
     halt_height: Option<Height>,
 ) -> eyre::Result<()> {
-    const SLEEP_BEFORE_HALT: Duration = Duration::from_secs(10);
+    let Some(height) = halt_cutoff(next_height, halt_height) else {
+        return Ok(());
+    };
 
-    if let Some(height) = halt_height {
-        if height == next_height {
-            warn!("Next height matches configured halt height {height}");
+    warn!(
+        %next_height,
+        halt_height = %height,
+        "Next height is at or above the configured halt height"
+    );
 
-            // Create a savepoint in the database to ensure that
-            // no repair of the database is needed on restart.
-            store.savepoint();
+    // Create a savepoint in the database to ensure that
+    // no repair of the database is needed on restart.
+    store.savepoint();
 
-            info!("Sleeping {SLEEP_BEFORE_HALT:?} before halting...");
-            sleep(Duration::from_secs(10)).await;
+    info!("Sleeping {SLEEP_BEFORE_HALT:?} before halting...");
+    sleep(SLEEP_BEFORE_HALT).await;
 
-            return Err(
-                HaltAndWait::new(format!("reached configured halt height {height}")).into(),
-            );
-        }
+    Err(HaltAndWait::new(format!(
+        "reached configured halt height {height}; unset ARC_HALT_AT_BLOCK_HEIGHT to resume"
+    ))
+    .into())
+}
+
+fn halt_cutoff(next_height: Height, halt_height: Option<Height>) -> Option<Height> {
+    halt_height.filter(|halt| next_height >= *halt)
+}
+
+/// Drives `check` past the pre-halt sleep and returns the error.
+///
+/// The caller runs under `tokio::test(start_paused = true)`.
+#[cfg(test)]
+pub(crate) async fn await_halt<T>(check: impl Future<Output = eyre::Result<T>>) -> eyre::Report {
+    tokio::pin!(check);
+    tokio::select! {
+        biased;
+        _ = &mut check => panic!("halt returned before the pre-halt delay"),
+        _ = tokio::task::yield_now() => {}
+    }
+    tokio::time::advance(SLEEP_BEFORE_HALT).await;
+    match check.await {
+        Err(error) => error,
+        Ok(_) => panic!("a height at or above the cutoff must halt"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use bytesize::ByteSize;
+    use tempfile::tempdir;
+
+    use arc_consensus_db::{DbMetrics, DbUpgrade};
+
+    use super::*;
+
+    async fn test_store() -> (Store, tempfile::TempDir) {
+        let dir = tempdir().unwrap();
+        let store = Store::open(
+            dir.path().join("db"),
+            DbMetrics::default(),
+            DbUpgrade::Skip,
+            ByteSize::mib(64),
+        )
+        .await
+        .unwrap();
+        (store, dir)
     }
 
-    Ok(())
+    #[test]
+    fn halt_covers_the_cutoff_and_every_height_above_it() {
+        let halt = Some(Height::new(10));
+        assert_eq!(halt_cutoff(Height::new(9), halt), None);
+        assert_eq!(halt_cutoff(Height::new(10), halt), halt);
+        assert_eq!(halt_cutoff(Height::new(11), halt), halt);
+        assert_eq!(halt_cutoff(Height::new(11), None), None);
+    }
+
+    #[tokio::test]
+    async fn check_halt_height_continues_below_the_cutoff() {
+        let (store, _dir) = test_store().await;
+        check_halt_height(&store, Height::new(9), Some(Height::new(10)))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn check_halt_height_waits_then_returns_halt_and_wait() {
+        let (store, _dir) = test_store().await;
+        let error = await_halt(check_halt_height(
+            &store,
+            Height::new(10),
+            Some(Height::new(10)),
+        ))
+        .await;
+        let halt = error
+            .downcast_ref::<HaltAndWait>()
+            .expect("halt is HaltAndWait");
+        assert!(
+            halt.reason.contains("unset ARC_HALT_AT_BLOCK_HEIGHT"),
+            "{}",
+            halt.reason
+        );
+    }
 }

@@ -106,10 +106,10 @@
 //!             let mut gas_counter = Gas::new(precompile_input.gas);
 //!             let mut precompile_input = precompile_input;
 //!
-//!             let args = abi_decode_raw_validated::<IMyPrecompile::myFunctionCall>(input)
-//!                 .map_err(|_| PrecompileErrorOrRevert::new_reverted_with_penalty(
+//!             let (param,) = abi_decode_raw_borrowed::<IMyPrecompile::myFunctionCall>(input)
+//!                 .map_err(|_| new_reverted_with_early_penalty(
 //!                     gas_counter,
-//!                     PRECOMPILE_EARLY_REVERT_GAS_PENALTY,
+//!                     precompile_input.reservoir,
 //!                     ERR_EXECUTION_REVERTED,
 //!                 ))?;
 //!
@@ -128,8 +128,7 @@
 //!
 //! ### Step 4: Register the Precompile
 //! Provider-managed precompiles should be registered in the precompile map.
-//! Add a match arm to `ArcPrecompileProvider::create_precompiles_map` in
-//! `precompile_provider.rs`:
+//! Add a match arm to the provider precompile map builder in `precompile_provider.rs`:
 //! ```rust,ignore
 //! MY_PRECOMPILE_ADDRESS => Some(DynPrecompile::new_stateful(
 //!     PrecompileId::Custom("MY_PRECOMPILE".into()),
@@ -137,7 +136,7 @@
 //! )),
 //! ```
 //!
-//! For a subcall precompile, skip `create_precompiles_map`. Register it in
+//! For a subcall precompile, skip the provider precompile map. Register it in
 //! `ArcEvmFactory::build_subcall_registry` with an `AllowedCallers` policy so
 //! `ArcEvm::frame_init` can intercept the call and drive the two-phase
 //! `init_subcall` / `complete_subcall` flow.
@@ -149,8 +148,8 @@
 //! (`read`, `write`, `emit_event`, `balance_incr`, …). Helpers mutate the counter in place
 //! and return `PrecompileErrorOrRevert::Error(OutOfGas)` when the remaining gas is
 //! insufficient. The macro adds `PRECOMPILE_EARLY_REVERT_GAS_PENALTY` when the
-//! selector is unknown or the input is shorter than 4 bytes; arms should use the same
-//! penalty when ABI decoding fails.
+//! selector is unknown or the input is shorter than 4 bytes; arms should charge the
+//! same penalty via `new_reverted_with_early_penalty` when ABI decoding fails.
 //!
 //! ## Storage Operations
 //!
@@ -179,6 +178,8 @@
 //! Gas costs use EIP-2929 warm/cold pricing for reads
 //! (`WARM_STORAGE_READ_COST` / `COLD_SLOAD_COST`) and EIP-2200 pricing for writes.
 
+pub mod block_executor_ext;
+pub mod ed25519;
 pub mod helpers;
 mod macros;
 mod native_coin_authority;
@@ -196,3 +197,6 @@ pub mod call_from;
 
 #[cfg(any(test, feature = "test-utils"))]
 pub mod pq_test_vectors;
+
+#[cfg(test)]
+arc_shared::install_counting_allocator!();

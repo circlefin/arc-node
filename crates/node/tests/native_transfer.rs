@@ -132,7 +132,9 @@ fn inspect_evm_native_transfer() {
     assert_eq!(frame.revert_reason, None);
     assert_eq!(frame.calls.len(), 0);
 
-    assert_eq!(frame.logs.len(), 0);
+    // The EIP-7708 Transfer log appears in the trace exactly as in the receipt.
+    assert_eq!(frame.logs.len(), 1);
+    assert_eq!(frame.logs[0].clone().into_log(), exec.result.logs()[0]);
 
     assert_eq!(frame.typ, "CALL");
 }

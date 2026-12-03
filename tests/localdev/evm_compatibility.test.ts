@@ -1137,9 +1137,12 @@ describe('EVM compatibility', () => {
       expectGasUSedApproximately(res.results[0].gasUsed, 24746n)
 
       expect(res.results[1].status).to.be.eq('success')
-      // the gas used is not stable in arc/reth/geth
-      // 10218342, 10930034, 11815139
-      expect(Number(res.results[1].gasUsed)).to.be.approximately(10_930_034, 2_000_000)
+      // reth 2.3 forwards the full remaining block gas to each gas-less simulate call, so the
+      // static-context CALL halt burns the forwarded frame. By EIP-150's 63/64 rule gasUsed
+      // lands near the full limit (~29.4M of the 30M localdev limit); the lower bound guards
+      // against a regression to pre-2.3 forwarding (~10.9M, ~36% of the limit).
+      const blockGasLimit = Number(res.block.gasLimit)
+      expect(Number(res.results[1].gasUsed)).to.be.within(blockGasLimit * 0.9, blockGasLimit)
     })
   })
 

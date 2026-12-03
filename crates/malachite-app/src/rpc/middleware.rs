@@ -17,7 +17,7 @@
 //! Middleware for API version extraction and negotiation
 
 use axum::extract::Request;
-use axum::http::{header, StatusCode};
+use axum::http::{header, HeaderValue, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use serde_json::json;
@@ -28,11 +28,11 @@ use super::version::ApiVersion;
 /// Axum middleware that extracts the API version from the Accept header
 /// and stores it in the request extensions.
 ///
-/// If the Accept header is missing or contains `application/json`,
-/// defaults to the current API version (V1).
+/// A missing or empty Accept header, exact `application/json`, or exact `*/*`
+/// selects the default API version (V1). A supported vendor media type selects
+/// its version.
 ///
-/// If the Accept header specifies an unsupported version,
-/// returns a 406 Not Acceptable response.
+/// Any other textual Accept value returns a 406 Not Acceptable response.
 pub async fn extract_version(mut req: Request, next: Next) -> Response {
     // Extract Accept header
     let accept_header = req
@@ -67,6 +67,12 @@ pub async fn extract_version(mut req: Request, next: Next) -> Response {
                     .expect("valid content-type header"), // okay since we know it's valid (see ApiVersion::media_type())
             );
 
+            // The body depends on Accept, so a cache keyed on URL alone could serve
+            // one version's payload to a client that asked for the other.
+            response
+                .headers_mut()
+                .insert(header::VARY, HeaderValue::from_static("Accept"));
+
             response
         }
         None => {
@@ -76,17 +82,32 @@ pub async fn extract_version(mut req: Request, next: Next) -> Response {
                 "Unsupported API version requested, returning 406"
             );
 
+            let supported = ApiVersion::supported()
+                .map(|v| v.to_string())
+                .collect::<Vec<_>>();
+
+            let media_types = ApiVersion::supported()
+                .map(|v| v.media_type())
+                .collect::<Vec<_>>()
+                .join(", ");
+
             let body = json!({
                 "error": "Unsupported API version",
-                "supported_versions": [ApiVersion::V1.to_string()],
+                "supported_versions": supported,
                 "message": format!(
-                    "The requested API version is not supported. Please use Accept: {} for {}.",
-                    ApiVersion::V1.media_type(),
-                    ApiVersion::V1.to_string()
+                    "The requested API version is not supported. Supported Accept values: {media_types}."
                 )
             });
 
-            (StatusCode::NOT_ACCEPTABLE, axum::Json(body)).into_response()
+            let mut response = (StatusCode::NOT_ACCEPTABLE, axum::Json(body)).into_response();
+
+            // The rejection is also Accept-dependent, so it must not be cached as
+            // the answer for every client of this URL.
+            response
+                .headers_mut()
+                .insert(header::VARY, HeaderValue::from_static("Accept"));
+
+            response
         }
     }
 }

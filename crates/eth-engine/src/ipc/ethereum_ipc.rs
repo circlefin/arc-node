@@ -16,33 +16,50 @@
 
 use std::time::Duration;
 
-use alloy_consensus::TxEnvelope;
-use alloy_rpc_types::{Block, BlockNumberOrTag, TransactionRequest};
-use alloy_rpc_types_engine::ExecutionPayloadV3;
-use alloy_rpc_types_txpool::{TxpoolInspect, TxpoolStatus};
+use alloy_rpc_types::{BlockId, BlockNumberOrTag, TransactionRequest};
 use alloy_sol_types::SolCall;
+use arc_consensus_types::payload::ArcPayload;
 use async_trait::async_trait;
 use backon::BackoffBuilder;
 use eyre::Context;
 use jsonrpsee::core::traits::ToRpcParams;
 use jsonrpsee::rpc_params;
 use serde::de::DeserializeOwned;
-use tracing::{debug, trace};
+use tracing::{debug, error, trace};
 
-use arc_consensus_types::{ConsensusParams, ValidatorSet};
+use arc_consensus_types::validator_registry::{
+    abi_decode_validator_set, getActiveValidatorSetCall, SkippedValidator, ValidatorSetDecodeError,
+};
+use arc_consensus_types::{Address, ConsensusParams, ValidatorSet};
+use arc_execution_config::native_coin_control::NATIVE_COIN_CONTROL_ADDRESS;
+use arc_shared::metrics::validator_set::record_skipped_validator;
 
 use crate::abi_utils::{
-    abi_decode_consensus_params, abi_decode_validator_set, consensusParamsCall,
-    getActiveValidatorSetCall,
+    abi_decode_consensus_params, abi_decode_is_blocklisted, consensusParamsCall, isBlocklistedCall,
 };
 use crate::constants::{
-    ETH_BATCH_REQUEST_TIMEOUT, ETH_CALL_RETRY, ETH_DEFAULT_TIMEOUT, IPC_CLIENT_TIMEOUT,
-    PROTOCOL_CONFIG_ADDRESS, VALIDATOR_REGISTRY_ADDRESS,
+    ETH_BATCH_REQUEST_TIMEOUT, ETH_CALL_RETRY, ETH_DEFAULT_TIMEOUT, ETH_GET_BLOCK_RETRY,
+    IPC_CLIENT_TIMEOUT, PROTOCOL_CONFIG_ADDRESS, VALIDATOR_REGISTRY_ADDRESS,
 };
 use crate::engine::EthereumAPI;
 use crate::ipc::ipc_builder::Ipc;
 use crate::json_structures::*;
 use crate::retry::NoRetry;
+use crate::rpc_block::RpcBlock;
+use crate::sync_payload::payload_from_rpc_block;
+
+/// Logs each active validator dropped for a malformed public key and counts it in
+/// `arc_validator_set_skipped_total`.
+fn record_skipped_validators(skipped: &[SkippedValidator]) {
+    for validator in skipped {
+        error!(
+            public_key = %format!("0x{}", hex::encode(&validator.public_key)),
+            "Skipping active validator with malformed public key: {}",
+            validator.reason,
+        );
+        record_skipped_validator();
+    }
+}
 
 /// Generate ABI parameters for IPC calls to get active validator set
 fn abi_get_active_validator_set_params_ipc(
@@ -170,7 +187,17 @@ impl EthereumIPC {
         trace!("eth_call result: {result}");
         let result = hex::decode(result.trim_start_matches("0x"))?;
 
-        abi_decode_validator_set(result)
+        // The decoder drops validators whose registry public key does not decode and returns them
+        // here, including when no valid key is left. This is the consensus read path, so it owns
+        // the ERROR log and the `arc_validator_set_skipped_total` metric. The chain runs on the
+        // surviving set until governance removes the bad registrations.
+        let decoded = abi_decode_validator_set(&result).inspect_err(|err| {
+            if let ValidatorSetDecodeError::Empty { skipped } = err {
+                record_skipped_validators(skipped);
+            }
+        })?;
+        record_skipped_validators(&decoded.skipped);
+        Ok(decoded.set)
     }
 
     #[tracing::instrument(skip(self))]
@@ -195,25 +222,71 @@ impl EthereumIPC {
         abi_decode_consensus_params(result)
     }
 
+    /// Returns whether `address` is on the NativeCoinControl blocklist at `block`.
+    ///
+    /// Calls the precompile's `isBlocklisted(address)` view function through
+    /// `eth_call`.
+    /// The call leaves `from` unset, so the caller defaults to the zero address.
+    /// Arc aborts an `eth_call` from a blocklisted caller, so a blocklisted zero
+    /// address would make this return an error instead of the true status. That is
+    /// an accepted low risk: the validator-set query already depends on the zero
+    /// address staying unblocked.
+    #[tracing::instrument(skip(self))]
+    pub async fn is_address_blocklisted(
+        &self,
+        address: Address,
+        block: BlockId,
+    ) -> eyre::Result<bool> {
+        let calldata = isBlocklistedCall {
+            account: address.to_alloy_address(),
+        }
+        .abi_encode();
+
+        let tx_request = TransactionRequest {
+            to: Some(alloy_primitives::TxKind::Call(NATIVE_COIN_CONTROL_ADDRESS)),
+            input: alloy_primitives::Bytes::from(calldata).into(),
+            ..Default::default()
+        };
+
+        let result: String = self
+            .ipc
+            .build_rpc_request("eth_call", rpc_params!(tx_request, block))
+            .timeout(ETH_DEFAULT_TIMEOUT)
+            .retry(ETH_CALL_RETRY.build())
+            .send()
+            .await?;
+
+        debug!("eth_call isBlocklisted result: {result}");
+        let result = hex::decode(result.trim_start_matches("0x"))?;
+        abi_decode_is_blocklisted(result)
+    }
+
     /// Get a block by its number or tag.
+    ///
+    /// Request failures, including transport, timeout, and JSON-RPC errors, use
+    /// [`ETH_GET_BLOCK_RETRY`]. Callers that poll this method count one exhausted
+    /// budget as a single failure.
     pub async fn get_block_by_number(
         &self,
         block_number: BlockNumberOrTag,
     ) -> eyre::Result<Option<ExecutionBlock>> {
         let return_full_transaction_objects = false;
-        self.rpc_request(
-            "eth_getBlockByNumber",
-            rpc_params!(block_number, return_full_transaction_objects),
-            ETH_DEFAULT_TIMEOUT,
-        )
-        .await
+        self.ipc
+            .build_rpc_request(
+                "eth_getBlockByNumber",
+                rpc_params!(block_number, return_full_transaction_objects),
+            )
+            .timeout(ETH_DEFAULT_TIMEOUT)
+            .retry(ETH_GET_BLOCK_RETRY.build())
+            .send()
+            .await
     }
 
     /// Get a batch of full execution payloads.
     async fn get_execution_payloads(
         &self,
         block_numbers: &[BlockNumberOrTag],
-    ) -> eyre::Result<Vec<Option<ExecutionPayloadV3>>> {
+    ) -> eyre::Result<Vec<Option<ArcPayload>>> {
         if block_numbers.is_empty() {
             return Ok(vec![]);
         }
@@ -224,7 +297,7 @@ impl EthereumIPC {
             .iter()
             .map(|block_number| rpc_params![*block_number, return_full_transaction_objects])
             .collect::<Vec<_>>();
-        let batch_blocks: Vec<Option<Option<Block>>> = self
+        let batch_blocks: Vec<Option<Option<RpcBlock>>> = self
             .ipc
             .batch_request(
                 "eth_getBlockByNumber",
@@ -237,12 +310,9 @@ impl EthereumIPC {
         let mut results = Vec::with_capacity(block_numbers.len());
         for (idx, block) in batch_blocks.into_iter().enumerate() {
             match block {
+                // `None` when the block fails verification, dropping that entry, not the batch.
                 Some(Some(b)) => {
-                    let block_hash = b.header.hash;
-                    let consensus_block = b.into_consensus().convert_transactions::<TxEnvelope>();
-                    let execution_payload =
-                        ExecutionPayloadV3::from_block_unchecked(block_hash, &consensus_block);
-                    results.push(Some(execution_payload));
+                    results.push(payload_from_rpc_block(b));
                 }
                 Some(None) => {
                     debug!(idx=%idx, block_number=%block_numbers[idx], "No block found for request");
@@ -256,18 +326,6 @@ impl EthereumIPC {
         }
 
         Ok(results)
-    }
-
-    /// Get the status of the transaction pool.
-    pub async fn txpool_status(&self) -> eyre::Result<TxpoolStatus> {
-        self.rpc_request("txpool_status", rpc_params!(), ETH_DEFAULT_TIMEOUT)
-            .await
-    }
-
-    /// Get the contents of the transaction pool.
-    pub async fn txpool_inspect(&self) -> eyre::Result<TxpoolInspect> {
-        self.rpc_request("txpool_inspect", rpc_params!(), ETH_DEFAULT_TIMEOUT)
-            .await
     }
 }
 
@@ -302,6 +360,14 @@ impl EthereumAPI for EthereumIPC {
         self.get_consensus_params(block_height).await
     }
 
+    async fn is_address_blocklisted(&self, address: Address, block: BlockId) -> eyre::Result<bool> {
+        self.is_address_blocklisted(address, block)
+            .await
+            .wrap_err_with(|| {
+                format!("EthereumIPC is_address_blocklisted call failed for address={address}")
+            })
+    }
+
     /// Get a block by its number or tag.
     async fn get_block_by_number(
         &self,
@@ -320,32 +386,33 @@ impl EthereumAPI for EthereumIPC {
     async fn get_execution_payloads(
         &self,
         block_numbers: &[BlockNumberOrTag],
-    ) -> eyre::Result<Vec<Option<ExecutionPayloadV3>>> {
+    ) -> eyre::Result<Vec<Option<ArcPayload>>> {
         self.get_execution_payloads(block_numbers)
             .await
             .wrap_err_with(|| {
                 format!("EthereumIPC get_execution_payloads call failed for block_numbers={block_numbers:?}")
             })
     }
-
-    /// Get the status of the transaction pool.
-    async fn txpool_status(&self) -> eyre::Result<TxpoolStatus> {
-        self.txpool_status().await
-    }
-
-    /// Get the contents of the transaction pool.
-    async fn txpool_inspect(&self) -> eyre::Result<TxpoolInspect> {
-        self.txpool_inspect().await
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alloy_consensus::Header as ConsensusHeader;
-    use alloy_primitives::B256;
-    use alloy_rpc_types_eth::{Block, Header};
-    use std::{collections::HashMap, sync::Arc};
+    use crate::errors::EngineApiRpcError;
+    use crate::sync_payload::test_utils::{
+        sample_transaction, self_consistent_block, self_consistent_header, v1_fields,
+        with_tampered_hash,
+    };
+    use alloy_eips::eip2718::Encodable2718;
+    use alloy_primitives::{address, bytes, TxKind, B256};
+    use arc_consensus_types::header::ArcHeaderFieldsV1;
+    use arc_consensus_types::rpc_header::ArcRpcBlock;
+    use arc_consensus_types::SystemTx;
+    use arc_shared::assertions::{assert_none, assert_ok, assert_some};
+    use rstest::rstest;
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
     use tempfile;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{UnixListener, UnixStream};
@@ -385,33 +452,67 @@ mod tests {
         assert_eq!(block_tag, BlockNumberOrTag::Number(block_number));
     }
 
+    /// A Legacy block whose reported hash matches its contents, which the rebuild requires.
     fn create_test_block(
         number: u64,
-        hash: &str,
         parent_hash: &str,
         timestamp: u64,
         gas_used: u64,
-    ) -> Block {
-        let inner = ConsensusHeader {
+    ) -> ArcRpcBlock {
+        self_consistent_block(
             number,
+            parent_hash.parse().expect("a valid parent hash"),
             timestamp,
-            parent_hash: parent_hash.parse::<B256>().unwrap(),
             gas_used,
-            ..Default::default()
-        };
-        let header = Header {
-            hash: hash.parse::<B256>().unwrap(),
-            inner,
-            ..Default::default()
-        };
-        Block {
-            header,
-            ..Default::default()
+            None,
+            vec![],
+        )
+    }
+
+    /// Successful `eth_getBlockByNumber` reply, or a JSON-RPC error for that block tag.
+    type MockBlockReply = Result<Option<serde_json::Value>, (i32, &'static str)>;
+
+    /// Per-tag reply list. Each request advances an index that sticks on the last reply.
+    struct MockTagReplies {
+        replies: Vec<MockBlockReply>,
+        next: AtomicUsize,
+    }
+
+    impl MockTagReplies {
+        fn new(replies: Vec<MockBlockReply>) -> Self {
+            Self {
+                replies,
+                next: AtomicUsize::new(0),
+            }
+        }
+
+        fn next_reply(&self) -> Option<&MockBlockReply> {
+            if self.replies.is_empty() {
+                return None;
+            }
+            let i = self.next.fetch_add(1, Ordering::Relaxed);
+            let idx = i.min(self.replies.len().saturating_sub(1));
+            Some(&self.replies[idx])
         }
     }
 
     async fn start_mock_ipc_server(
-        responses: HashMap<String, Option<Block>>,
+        responses: HashMap<String, Option<ArcRpcBlock>>,
+    ) -> eyre::Result<(String, MockServerHandle)> {
+        let replies = responses
+            .into_iter()
+            .map(|(k, v)| {
+                (
+                    k,
+                    vec![Ok(v.map(|block| serde_json::to_value(block).unwrap()))],
+                )
+            })
+            .collect();
+        start_mock_ipc_server_replies(replies).await
+    }
+
+    async fn start_mock_ipc_server_replies(
+        responses: HashMap<String, Vec<MockBlockReply>>,
     ) -> eyre::Result<(String, MockServerHandle)> {
         let temp_dir = tempfile::tempdir()?;
         let socket_path = temp_dir.path().join("mock_ipc.sock");
@@ -420,7 +521,12 @@ mod tests {
         let _ = std::fs::remove_file(&socket_path); // Just in case
 
         let listener = UnixListener::bind(&socket_path)?;
-        let responses = Arc::new(responses);
+        let responses = Arc::new(
+            responses
+                .into_iter()
+                .map(|(k, replies)| (k, MockTagReplies::new(replies)))
+                .collect::<HashMap<_, _>>(),
+        );
         let server_jh = tokio::spawn(async move {
             loop {
                 match listener.accept().await {
@@ -454,7 +560,7 @@ mod tests {
 
     async fn handle_ipc_connection(
         stream: UnixStream,
-        responses: Arc<HashMap<String, Option<Block>>>,
+        responses: Arc<HashMap<String, MockTagReplies>>,
     ) {
         // Big buffer not to complicate this test infra with framing
         let mut buffer = vec![0; 64 * 1024];
@@ -497,7 +603,7 @@ mod tests {
 
     fn handle_single_request(
         request: &serde_json::Value,
-        responses: &HashMap<String, Option<Block>>,
+        responses: &HashMap<String, MockTagReplies>,
     ) -> serde_json::Value {
         let Some(method) = request.get("method").and_then(|m| m.as_str()) else {
             return serde_json::json!({
@@ -534,32 +640,64 @@ mod tests {
                 "error": {"code": -32602, "message": "Invalid params"}
             });
         };
-        let Some(result) = responses.get(block_number) else {
-            // Block number not found in our test data - return null
-            return serde_json::json!({
+        // Honor `return_full_transaction_objects` the way a real node does: `false` returns the
+        // body as transaction hashes only. The sync rebuild path asks for `true`; if it ever
+        // flipped to `false`, the block would arrive hash-only, the rebuild would drop every
+        // transaction, and its `verify_hash` would fail the batch test.
+        let full = params
+            .get(1)
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        match responses
+            .get(block_number)
+            .and_then(MockTagReplies::next_reply)
+        {
+            None => {
+                // Block number not found in our test data - return null
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": request.get("id").unwrap_or(&serde_json::Value::Null),
+                    "result": null
+                })
+            }
+            Some(Err((code, message))) => serde_json::json!({
                 "jsonrpc": "2.0",
                 "id": request.get("id").unwrap_or(&serde_json::Value::Null),
-                "result": null
-            });
-        };
-        let result = result.to_owned();
-        serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": request.get("id").unwrap_or(&serde_json::Value::Null),
-            "result": result
+                "error": {"code": code, "message": message}
+            }),
+            Some(Ok(result)) => serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": request.get("id").unwrap_or(&serde_json::Value::Null),
+                "result": with_full_flag(result, full)
+            }),
+        }
+    }
+
+    /// Applies `return_full_transaction_objects` to a stored reply: `full` keeps the body as
+    /// transaction objects, otherwise it is reduced to hashes.
+    fn with_full_flag(block: &Option<serde_json::Value>, full: bool) -> Option<serde_json::Value> {
+        block.clone().map(|mut block| {
+            if !full {
+                if let Some(serde_json::Value::Array(transactions)) = block.get_mut("transactions")
+                {
+                    for transaction in transactions.iter_mut() {
+                        *transaction = transaction["hash"].clone();
+                    }
+                }
+            }
+            block
         })
     }
 
     #[tokio::test]
     async fn test_ethereum_ipc_get_genesis_block_success() {
-        let genesis_hash = "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
         let genesis_block = create_test_block(
             0,
-            genesis_hash,
             "0x0000000000000000000000000000000000000000000000000000000000000000",
             0,
             0,
         );
+        let genesis_hash = genesis_block.header.hash;
 
         let mut responses = HashMap::new();
         responses.insert("0x0".to_string(), Some(genesis_block));
@@ -568,7 +706,7 @@ mod tests {
         let ethereum_ipc = EthereumIPC::new(&socket_path).await.unwrap();
 
         let result = ethereum_ipc.get_genesis_block().await.unwrap();
-        assert_eq!(result.block_hash, genesis_hash.parse::<B256>().unwrap());
+        assert_eq!(result.block_hash, genesis_hash);
         assert_eq!(result.timestamp, 0);
     }
 
@@ -583,18 +721,68 @@ mod tests {
         assert!(err.to_string().contains("Genesis block not found"));
     }
 
+    /// A pruned EL answers this call with JSON-RPC code 4444, and genesis recovery
+    /// keys off that code. The recovery tests build the error type directly, which
+    /// skips the conversion from a wire response, so this pins that a real IPC reply
+    /// still arrives as an error the recovery path recognizes.
+    #[tokio::test]
+    async fn test_ethereum_ipc_get_genesis_block_pruned_history_is_recognized() {
+        let mut responses = HashMap::new();
+        responses.insert(
+            "0x0".to_string(),
+            vec![Err((4444, "pruned history unavailable"))],
+        );
+
+        let (socket_path, _handle) = start_mock_ipc_server_replies(responses).await.unwrap();
+        let ethereum_ipc = EthereumIPC::new(&socket_path).await.unwrap();
+
+        let err = ethereum_ipc.get_genesis_block().await.unwrap_err();
+
+        assert!(
+            EngineApiRpcError::report_is_pruned_history(&err),
+            "recovery would not fire for a real pruned-history reply: {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_get_block_by_number_retries_a_transient_error() {
+        let block = create_test_block(
+            1,
+            "0x0000000000000000000000000000000000000000000000000000000000000000",
+            1000,
+            0,
+        );
+
+        let mut responses = HashMap::new();
+        responses.insert(
+            "latest".to_string(),
+            vec![
+                Err((-32000, "temporarily unavailable")),
+                Ok(Some(serde_json::to_value(block).unwrap())),
+            ],
+        );
+
+        let (socket_path, _handle) = start_mock_ipc_server_replies(responses).await.unwrap();
+        let ethereum_ipc = EthereumIPC::new(&socket_path).await.unwrap();
+
+        let result = ethereum_ipc
+            .get_block_by_number(BlockNumberOrTag::Latest)
+            .await
+            .unwrap()
+            .expect("block after a transient error");
+        assert_eq!(result.block_number, 1);
+    }
+
     #[tokio::test]
     async fn test_ethereum_ipc_batch_payloads_success() {
         let block1 = create_test_block(
             1,
-            "0x1234567890123456789012345678901234567890123456789012345678901234",
             "0x0000000000000000000000000000000000000000000000000000000000000000",
             0x64,
             0,
         );
         let block2 = create_test_block(
             2,
-            "0x2345678901234567890123456789012345678901234567890123456789012345",
             "0x1234567890123456789012345678901234567890123456789012345678901234",
             0xc8,
             26000,
@@ -608,29 +796,65 @@ mod tests {
         let ethereum_ipc = EthereumIPC::new(&socket_path).await.unwrap();
 
         let block_numbers = vec![BlockNumberOrTag::Number(1), BlockNumberOrTag::Number(2)];
-        let result = ethereum_ipc
-            .get_execution_payloads(&block_numbers)
+        let result = assert_ok!(ethereum_ipc.get_execution_payloads(&block_numbers).await);
+
+        assert_eq!(result.len(), 2);
+        let payload1 = assert_some!(result[0].as_ref());
+        let payload2 = assert_some!(result[1].as_ref());
+
+        assert_eq!(payload1.execution_block_number(), 1);
+        assert_eq!(payload1.gas_used(), 0);
+        assert_eq!(payload2.execution_block_number(), 2);
+        assert_eq!(payload2.gas_used(), 26000);
+    }
+
+    #[tokio::test]
+    async fn test_ethereum_ipc_batch_payload_preserves_system_transaction_bytes() {
+        let transaction = SystemTx {
+            chain_id: 1337,
+            nonce: 9,
+            gas_limit: 10_000_000,
+            from: address!("fffffffffffffffffffffffffffffffffffffffe"),
+            to: TxKind::Call(address!("0000000000000000000000000000000000000004")),
+            data: bytes!("616476616e63652065706f6368"),
+        };
+        let expected = transaction.encoded_2718();
+        // The rebuild re-derives the transactions root, so the header must commit to the body.
+        let header = self_consistent_header(
+            1,
+            B256::ZERO,
+            0x64,
+            0,
+            None,
+            std::slice::from_ref(&transaction),
+        );
+        let mut block = serde_json::to_value(ArcRpcBlock::<()>::empty(header)).unwrap();
+        let mut rpc_transaction = serde_json::to_value(transaction).unwrap();
+        rpc_transaction["type"] = serde_json::json!("0x77");
+        rpc_transaction["hash"] =
+            serde_json::json!(format!("{:#x}", alloy_primitives::keccak256(&expected)));
+        block["transactions"] = serde_json::json!([rpc_transaction]);
+
+        let mut responses = HashMap::new();
+        responses.insert("0x1".to_string(), vec![Ok(Some(block))]);
+
+        let (socket_path, _handle) = start_mock_ipc_server_replies(responses).await.unwrap();
+        let ethereum_ipc = EthereumIPC::new(&socket_path).await.unwrap();
+        let payloads = ethereum_ipc
+            .get_execution_payloads(&[BlockNumberOrTag::Number(1)])
             .await
             .unwrap();
 
-        assert_eq!(result.len(), 2);
-        assert!(result[0].is_some());
-        assert!(result[1].is_some());
-
-        let payload1 = result[0].as_ref().unwrap();
-        let payload2 = result[1].as_ref().unwrap();
-
-        assert_eq!(payload1.payload_inner.payload_inner.block_number, 1);
-        assert_eq!(payload1.payload_inner.payload_inner.gas_used, 0);
-        assert_eq!(payload2.payload_inner.payload_inner.block_number, 2);
-        assert_eq!(payload2.payload_inner.payload_inner.gas_used, 26000);
+        assert_eq!(
+            payloads[0].as_ref().unwrap().transactions()[0].as_ref(),
+            expected
+        );
     }
 
     #[tokio::test]
     async fn test_ethereum_ipc_batch_payloads_partial_failure() {
         let block1 = create_test_block(
             1,
-            "0x1234567890123456789012345678901234567890123456789012345678901234",
             "0x0000000000000000000000000000000000000000000000000000000000000000",
             0x64,
             33344,
@@ -644,18 +868,14 @@ mod tests {
         let ethereum_ipc = EthereumIPC::new(&socket_path).await.unwrap();
 
         let block_numbers = vec![BlockNumberOrTag::Number(1), BlockNumberOrTag::Number(0x999)];
-        let result = ethereum_ipc
-            .get_execution_payloads(&block_numbers)
-            .await
-            .unwrap();
+        let result = assert_ok!(ethereum_ipc.get_execution_payloads(&block_numbers).await);
 
         assert_eq!(result.len(), 2);
-        assert!(result[0].is_some());
-        assert!(result[1].is_none());
+        assert_none!(result[1].as_ref());
 
-        let payload = result[0].as_ref().unwrap();
-        assert_eq!(payload.payload_inner.payload_inner.block_number, 1);
-        assert_eq!(payload.payload_inner.payload_inner.gas_used, 33344);
+        let payload = assert_some!(result[0].as_ref());
+        assert_eq!(payload.execution_block_number(), 1);
+        assert_eq!(payload.gas_used(), 33344);
     }
 
     #[tokio::test]
@@ -700,7 +920,6 @@ mod tests {
     async fn test_ethereum_ipc_batch_payloads_single_block() {
         let block1 = create_test_block(
             1,
-            "0x1234567890123456789012345678901234567890123456789012345678901234",
             "0x0000000000000000000000000000000000000000000000000000000000000000",
             0x64,
             12345,
@@ -713,24 +932,18 @@ mod tests {
         let ethereum_ipc = EthereumIPC::new(&socket_path).await.unwrap();
 
         let block_numbers = vec![BlockNumberOrTag::Number(1)];
-        let result = ethereum_ipc
-            .get_execution_payloads(&block_numbers)
-            .await
-            .unwrap();
+        let result = assert_ok!(ethereum_ipc.get_execution_payloads(&block_numbers).await);
 
         assert_eq!(result.len(), 1);
-        assert!(result[0].is_some());
-
-        let payload = result[0].as_ref().unwrap();
-        assert_eq!(payload.payload_inner.payload_inner.block_number, 1);
-        assert_eq!(payload.payload_inner.payload_inner.gas_used, 12345);
+        let payload = assert_some!(result[0].as_ref());
+        assert_eq!(payload.execution_block_number(), 1);
+        assert_eq!(payload.gas_used(), 12345);
     }
 
     #[tokio::test]
     async fn test_ethereum_ipc_batch_payloads_response_length_validation() {
         let block1 = create_test_block(
             1,
-            "0x1234567890123456789012345678901234567890123456789012345678901234",
             "0x0000000000000000000000000000000000000000000000000000000000000000",
             0x64,
             12345,
@@ -777,7 +990,6 @@ mod tests {
         // Block 0x1: Success
         let block1 = create_test_block(
             1,
-            "0x1111111111111111111111111111111111111111111111111111111111111111",
             "0x0000000000000000000000000000000000000000000000000000000000000000",
             0x64,
             12345,
@@ -789,7 +1001,6 @@ mod tests {
         // Block 0x3: Success
         let block3 = create_test_block(
             3,
-            "0x3333333333333333333333333333333333333333333333333333333333333333",
             "0x2222222222222222222222222222222222222222222222222222222222222222",
             0xc8,
             26000,
@@ -808,45 +1019,99 @@ mod tests {
             BlockNumberOrTag::Number(3),
             BlockNumberOrTag::Number(4),
         ];
-        let result = ethereum_ipc.get_execution_payloads(&block_numbers).await;
-
-        assert!(
-            result.is_ok(),
-            "The batch should succeed even though some requests failed"
+        let payloads = assert_ok!(
+            ethereum_ipc.get_execution_payloads(&block_numbers).await,
+            "the batch should succeed even though some requests failed"
         );
-        let payloads = result.unwrap();
         assert_eq!(payloads.len(), 4);
 
-        assert!(payloads[0].is_some(), "Block 1 should succeed");
         assert_eq!(
-            payloads[0]
-                .as_ref()
-                .unwrap()
-                .payload_inner
-                .payload_inner
-                .block_number,
+            assert_some!(payloads[0].as_ref(), "block 1 should succeed").execution_block_number(),
             1
         );
-
-        assert!(
-            payloads[1].is_none(),
-            "Block 2 should be None (request failed/no response)"
+        assert_none!(
+            payloads[1].as_ref(),
+            "block 2 request failed with no response"
         );
-
-        assert!(payloads[2].is_some(), "Block 3 should succeed");
         assert_eq!(
-            payloads[2]
-                .as_ref()
-                .unwrap()
-                .payload_inner
-                .payload_inner
-                .block_number,
+            assert_some!(payloads[2].as_ref(), "block 3 should succeed").execution_block_number(),
             3
         );
+        assert_none!(payloads[3].as_ref(), "block 4 was not found");
+    }
 
-        assert!(
-            payloads[3].is_none(),
-            "Block 4 should be None (block not found)"
+    #[rstest]
+    #[case::v1(Some(v1_fields()))]
+    #[case::legacy(None)]
+    #[tokio::test]
+    async fn batch_rebuilds_the_variant_each_response_carried(
+        #[case] fields: Option<ArcHeaderFieldsV1>,
+    ) {
+        let block = self_consistent_block(
+            1,
+            B256::ZERO,
+            0x64,
+            12345,
+            fields,
+            vec![sample_transaction()],
+        );
+        let block_hash = block.header.hash;
+        let responses = HashMap::from([("0x1".to_string(), Some(block))]);
+
+        let (socket_path, _handle) = start_mock_ipc_server(responses).await.unwrap();
+        let ethereum_ipc = EthereumIPC::new(&socket_path).await.unwrap();
+
+        let result = assert_ok!(
+            ethereum_ipc
+                .get_execution_payloads(&[BlockNumberOrTag::Number(1)])
+                .await
+        );
+
+        let payload = assert_some!(result[0].as_ref());
+        assert_eq!(payload.fields(), fields);
+        assert_eq!(payload.block_hash(), block_hash);
+    }
+
+    #[tokio::test]
+    async fn batch_drops_only_the_entry_that_fails_verification() {
+        let responses = HashMap::from([
+            (
+                "0x1".to_string(),
+                Some(with_tampered_hash(self_consistent_block(
+                    1,
+                    B256::ZERO,
+                    0x64,
+                    12345,
+                    None,
+                    vec![],
+                ))),
+            ),
+            (
+                "0x2".to_string(),
+                Some(self_consistent_block(
+                    2,
+                    B256::repeat_byte(0x11),
+                    0xc8,
+                    26000,
+                    None,
+                    vec![],
+                )),
+            ),
+        ]);
+
+        let (socket_path, _handle) = start_mock_ipc_server(responses).await.unwrap();
+        let ethereum_ipc = EthereumIPC::new(&socket_path).await.unwrap();
+
+        let block_numbers = vec![BlockNumberOrTag::Number(1), BlockNumberOrTag::Number(2)];
+        let result = assert_ok!(ethereum_ipc.get_execution_payloads(&block_numbers).await);
+
+        assert_none!(
+            result[0].as_ref(),
+            "block 1 reports a hash that is not its own"
+        );
+        assert_eq!(
+            assert_some!(result[1].as_ref(), "block 2 is untouched by block 1").gas_used(),
+            26000
         );
     }
 }

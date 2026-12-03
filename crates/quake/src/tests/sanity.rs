@@ -121,6 +121,11 @@ pub(crate) fn build_spammer_config(
         erc20_fn_weights: None,
         state_out: None,
         state_in: None,
+        mnemonic: spammer::TEST_MNEMONIC.to_string(),
+        derivation_path: spammer::DEFAULT_DERIVATION_PATH.to_string(),
+        chain_id: None,
+        max_fee_per_gas: spammer::MAX_FEE_PER_GAS,
+        max_priority_fee_per_gas: spammer::MAX_PRIORITY_FEE_PER_GAS,
     };
     let config = args.to_config(false, false);
     config.validate()?;
@@ -149,8 +154,18 @@ pub(crate) fn build_remote_load_args(
 
 /// Format a single node's health delta as a one-liner.
 fn format_health_line(d: &arc_checks::NodeHealthDelta) -> String {
+    if d.counters_reset() {
+        return format!(
+            "  ✗ {}: counters reset: node restarted during the window",
+            d.name
+        );
+    }
+
     let rounds_gt0 = d.delta_round_1 + d.delta_round_gt1;
-    let has_issues = rounds_gt0 > 0 || d.delta_height_restarts > 0 || d.delta_sync_fell_behind > 0;
+    let has_issues = d.delta_decisions < 0
+        || rounds_gt0 > 0
+        || d.finalization_rejected
+        || d.delta_sync_fell_behind > 0;
     let marker = if has_issues { "✗" } else { "✓" };
 
     let round_info = if rounds_gt0 > 0 {
@@ -158,10 +173,10 @@ fn format_health_line(d: &arc_checks::NodeHealthDelta) -> String {
     } else {
         "all round 0".to_string()
     };
-    let restart_info = if d.delta_height_restarts > 0 {
-        format!("restarts: {}", d.delta_height_restarts)
+    let rejection_info = if d.finalization_rejected {
+        "halted on a rejected block".to_string()
     } else {
-        "no restarts".to_string()
+        "no rejected finalization".to_string()
     };
     let sync_info = if d.delta_sync_fell_behind > 0 {
         format!("sync behind: {}", d.delta_sync_fell_behind)
@@ -170,7 +185,7 @@ fn format_health_line(d: &arc_checks::NodeHealthDelta) -> String {
     };
 
     format!(
-        "  {marker} {}: {} decisions, {round_info}, {restart_info}, {sync_info}",
+        "  {marker} {}: {} decisions, {round_info}, {rejection_info}, {sync_info}",
         d.name, d.delta_decisions
     )
 }
@@ -207,7 +222,10 @@ fn print_section_summary(label: &str, checks: &[CheckResult]) {
 /// scrape 2 → health delta + perf delta → mesh → grouped summary.
 ///
 /// Works on both local and remote testnets.
-#[quake_test(group = "validation", name = "basic")]
+///
+/// Default-excluded: generates load that leaves pending txs and elevated metrics
+/// behind for later tests.
+#[quake_test(group = "validation", name = "basic", default_exclude = true)]
 fn basic_test<'a>(
     testnet: &'a Testnet,
     _factory: &'a RpcClientFactory,
@@ -284,12 +302,13 @@ fn basic_test<'a>(
 
         // ── Health baseline (silent scrape) ────────────────────────
         let metrics_urls = testnet.nodes_metadata.all_consensus_metrics_urls();
-        let raw_before = arc_checks::fetch_all_metrics(&metrics_urls).await;
-        let mut health_before = arc_checks::parse_all_health_metrics(&raw_before);
-
-        if health_before.is_empty() {
-            bail!("No health metrics collected from any node (scrape 1)");
+        let raw_before = arc_checks::fetch_all_text(&metrics_urls).await;
+        if let Some(err) =
+            arc_checks::incomplete_health_scrape_error(&raw_before, metrics_urls.len())
+        {
+            bail!("{err}");
         }
+        let mut health_before = arc_checks::parse_all_health_metrics(&raw_before);
         crate::util::assign_node_groups(
             health_before
                 .iter_mut()
@@ -315,12 +334,13 @@ fn basic_test<'a>(
         }
 
         // ── Health ─────────────────────────────────────────────────
-        let raw_after = arc_checks::fetch_all_metrics(&metrics_urls).await;
-        let mut health_after = arc_checks::parse_all_health_metrics(&raw_after);
-
-        if health_after.is_empty() {
-            bail!("No health metrics collected from any node (scrape 2)");
+        let raw_after = arc_checks::fetch_all_text(&metrics_urls).await;
+        if let Some(err) =
+            arc_checks::incomplete_health_scrape_error(&raw_after, metrics_urls.len())
+        {
+            bail!("{err}");
         }
+        let mut health_after = arc_checks::parse_all_health_metrics(&raw_after);
         crate::util::assign_node_groups(
             health_after
                 .iter_mut()
@@ -329,6 +349,13 @@ fn basic_test<'a>(
         );
 
         let deltas = arc_checks::compute_health_deltas(&health_before, &health_after);
+        if deltas.len() != metrics_urls.len() {
+            bail!(
+                "health deltas cover {}/{} consensus nodes (unpaired scrapes)",
+                deltas.len(),
+                metrics_urls.len()
+            );
+        }
         let health_report = arc_checks::check_health_deltas(&deltas);
 
         println!("\n── Health check ─────────────────────────────────────");

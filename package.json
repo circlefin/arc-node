@@ -12,24 +12,32 @@
   "license": "ISC",
   "description": "",
   "overrides": {
-    "axios": "1.16.0",
+    "adm-zip": "0.6.1",
+    "axios": "1.20.0",
     "bn.js@<4.12.3": "4.12.3",
     "cookie": "0.7.0",
     "flatted": "3.4.2",
-    "immutable": "4.3.8",
+    "immutable": "4.3.9",
     "lodash": "4.18.1",
     "minimatch@3": {
-      "brace-expansion": "1.1.13"
+      "brace-expansion": "1.1.21"
     },
     "minimatch@5": {
-      "brace-expansion": "2.0.3"
+      "brace-expansion": "2.1.7"
     },
     "minimatch@9": {
-      "brace-expansion": "2.0.3"
+      "brace-expansion": "2.1.7"
     },
-    "serialize-javascript": "7.0.5",
-    "tmp": "0.2.5",
-    "undici": "6.24.1"
+    "mocha@11": {
+      "diff": "8.0.4"
+    },
+    "sc-istanbul": {
+      "argparse": "2.0.1"
+    },
+    "serialize-javascript": "7.1.3",
+    "tmp": "0.2.7",
+    "undici": "6.29.1",
+    "uuid": "11.1.1"
   },
   "devDependencies": {
     "@eslint/js": "^9.32.0",

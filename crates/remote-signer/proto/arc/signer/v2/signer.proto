@@ -1,0 +1,92 @@
+// Copyright 2026 Circle Internet Group, Inc. All rights reserved.
+//
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+// Client-side copy of `proto/arc/signer/v2/signer.proto` from
+// the nitro-enclave-signer repository, at commit 66eecd6. Re-syncing should be a diff
+// whose only hits are the two deviations below.
+//
+// Two deliberate deviations from the pinned file:
+//   - `option go_package`, since this repo generates Rust, not Go.
+//   - the `buf.validate` import and its field/message options. Those are enforced
+//     by the signer, and stripping them changes no wire bytes.
+
+syntax = "proto3";
+
+package arc.signer.v2;
+
+service SignerService {
+  rpc PublicKey(PublicKeyRequest) returns (PublicKeyResponse) {}
+  // The service returns INVALID_ARGUMENT with "invalid watermark candidate".
+  // The service returns FAILED_PRECONDITION with "watermark violation".
+  // The service returns OUT_OF_RANGE with "watermark stale".
+  // The service returns ABORTED with "other node signed".
+  // The service returns INTERNAL with
+  // "watermark result indeterminate; retry the exact same request".
+  // The service returns INTERNAL with
+  // "watermark state corrupt; operator action required".
+  // The service returns INTERNAL with "watermark repository failure".
+  // The service does not send the request to the enclave after a repository
+  // failure. Version 2 does not call version 1 after a failure.
+  rpc Sign(SignRequest) returns (SignResponse) {}
+}
+
+message PublicKeyRequest {}
+
+message PublicKeyResponse {
+  bytes public_key = 1;
+  // attestation_document binds public_key to the Nitro enclave. It is empty
+  // when Nitro mode is disabled.
+  bytes attestation_document = 2;
+}
+
+enum MessageKind {
+  MESSAGE_KIND_UNSPECIFIED = 0;
+  // Prevote namespace.
+  MESSAGE_KIND_PREVOTE = 1;
+  // Precommit namespace.
+  MESSAGE_KIND_PRECOMMIT = 2;
+  // Proposal namespace.
+  MESSAGE_KIND_PROPOSAL = 3;
+  // Proposal-parts namespace.
+  MESSAGE_KIND_PROPOSAL_PARTS = 4;
+  // Outside the watermark; height and round must be absent.
+  MESSAGE_KIND_VALIDATOR_PROOF = 5;
+  // Telemetry does not use a watermark. Height and round must be absent.
+  // The message must have 49 bytes. The first 17 bytes must contain
+  // `arc/telemetry/v1\0`. The last 32 bytes must contain the digest.
+  MESSAGE_KIND_TELEMETRY = 6;
+}
+
+message SigningMetadata {
+  MessageKind kind = 1;
+  // `optional` is required: proto3 explicit presence is how the signer
+  // distinguishes an absent round from a valid round 0. Round 0 is the first
+  // round of every height, so dropping presence here would fail validation on
+  // the majority of requests.
+  optional uint64 height = 2;
+  optional uint64 round = 3;
+}
+
+message SignRequest {
+  bytes message = 1;
+  SigningMetadata metadata = 2;
+  // Keep these constraints in sync with replica.NewID.
+  string replica_name = 3;
+}
+
+message SignResponse {
+  bytes signature = 1;
+}

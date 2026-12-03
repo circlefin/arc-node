@@ -29,26 +29,40 @@ static ALLOC: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 #[unsafe(export_name = "malloc_conf")]
 pub static malloc_conf: &[u8] = b"prof:true,prof_active:false,lg_prof_sample:19\0";
 
+use arc_evm::evm::MAX_TRACE_BYTES_DEFAULT;
 use arc_evm_node::node::{ArcNode, ArcRpcConfig};
-use arc_evm_node::ARC_RPC_MAX_BATCH_ENTRIES_DEFAULT;
+use std::num::NonZeroUsize;
+
+use arc_evm_node::{
+    ArcRpcLimits, CallManyLimits, ARC_RPC_MAX_BATCH_ENTRIES_DEFAULT,
+    ARC_RPC_MAX_CALL_MANY_CALLS_DEFAULT, ARC_RPC_MAX_CALL_MANY_STATE_OVERRIDES_DEFAULT,
+};
 use arc_execution_config::addresses_denylist::{
     AddressesDenylistConfig, DEFAULT_DENYLIST_ERC7201_BASE_SLOT,
 };
 use arc_execution_config::chainspec::{ArcChainSpec, ArcChainSpecParser};
 use arc_execution_config::defaults;
 use arc_execution_config::follow;
+use arc_execution_validation::{
+    probe_denylist_availability, DenylistAvailability, DenylistStorageReader,
+};
 use arc_node_execution::patch_node_command_defaults;
-use clap::{Args, CommandFactory, FromArgMatches, Parser};
+use clap::{Args, Command, CommandFactory, FromArgMatches, Parser};
 use directories::BaseDirs;
 use reth_chainspec::EthChainSpec;
+use reth_cli_runner::{CliRunner, CliRunnerConfig};
 use reth_ethereum::cli::interface::{Cli as RethCli, Commands};
 use reth_ethereum::cli::parse_duration_from_secs_or_ms;
+use reth_ethereum::provider::{StateProvider, StateProviderFactory};
 use reth_node_core::version::default_extra_data_bytes;
 use reth_rpc_builder::config::RethRpcServerConfig;
 use reth_rpc_server_types::{RethRpcModule, RpcModuleSelection};
+use reth_tasks::{RayonConfig, RuntimeBuildError, RuntimeConfig};
+use std::time::Duration;
 use tracing::info;
 
 use std::collections::HashSet;
+use std::path::Path;
 use std::sync::Arc;
 
 use reth_node_core::args::DefaultPruningValues;
@@ -61,7 +75,6 @@ use arc_node_execution::ArcEvmFactory;
 use reth_db::DatabaseEnv;
 use reth_node_builder::NodeBuilder;
 use reth_node_builder::WithLaunchContext;
-use reth_node_ethereum::EthEvmConfig;
 
 /// Arc Network node CLI with custom version handling
 #[derive(Debug, Parser)]
@@ -99,16 +112,26 @@ impl ArcCli {
                      pass --arc.expose-pending-txs to opt out of hiding or set --rpc.pending-block=none",
                 );
             }
+
+            // An IPC server replaces any socket at its path, so a shared path would take over
+            // the public or Engine API socket.
+            if let Some(consensus_ipcpath) = node_cmd.ext.consensus_ipcpath.as_deref() {
+                let consensus_ipcpath = Path::new(consensus_ipcpath);
+                if consensus_ipcpath == Path::new(&node_cmd.rpc.ipcpath) {
+                    return Err("--consensus-ipcpath must differ from --ipcpath");
+                }
+                if consensus_ipcpath == Path::new(&node_cmd.rpc.auth_ipc_path) {
+                    return Err("--consensus-ipcpath must differ from --auth-ipc.path");
+                }
+            }
         }
         Ok(())
     }
 }
 
 fn arc_components(spec: Arc<ArcChainSpec>) -> (ArcEvmConfig, Arc<ArcConsensus<ArcChainSpec>>) {
-    let eth_evm =
-        EthEvmConfig::new_with_evm_factory(spec.clone(), ArcEvmFactory::new(spec.clone()));
-    let evm = ArcEvmConfig::new(eth_evm);
-    let consensus = Arc::new(ArcConsensus::new(spec.clone()));
+    let evm = ArcEvmConfig::new(spec.clone(), ArcEvmFactory::new(spec.clone()));
+    let consensus = Arc::new(ArcConsensus::new(spec));
 
     (evm, consensus)
 }
@@ -210,11 +233,58 @@ struct ArcExtraCli {
     #[arg(
         long = "arc.rpc.max-batch-entries",
         default_value_t = ARC_RPC_MAX_BATCH_ENTRIES_DEFAULT,
-        value_parser = parse_max_batch_entries,
+        value_parser = parse_positive_count,
         value_name = "COUNT",
         help_heading = "Arc RPC limits"
     )]
-    arc_rpc_max_batch_entries: usize,
+    arc_rpc_max_batch_entries: NonZeroUsize,
+
+    /// Maximum number of `eth_callMany` calls permitted in one JSON-RPC request.
+    ///
+    /// The budget covers every bundle and, in a JSON-RPC batch, every entry, so
+    /// batching cannot multiply it. Every `eth_callMany` costs at least one, because
+    /// it opens a database read transaction even when it executes nothing. A request
+    /// above the budget is rejected before any call executes, and a batch is
+    /// rejected as a whole. Must be >= 1.
+    #[arg(
+        long = "arc.rpc.max-call-many-calls",
+        default_value_t = ARC_RPC_MAX_CALL_MANY_CALLS_DEFAULT,
+        value_parser = parse_positive_count,
+        value_name = "COUNT",
+        help_heading = "Arc RPC limits"
+    )]
+    arc_rpc_max_call_many_calls: NonZeroUsize,
+
+    /// Maximum number of accounts a single `eth_callMany` request may override.
+    ///
+    /// Applying an override reads each account from state — the same cold read that
+    /// makes the calls expensive on an archive node. Unlike the call budget this
+    /// applies to each `eth_callMany` separately, not to a batch total. A request
+    /// above the limit is rejected before any call executes. Must be >= 1.
+    #[arg(
+        long = "arc.rpc.max-call-many-state-overrides",
+        default_value_t = ARC_RPC_MAX_CALL_MANY_STATE_OVERRIDES_DEFAULT,
+        value_parser = parse_positive_count,
+        value_name = "COUNT",
+        help_heading = "Arc RPC limits"
+    )]
+    arc_rpc_max_call_many_state_overrides: NonZeroUsize,
+
+    /// Maximum calldata bytes an RPC tracer may record while tracing one transaction.
+    ///
+    /// Tracers copy the calldata of every call a transaction makes, including internal
+    /// calls, so this bounds their memory per transaction. Covers every RPC that executes
+    /// with an inspector (`debug_trace*`, `trace_*`, `ots_*`, `eth_createAccessList`).
+    /// A transaction past the limit fails with an error instead of returning a partial
+    /// trace. Block execution is unaffected. Must be >= 1.
+    #[arg(
+        long = "arc.rpc.max-trace-bytes",
+        default_value_t = MAX_TRACE_BYTES_DEFAULT,
+        value_parser = parse_positive_count,
+        value_name = "BYTES",
+        help_heading = "Arc RPC limits"
+    )]
+    arc_rpc_max_trace_bytes: NonZeroUsize,
 
     /// Maximum duration for the custom payload builder's transaction selection loop, in milliseconds.
     ///
@@ -249,11 +319,22 @@ struct ArcExtraCli {
     )]
     arc_denylist_addresses_exclusions: Vec<String>,
 
+    /// Refuse to start when the denylist contract is unavailable — not deployed at the configured
+    /// address, or its storage cannot be read. Off by default, where an unavailable denylist only
+    /// warns. An empty but reachable denylist is a normal state and never blocks startup.
+    #[arg(
+        long = "arc.denylist.strict",
+        default_value_t = false,
+        help_heading = "Arc denylist"
+    )]
+    arc_denylist_strict: bool,
+
     /// Expose pending-tx RPCs on externally-reachable sockets.
     ///
     /// Off by default: the middleware blocks `eth_subscribe("newPendingTransactions")`,
-    /// `eth_newPendingTransactionFilter`, and returns null for
-    /// `eth_getBlockByNumber("pending")` and `eth_getTransactionBySenderAndNonce`.
+    /// `eth_newPendingTransactionFilter`, `eth_pendingTransactions`, and returns null for
+    /// `eth_getBlockByNumber("pending")`. `eth_getTransactionBySenderAndNonce`
+    /// still answers mined transactions; pool-sourced results are removed.
     /// Set this flag on trusted / internal nodes where exposing pending-tx state
     /// is desired (e.g. debugging).
     #[arg(
@@ -323,6 +404,22 @@ struct ArcExtraCli {
     )]
     arc_tx_relays_timeout: std::time::Duration,
 
+    /// IPC path of a second RPC server reserved for `arc-node-consensus`.
+    ///
+    /// The server runs its own `eth` API instance, with its own blocking-IO permits and
+    /// state cache sized by `--rpc.max-blocking-io-requests` and `--rpc-cache.*`, so calls on
+    /// the other transports cannot use up its permits. It serves only `eth_chainId`,
+    /// `eth_getBlockByNumber`, and `eth_call`. Point the consensus `--eth-socket` at this path.
+    /// Must differ from `--ipcpath` and `--auth-ipc.path`.
+    /// Unset by default, in which case consensus uses `--ipcpath`.
+    #[arg(
+        long = "consensus-ipcpath",
+        value_name = "PATH",
+        value_parser = clap::builder::NonEmptyStringValueParser::new(),
+        help_heading = "RPC"
+    )]
+    consensus_ipcpath: Option<String>,
+
     /// Interval in seconds between transaction rebroadcast rounds.
     ///
     /// Pending transactions are periodically re-announced to all peers to recover
@@ -390,6 +487,56 @@ fn build_addresses_denylist_config(
     ))
 }
 
+/// Emits the startup denylist diagnostic and returns the probe outcome.
+///
+/// The denylist is always enabled; this logs the contract address, storage slot and an
+/// `ok`/`failed` summary at INFO so an honest operator can confirm the wiring from logs. A failed
+/// diagnosis is additionally surfaced as a WARN so it stands out.
+fn report_denylist_status<P: DenylistStorageReader + ?Sized>(
+    provider: &P,
+    config: &AddressesDenylistConfig,
+) -> DenylistAvailability {
+    let probe = probe_denylist_availability(provider, config);
+    info!(
+        enabled = true,
+        contract_address = %config.contract_address(),
+        storage_slot = %config.storage_slot(),
+        diagnosis = probe.availability.diagnosis(),
+        "Arc denylist status"
+    );
+    if !probe.availability.is_available() {
+        match &probe.error {
+            Some(err) => tracing::warn!(
+                contract_address = %config.contract_address(),
+                reason = probe.availability.reason(),
+                %err,
+                "Arc denylist is not available"
+            ),
+            None => tracing::warn!(
+                contract_address = %config.contract_address(),
+                reason = probe.availability.reason(),
+                "Arc denylist is not available"
+            ),
+        }
+    }
+    probe.availability
+}
+
+/// Maps a startup probe outcome and the `--arc.denylist.strict` flag to a startup result.
+///
+/// In strict mode an unavailable denylist aborts startup; otherwise it is a non-fatal warning
+/// (already emitted by [`report_denylist_status`]). An empty but reachable denylist is available
+/// and never fails.
+fn enforce_denylist_strict(availability: DenylistAvailability, strict: bool) -> eyre::Result<()> {
+    if strict && !availability.is_available() {
+        eyre::bail!(
+            "Arc denylist is unavailable ({}); refusing to start because --arc.denylist.strict is set",
+            availability.reason()
+        );
+    }
+    Ok(())
+}
+
 /// Validates `--arc.tx.relays` and returns the upstream URLs in priority order.
 ///
 /// An empty list disables relaying. A non-empty list must contain only valid
@@ -449,63 +596,94 @@ fn compute_filter_pending_txs(ext: &ArcExtraCli) -> bool {
     ext.public_api || !ext.arc_expose_pending_txs
 }
 
-/// Parses `--arc.rpc.max-batch-entries`, rejecting `0` so the cap is never silently disabled.
-fn parse_max_batch_entries(s: &str) -> Result<usize, String> {
+/// Parses an RPC count limit, rejecting `0` so the cap is never silently disabled.
+fn parse_positive_count(s: &str) -> Result<NonZeroUsize, String> {
     let n: usize = s.parse().map_err(|_| format!("invalid number: {s}"))?;
-    if n == 0 {
-        return Err("must be >= 1".to_string());
-    }
-    Ok(n)
+    NonZeroUsize::new(n).ok_or_else(|| "must be >= 1".to_string())
 }
 
-/// Number of bodies, receipts, etc. to retain after pruning.
-/// See init_arc_pruning for more details.
-const PRESETS_PRUNE_DISTANCE: u64 = 237_600;
+/// Distance retained by every `--full` node, roughly 33 hours at 0.5 s/block.
+const PRESETS_PRUNE_FULL_DISTANCE: u64 = 237_600;
+/// Distance retained by every `--minimal` node, roughly 1.4 hours at 0.5 s/block.
+/// Bodies have a floor of 64 but use this distance to match `download --minimal`.
+/// When upgrading Reth, check that its minimal download still selects this
+/// distance for transactions and changesets (as of Reth v2.3.0).
+const PRESETS_PRUNE_MINIMAL_DISTANCE: u64 = 10_064;
+/// Minimal receipts distance, matching reth's `MINIMUM_DISTANCE` floor.
+const PRESETS_PRUNE_MINIMAL_RECEIPTS_DISTANCE: u64 = 64;
+/// Arc's minimal transaction lookup distance.
+const PRESETS_PRUNE_MINIMAL_TX_LOOKUP_DISTANCE: u64 = 64;
 const FLAG_FULL: &str = "--full";
 const FLAG_MINIMAL: &str = "--minimal";
 const FLAG_BLOCK_INTERVAL: &str = "--prune.block-interval=128";
 const FLAG_DATADIR: &str = "--datadir";
 
+/// Returns the top-level subcommand name in `args`, or `None` when argv carries no
+/// subcommand or does not parse.
+///
+/// Delegates to clap rather than scanning argv so that a global flag's value
+/// (e.g. `--log.file.directory /x node`) is never mistaken for the subcommand.
+fn detect_subcommand(cmd: &Command, args: &[std::ffi::OsString]) -> Option<String> {
+    cmd.clone()
+        .try_get_matches_from(args)
+        .ok()
+        .and_then(|m| m.subcommand_name().map(str::to_owned))
+}
+
+/// Produces Arc's pruning defaults for reth's `--full` and `--minimal` presets,
+/// which are read through `DefaultPruningValues::get_global()`.
+/// The caller must register them before clap parses either preset flag.
+fn arc_pruning_defaults() -> DefaultPruningValues {
+    DefaultPruningValues::default()
+        .with_full_prune_modes(PruneModes {
+            sender_recovery: Some(PruneMode::Full),
+            transaction_lookup: Some(PruneMode::Distance(PRESETS_PRUNE_FULL_DISTANCE)),
+            receipts: Some(PruneMode::Distance(PRESETS_PRUNE_FULL_DISTANCE)),
+            account_history: Some(PruneMode::Distance(PRESETS_PRUNE_FULL_DISTANCE)),
+            storage_history: Some(PruneMode::Distance(PRESETS_PRUNE_FULL_DISTANCE)),
+            bodies_history: Some(PruneMode::Distance(PRESETS_PRUNE_FULL_DISTANCE)),
+            receipts_log_filter: Default::default(),
+        })
+        .with_full_bodies_history_use_pre_merge(false)
+        .with_minimal_prune_modes(PruneModes {
+            sender_recovery: Some(PruneMode::Full),
+            transaction_lookup: Some(PruneMode::Distance(
+                PRESETS_PRUNE_MINIMAL_TX_LOOKUP_DISTANCE,
+            )),
+            receipts: Some(PruneMode::Distance(PRESETS_PRUNE_MINIMAL_RECEIPTS_DISTANCE)),
+            account_history: Some(PruneMode::Distance(PRESETS_PRUNE_MINIMAL_DISTANCE)),
+            storage_history: Some(PruneMode::Distance(PRESETS_PRUNE_MINIMAL_DISTANCE)),
+            bodies_history: Some(PruneMode::Distance(PRESETS_PRUNE_MINIMAL_DISTANCE)),
+            receipts_log_filter: Default::default(),
+        })
+}
+
 /// Registers Arc-specific `DefaultPruningValues` with Reth's global static, then injects
 /// Arc defaults into argv:
 /// - `--prune.block-interval=128` whenever `--full` or `--minimal` is present
 /// - `--datadir=~/.arc/execution` unless the user already supplied `--datadir`
-fn init_arc_pruning<I, S>(argv: I) -> Vec<std::ffi::OsString>
+///
+/// `cmd` is the same clap command used for the real parse, inspected only to resolve
+/// the subcommand both injections key off.
+fn init_arc_pruning<I, S>(cmd: &Command, argv: I) -> Vec<std::ffi::OsString>
 where
     I: IntoIterator<Item = S>,
     S: Into<std::ffi::OsString>,
 {
     // Register Arc-specific pruning defaults. This must happen before clap parses --full /
     // --minimal, so that DefaultPruningValues::get_global() returns our values.
-    let _ = DefaultPruningValues::default()
-        .with_full_prune_modes(PruneModes {
-            sender_recovery: Some(PruneMode::Full),
-            transaction_lookup: Some(PruneMode::Distance(PRESETS_PRUNE_DISTANCE)),
-            receipts: Some(PruneMode::Distance(PRESETS_PRUNE_DISTANCE)),
-            account_history: Some(PruneMode::Distance(PRESETS_PRUNE_DISTANCE)),
-            storage_history: Some(PruneMode::Distance(PRESETS_PRUNE_DISTANCE)),
-            bodies_history: Some(PruneMode::Distance(PRESETS_PRUNE_DISTANCE)),
-            receipts_log_filter: Default::default(),
-        })
-        .with_full_bodies_history_use_pre_merge(false)
-        .with_minimal_prune_modes(PruneModes {
-            sender_recovery: Some(PruneMode::Full),
-            transaction_lookup: Some(PruneMode::Distance(64)), // Can be `Full`, but we use 64 here because our smoke tests rely on tx lookup
-            receipts: Some(PruneMode::Distance(64)),           // Min enforced by Reth
-            account_history: Some(PruneMode::Distance(10064)), // Min enforced by Reth
-            storage_history: Some(PruneMode::Distance(10064)), // Min enforced by Reth
-            bodies_history: Some(PruneMode::Distance(PRESETS_PRUNE_DISTANCE)),
-            receipts_log_filter: Default::default(),
-        })
-        .try_init();
+    let _ = arc_pruning_defaults().try_init();
 
     // Collect argv so we can inspect it before rewriting.
     let mut args: Vec<std::ffi::OsString> = argv.into_iter().map(Into::into).collect();
 
+    // Both injections below key off the same resolved subcommand, so they cannot drift.
+    let subcommand = detect_subcommand(cmd, &args);
+
     // Inject --prune.block-interval=128 for `node` when --full or --minimal is
     // present, unless already supplied. Other subcommands (e.g. `download`) reuse
     // --full/--minimal with a different meaning and reject --prune.block-interval.
-    let has_node_subcommand = args.get(1).and_then(|a| a.to_str()) == Some("node");
+    let has_node_subcommand = subcommand.as_deref() == Some("node");
     let has_preset = args
         .iter()
         .any(|a| matches!(a.to_str(), Some(FLAG_FULL) | Some(FLAG_MINIMAL)));
@@ -534,10 +712,9 @@ where
         "prune",
         "re-execute",
     ];
-    let has_datadir_subcommand = args.iter().any(|a| {
-        a.to_str()
-            .is_some_and(|s| SUBCOMMANDS_WITH_DATADIR.contains(&s))
-    });
+    let has_datadir_subcommand = subcommand
+        .as_deref()
+        .is_some_and(|s| SUBCOMMANDS_WITH_DATADIR.contains(&s));
     let has_explicit_datadir = args.iter().any(|a| {
         a.to_str()
             .is_some_and(|s| s == FLAG_DATADIR || s.starts_with("--datadir="))
@@ -555,26 +732,68 @@ where
     args
 }
 
+/// Upper bound on the engine flush at shutdown. With reth's 5s runtime teardown on top, the
+/// orchestrator must allow 25s before SIGKILL.
+const GRACEFUL_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Builds the CLI runner: reth's default runtime sizing plus Arc's shutdown budget.
+fn cli_runner(
+    command: &Commands<ArcChainSpecParser, ArcExtraCli>,
+) -> Result<CliRunner, RuntimeBuildError> {
+    // Mirrors the runtime config reth's `CliApp::run_with_components` derives when no runner is
+    // supplied; re-check it on every reth upgrade.
+    let runtime_config = match command {
+        Commands::Node(node_cmd) => {
+            let config = RuntimeConfig::default().with_rayon(RayonConfig {
+                reserved_cpu_cores: node_cmd.engine.reserved_cpu_cores,
+                proof_storage_worker_threads: node_cmd.engine.storage_worker_count,
+                proof_account_worker_threads: node_cmd.engine.account_worker_count,
+                prewarming_threads: node_cmd.engine.prewarming_threads,
+                ..Default::default()
+            });
+            match node_cmd.engine.cpu_cores {
+                Some(cpu_cores) => config.with_cpu_cores(cpu_cores),
+                None => config,
+            }
+        }
+        _ => RuntimeConfig::default(),
+    };
+    Ok(
+        CliRunner::try_with_runtime_config(runtime_config)?.with_config(
+            CliRunnerConfig::new().with_graceful_shutdown_timeout(GRACEFUL_SHUTDOWN_TIMEOUT),
+        ),
+    )
+}
+
 fn main() {
     // Initialize Arc Network defaults (download URLs, etc.) before parsing CLI
     defaults::init_defaults();
 
-    let argv = init_arc_pruning(std::env::args_os());
     let patched_cmd = patch_node_command_defaults(ArcCli::command());
+    let argv = init_arc_pruning(&patched_cmd, std::env::args_os());
     let cli =
         ArcCli::from_arg_matches(&patched_cmd.get_matches_from(argv)).unwrap_or_else(|e| e.exit());
     if let Err(err) = cli.validate() {
         eprintln!("Error: {err}");
         std::process::exit(1);
     }
+    let runner = cli_runner(&cli.inner.command).unwrap_or_else(|err| {
+        eprintln!("Error: {err}");
+        std::process::exit(1);
+    });
 
-    if let Err(err) = cli.inner.run_with_components::<ArcNode>(
+    if let Err(err) = cli.inner.with_runner_and_components::<ArcNode>(
+        runner,
         arc_components,
         |mut builder: WithLaunchContext<NodeBuilder<DatabaseEnv, ArcChainSpec>>,
          ext: ArcExtraCli| async move {
+            builder.config().chain.ensure_header_version_permitted()?;
+
             // Resolved from the chain spec, so this must happen after the spec is parsed.
             let addresses_denylist_config =
                 build_addresses_denylist_config(builder.config().chain.as_ref(), &ext)?;
+            // Kept for the post-launch startup diagnostic; the original is moved into the node.
+            let denylist_status_config = addresses_denylist_config.clone();
             let arc_rpc_cfg =
                 ArcRpcConfig::new(ext.enable_arc_rpc, ext.arc_rpc_upstream_url.clone());
             let invalid_tx_list_cfg =
@@ -605,34 +824,88 @@ fn main() {
             let wait_for_payload = ext.wait_for_payload;
             let filter_pending_txs = compute_filter_pending_txs(&ext);
             let allow_unprotected_txs = ext.arc_rpc_allow_unprotected_txs;
-            let max_response_body_size = builder.config().rpc.rpc_max_response_size_bytes();
-            let max_batch_entries = ext.arc_rpc_max_batch_entries;
+            let rpc_limits = ArcRpcLimits {
+                max_response_body_size: builder.config().rpc.rpc_max_response_size_bytes() as usize,
+                max_batch_entries: ext.arc_rpc_max_batch_entries,
+                call_many: CallManyLimits {
+                    max_calls: ext.arc_rpc_max_call_many_calls,
+                    max_state_overrides: ext.arc_rpc_max_call_many_state_overrides,
+                },
+            };
             let tx_relays = build_tx_relays(&ext)?;
             let tx_relay_timeout = ext.arc_tx_relays_timeout;
             let rebroadcast_interval =
                 std::time::Duration::from_secs(ext.txpool_rebroadcast_interval);
+
+            // Pay revm's lazy KZG trusted-setup init (~2 s) at startup, not inside the first block
+            // that touches precompile 0x0a. The warm-up runs concurrently with launch and is not
+            // awaited, so it does not add ~2 s to every EL start. The remaining risk is small:
+            // - c-kzg (with `std`) caches the setup in a `std::sync::OnceLock`. A 0x0a call that
+            //   arrives during the warm-up waits only for the rest of it and does not start a
+            //   second init, so this is never slower than no warm-up.
+            // - The cache stays cold only until the warm-up ends, about 2 s after the process
+            //   starts. Launch overlaps part of that, so the Engine API sees a cold cache for at
+            //   most the rest.
+            // - In a coordinated restart the CL also restarts and catches up first. Blocks it
+            //   executes during catch-up are already decided, so a delay there costs no round.
+            // - A round fails only if the proposer or more than 1/3 of voting power is still
+            //   cold, and then the cost is one missed round with no safety impact.
+            let kzg_warmup = tokio::task::spawn_blocking(arc_node_execution::warm_kzg_settings);
+
             let handle = builder
-                .node(ArcNode::new(
-                    arc_rpc_cfg,
-                    invalid_tx_list_cfg,
-                    addresses_denylist_config,
-                    payload_builder_deadline_ms,
-                    wait_for_payload,
-                    filter_pending_txs,
-                    allow_unprotected_txs,
-                    max_response_body_size,
-                    max_batch_entries,
-                    rebroadcast_interval,
-                    tx_relays,
-                    tx_relay_timeout,
-                ))
+                .node(
+                    ArcNode::new(
+                        arc_rpc_cfg,
+                        invalid_tx_list_cfg,
+                        addresses_denylist_config,
+                        payload_builder_deadline_ms,
+                        wait_for_payload,
+                        filter_pending_txs,
+                        allow_unprotected_txs,
+                        rpc_limits,
+                        rebroadcast_interval,
+                        tx_relays,
+                        tx_relay_timeout,
+                    )
+                    .with_max_trace_bytes(ext.arc_rpc_max_trace_bytes)
+                    .with_consensus_ipcpath(ext.consensus_ipcpath.clone()),
+                )
                 .launch_with_debug_capabilities()
                 .await?;
 
-            spawn_pprof_server(ext.pprof_addr.parse()?, ext.pprof_heap_prof);
+            // Launch returns after the RPC servers, including the Engine API, have started.
+            // Until the warm-up ends, a block that calls 0x0a waits for it.
+            if !kzg_warmup.is_finished() {
+                info!("KZG trusted setup still loading after Engine API start");
+            }
+            tokio::spawn(async move {
+                if let Err(err) = kzg_warmup.await {
+                    tracing::error!(%err, "KZG warm-up failed");
+                }
+            });
 
-            #[cfg(unix)]
-            install_sigterm_handler(handle.node.add_ons_handle.engine_shutdown.clone());
+            // Report denylist status at startup so operators can confirm the wiring from logs.
+            // With --arc.denylist.strict, an unavailable denylist aborts startup.
+            match handle.node.provider.latest() {
+                Ok(state) => {
+                    let state: &dyn StateProvider = &*state;
+                    let availability = report_denylist_status(state, &denylist_status_config);
+                    enforce_denylist_strict(availability, ext.arc_denylist_strict)?;
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        %err,
+                        "could not read state to report Arc denylist status at startup"
+                    );
+                    // An unreadable state is an unavailable denylist under strict mode.
+                    enforce_denylist_strict(
+                        DenylistAvailability::StorageUnreadable,
+                        ext.arc_denylist_strict,
+                    )?;
+                }
+            }
+
+            spawn_pprof_server(ext.pprof_addr.parse()?, ext.pprof_heap_prof);
 
             handle.node_exit_future.await
         },
@@ -641,70 +914,6 @@ fn main() {
         std::process::exit(1);
     }
 }
-
-/// Install a SIGTERM handler to gracefully shutdown the engine.
-///
-/// When SIGTERM is received, triggers engine shutdown so in-memory blocks are persisted
-/// before the process exits. The main `node_exit_future` will complete when the engine
-/// shuts down.
-///
-/// # Note
-/// This is only available on Unix systems.
-#[cfg(unix)]
-fn install_sigterm_handler(engine_shutdown: reth_node_builder::rpc::EngineShutdown) {
-    use tokio::signal::unix::{signal, SignalKind};
-    use tokio::time::{timeout, Duration};
-
-    match signal(SignalKind::terminate()) {
-        Ok(mut sigterm) => {
-            tokio::spawn(async move {
-                if sigterm.recv().await.is_some() {
-                    tracing::info!(target: "arc::node", "Received SIGTERM, shutting down engine...");
-
-                    // A second SIGTERM during shutdown forces an immediate exit.
-                    tokio::spawn(async move {
-                        if sigterm.recv().await.is_some() {
-                            tracing::warn!(target: "arc::node", "Received second SIGTERM, forcing exit");
-                            std::process::exit(143);
-                        }
-                    });
-
-                    if let Some(done_rx) = engine_shutdown.shutdown() {
-                        match timeout(Duration::from_secs(30), done_rx).await {
-                            Ok(Ok(_)) => {
-                                tracing::info!(target: "arc::node", "Engine shutdown complete");
-                            }
-                            Ok(Err(err)) => {
-                                tracing::error!(target: "arc::node", ?err, "Engine shutdown failed");
-                            }
-                            Err(_) => {
-                                tracing::error!(
-                                    target: "arc::node",
-                                    "Engine shutdown timed out after 30s"
-                                );
-                            }
-                        }
-                    } else {
-                        tracing::warn!(target: "arc::node", "Engine shutdown channel already closed");
-                    }
-
-                    // Exit with the conventional SIGTERM code (128 + 15).
-                    std::process::exit(143);
-                }
-            });
-        }
-        Err(err) => {
-            tracing::warn!(
-                target: "arc::node",
-                %err,
-                "Failed to register SIGTERM handler; graceful engine shutdown on SIGTERM will not be available"
-            );
-        }
-    }
-}
-
-#[cfg(not(unix))]
-fn install_sigterm_handler(_engine_shutdown: reth_node_builder::rpc::EngineShutdown) {}
 
 #[cfg(feature = "pprof")]
 fn spawn_pprof_server(bind_address: std::net::SocketAddr, heap_prof: bool) {
@@ -735,7 +944,7 @@ fn spawn_pprof_server(_bind_address: std::net::SocketAddr, _heap_prof: bool) {}
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alloy_primitives::address;
+    use alloy_primitives::{address, Address, B256};
 
     /// Parse CLI args with `patch_node_command_defaults` applied (mirrors production).
     fn parse_with_arc_defaults<I>(argv: I) -> ArcCli
@@ -746,10 +955,87 @@ mod tests {
         ArcCli::from_arg_matches(&patched.get_matches_from(argv)).unwrap()
     }
 
+    /// Run argv through Arc's injection, against the same patched command
+    /// production parses with.
+    fn for_args<I>(argv: I) -> Vec<String>
+    where
+        I: IntoIterator<Item = &'static str>,
+    {
+        let patched = patch_node_command_defaults(ArcCli::command());
+        init_arc_pruning(&patched, argv)
+            .iter()
+            .map(|s| s.to_str().unwrap().to_owned())
+            .collect()
+    }
+
     #[test]
     fn test_extradata_default_is_allowed() {
         let cli = parse_with_arc_defaults(["arc-node-execution", "node"]);
         assert!(cli.validate().is_ok());
+    }
+
+    #[test]
+    fn test_persistence_backpressure_threshold_default_is_sixteen() {
+        let cli = parse_with_arc_defaults(["arc-node-execution", "node"]);
+        let Commands::Node(node_cmd) = cli.inner.command else {
+            panic!("expected node command");
+        };
+
+        assert_eq!(node_cmd.engine.persistence_backpressure_threshold, Some(16));
+    }
+
+    #[test]
+    fn test_db_read_transaction_timeout_default_is_sixty() {
+        let cli = parse_with_arc_defaults(["arc-node-execution", "node"]);
+        let Commands::Node(node_cmd) = cli.inner.command else {
+            panic!("expected node command");
+        };
+
+        assert_eq!(node_cmd.db.read_transaction_timeout, Some(60));
+    }
+
+    #[test]
+    fn test_db_read_transaction_timeout_explicit_zero_wins() {
+        let cli = parse_with_arc_defaults([
+            "arc-node-execution",
+            "node",
+            "--db.read-transaction-timeout",
+            "0",
+        ]);
+        let Commands::Node(node_cmd) = cli.inner.command else {
+            panic!("expected node command");
+        };
+
+        assert_eq!(node_cmd.db.read_transaction_timeout, Some(0));
+    }
+
+    #[test]
+    fn test_transactions_backup_disabled_by_default() {
+        let cli = parse_with_arc_defaults(["arc-node-execution", "node"]);
+        let Commands::Node(node_cmd) = cli.inner.command else {
+            panic!("expected node command");
+        };
+
+        assert!(node_cmd.txpool.disable_transactions_backup);
+    }
+
+    #[test]
+    fn test_explicit_transactions_backup_path_keeps_backup_disabled() {
+        let cli = parse_with_arc_defaults([
+            "arc-node-execution",
+            "node",
+            "--txpool.transactions-backup",
+            "/tmp/txs.rlp",
+        ]);
+        let Commands::Node(node_cmd) = cli.inner.command else {
+            panic!("expected node command");
+        };
+
+        assert_eq!(
+            node_cmd.txpool.transactions_backup_path,
+            Some(std::path::PathBuf::from("/tmp/txs.rlp"))
+        );
+        assert!(node_cmd.txpool.disable_transactions_backup);
     }
 
     #[test]
@@ -803,6 +1089,67 @@ mod tests {
                 .contains("--rpc.pending-block must be 'none'"),
             "--public-api + --rpc.pending-block=full must be rejected"
         );
+    }
+
+    #[test]
+    fn test_validate_allows_distinct_consensus_ipcpath() {
+        let cli = parse_with_arc_defaults([
+            "arc-node-execution",
+            "node",
+            "--ipcpath=/tmp/arc/reth.ipc",
+            "--auth-ipc",
+            "--auth-ipc.path=/tmp/arc/auth.ipc",
+            "--consensus-ipcpath=/tmp/arc/consensus.ipc",
+        ]);
+        assert_eq!(cli.validate(), Ok(()));
+    }
+
+    #[test]
+    fn test_validate_rejects_consensus_ipcpath_equal_to_ipcpath() {
+        let cli = parse_with_arc_defaults([
+            "arc-node-execution",
+            "node",
+            "--ipcpath=/tmp/arc/reth.ipc",
+            "--consensus-ipcpath=/tmp/arc//reth.ipc",
+        ]);
+        assert_eq!(
+            cli.validate(),
+            Err("--consensus-ipcpath must differ from --ipcpath")
+        );
+    }
+
+    #[test]
+    fn test_validate_rejects_consensus_ipcpath_equal_to_auth_ipc_path() {
+        let cli = parse_with_arc_defaults([
+            "arc-node-execution",
+            "node",
+            "--auth-ipc",
+            "--auth-ipc.path=/tmp/arc/auth.ipc",
+            "--consensus-ipcpath=/tmp/arc/auth.ipc",
+        ]);
+        assert_eq!(
+            cli.validate(),
+            Err("--consensus-ipcpath must differ from --auth-ipc.path")
+        );
+    }
+
+    #[test]
+    fn test_consensus_ipcpath_defaults_unset() {
+        assert_eq!(ext_from_args([]).consensus_ipcpath, None);
+    }
+
+    #[test]
+    fn test_consensus_ipcpath_parses() {
+        assert_eq!(
+            ext_from_args(["--consensus-ipcpath", "/tmp/arc/consensus.ipc"]).consensus_ipcpath,
+            Some("/tmp/arc/consensus.ipc".to_owned())
+        );
+    }
+
+    #[test]
+    fn test_consensus_ipcpath_empty_rejected() {
+        let result = ArcCli::try_parse_from(["arc-node-execution", "node", "--consensus-ipcpath="]);
+        assert!(result.is_err_and(|err| err.kind() == clap::error::ErrorKind::InvalidValue));
     }
 
     #[test]
@@ -911,7 +1258,7 @@ mod tests {
         ])
         .unwrap();
         if let Commands::Node(node_cmd) = cli.inner.command {
-            assert_eq!(node_cmd.ext.arc_rpc_max_batch_entries, 250);
+            assert_eq!(node_cmd.ext.arc_rpc_max_batch_entries.get(), 250);
         } else {
             panic!("Expected Node command");
         }
@@ -923,6 +1270,132 @@ mod tests {
             "arc-node-execution",
             "node",
             "--arc.rpc.max-batch-entries",
+            "0",
+        ]);
+        assert!(
+            result.is_err_and(|err| err.to_string().contains("must be >= 1")),
+            "0 should be rejected with the must-be->=1 message"
+        );
+    }
+
+    #[test]
+    fn test_arc_rpc_max_call_many_calls_default() {
+        let cli = ArcCli::try_parse_from(["arc-node-execution", "node"]).unwrap();
+        if let Commands::Node(node_cmd) = cli.inner.command {
+            assert_eq!(
+                node_cmd.ext.arc_rpc_max_call_many_calls,
+                ARC_RPC_MAX_CALL_MANY_CALLS_DEFAULT
+            );
+        } else {
+            panic!("Expected Node command");
+        }
+    }
+
+    #[test]
+    fn test_arc_rpc_max_call_many_calls_custom() {
+        let cli = ArcCli::try_parse_from([
+            "arc-node-execution",
+            "node",
+            "--arc.rpc.max-call-many-calls",
+            "25",
+        ])
+        .unwrap();
+        if let Commands::Node(node_cmd) = cli.inner.command {
+            assert_eq!(node_cmd.ext.arc_rpc_max_call_many_calls.get(), 25);
+        } else {
+            panic!("Expected Node command");
+        }
+    }
+
+    #[test]
+    fn test_arc_rpc_max_call_many_calls_zero_rejected() {
+        let result = ArcCli::try_parse_from([
+            "arc-node-execution",
+            "node",
+            "--arc.rpc.max-call-many-calls",
+            "0",
+        ]);
+        assert!(
+            result.is_err_and(|err| err.to_string().contains("must be >= 1")),
+            "0 should be rejected with the must-be->=1 message"
+        );
+    }
+
+    #[test]
+    fn test_arc_rpc_max_call_many_state_overrides_default() {
+        let cli = ArcCli::try_parse_from(["arc-node-execution", "node"]).unwrap();
+        if let Commands::Node(node_cmd) = cli.inner.command {
+            assert_eq!(
+                node_cmd.ext.arc_rpc_max_call_many_state_overrides,
+                ARC_RPC_MAX_CALL_MANY_STATE_OVERRIDES_DEFAULT
+            );
+        } else {
+            panic!("Expected Node command");
+        }
+    }
+
+    #[test]
+    fn test_arc_rpc_max_call_many_state_overrides_custom() {
+        let cli = ArcCli::try_parse_from([
+            "arc-node-execution",
+            "node",
+            "--arc.rpc.max-call-many-state-overrides",
+            "7",
+        ])
+        .unwrap();
+        if let Commands::Node(node_cmd) = cli.inner.command {
+            assert_eq!(node_cmd.ext.arc_rpc_max_call_many_state_overrides.get(), 7);
+        } else {
+            panic!("Expected Node command");
+        }
+    }
+
+    #[test]
+    fn test_arc_rpc_max_call_many_state_overrides_zero_rejected() {
+        let result = ArcCli::try_parse_from([
+            "arc-node-execution",
+            "node",
+            "--arc.rpc.max-call-many-state-overrides",
+            "0",
+        ]);
+        assert!(
+            result.is_err_and(|err| err.to_string().contains("must be >= 1")),
+            "0 should be rejected with the must-be->=1 message"
+        );
+    }
+
+    #[test]
+    fn test_arc_rpc_max_trace_bytes_default() {
+        let cli = ArcCli::try_parse_from(["arc-node-execution", "node"]).unwrap();
+        if let Commands::Node(node_cmd) = cli.inner.command {
+            assert_eq!(node_cmd.ext.arc_rpc_max_trace_bytes.get(), 64 * 1024 * 1024);
+        } else {
+            panic!("Expected Node command");
+        }
+    }
+
+    #[test]
+    fn test_arc_rpc_max_trace_bytes_custom() {
+        let cli = ArcCli::try_parse_from([
+            "arc-node-execution",
+            "node",
+            "--arc.rpc.max-trace-bytes",
+            "268435456",
+        ])
+        .unwrap();
+        if let Commands::Node(node_cmd) = cli.inner.command {
+            assert_eq!(node_cmd.ext.arc_rpc_max_trace_bytes.get(), 268_435_456);
+        } else {
+            panic!("Expected Node command");
+        }
+    }
+
+    #[test]
+    fn test_arc_rpc_max_trace_bytes_zero_rejected() {
+        let result = ArcCli::try_parse_from([
+            "arc-node-execution",
+            "node",
+            "--arc.rpc.max-trace-bytes",
             "0",
         ]);
         assert!(
@@ -1139,6 +1612,141 @@ mod tests {
     }
 
     #[test]
+    fn test_arc_denylist_strict_flag_defaults_false() {
+        assert!(!ext_from_args([]).arc_denylist_strict);
+    }
+
+    #[test]
+    fn test_arc_denylist_strict_flag_can_be_set() {
+        assert!(ext_from_args(["--arc.denylist.strict"]).arc_denylist_strict);
+    }
+
+    #[test]
+    fn enforce_denylist_strict_aborts_when_unavailable_and_strict() {
+        assert!(enforce_denylist_strict(DenylistAvailability::ContractMissing, true).is_err());
+        assert!(enforce_denylist_strict(DenylistAvailability::StorageUnreadable, true).is_err());
+    }
+
+    #[test]
+    fn enforce_denylist_strict_allows_available_and_non_strict() {
+        assert!(enforce_denylist_strict(DenylistAvailability::Available, true).is_ok());
+        assert!(enforce_denylist_strict(DenylistAvailability::ContractMissing, false).is_ok());
+        assert!(enforce_denylist_strict(DenylistAvailability::StorageUnreadable, false).is_ok());
+    }
+
+    /// Fake denylist reader driving `report_denylist_status` without a live provider.
+    struct FakeReader {
+        has_code: bool,
+        storage_read_fails: bool,
+    }
+
+    impl DenylistStorageReader for FakeReader {
+        fn read_storage(
+            &self,
+            _address: Address,
+            _slot: alloy_primitives::StorageKey,
+        ) -> Result<Option<B256>, arc_execution_validation::DenylistError> {
+            if self.storage_read_fails {
+                return Err(arc_execution_validation::DenylistError::StorageReadFailed(
+                    reth_ethereum::provider::ProviderError::UnsupportedProvider,
+                ));
+            }
+            Ok(None)
+        }
+
+        fn is_deployed_at(
+            &self,
+            _address: Address,
+        ) -> Result<bool, arc_execution_validation::DenylistError> {
+            Ok(self.has_code)
+        }
+    }
+
+    fn localdev_denylist_config() -> AddressesDenylistConfig {
+        AddressesDenylistConfig::new(
+            address!("0x36059b615370eB999e8eC0c9401835B407834221"),
+            DEFAULT_DENYLIST_ERC7201_BASE_SLOT,
+            Vec::new(),
+        )
+    }
+
+    #[tracing_test::traced_test]
+    #[test]
+    fn startup_log_reports_ok_when_available() {
+        let reader = FakeReader {
+            has_code: true,
+            storage_read_fails: false,
+        };
+        let availability = report_denylist_status(&reader, &localdev_denylist_config());
+        assert_eq!(availability, DenylistAvailability::Available);
+        // One contiguous substring pins the message, field order, and single-line co-location.
+        assert!(logs_contain(
+            "Arc denylist status enabled=true \
+             contract_address=0x36059b615370eB999e8eC0c9401835B407834221 \
+             storage_slot=0x1d7e1388d3ae56f3d9c18b1ce8d2b3b1a238a0edf682d2053af5d8a1d2f12f00 \
+             diagnosis=\"ok\""
+        ));
+        assert!(!logs_contain("Arc denylist is not available"));
+    }
+
+    #[tracing_test::traced_test]
+    #[test]
+    fn startup_log_warns_when_contract_missing() {
+        let reader = FakeReader {
+            has_code: false,
+            storage_read_fails: false,
+        };
+        let availability = report_denylist_status(&reader, &localdev_denylist_config());
+        assert_eq!(availability, DenylistAvailability::ContractMissing);
+        // Contiguous substrings pin both the INFO line and the WARN line, in field order.
+        assert!(logs_contain(
+            "Arc denylist status enabled=true \
+             contract_address=0x36059b615370eB999e8eC0c9401835B407834221 \
+             storage_slot=0x1d7e1388d3ae56f3d9c18b1ce8d2b3b1a238a0edf682d2053af5d8a1d2f12f00 \
+             diagnosis=\"failed\""
+        ));
+        assert!(logs_contain(
+            "Arc denylist is not available \
+             contract_address=0x36059b615370eB999e8eC0c9401835B407834221 \
+             reason=\"no contract code at the configured denylist address\""
+        ));
+    }
+
+    #[tracing_test::traced_test]
+    #[test]
+    fn startup_log_warns_with_error_when_storage_unreadable() {
+        let reader = FakeReader {
+            has_code: true,
+            storage_read_fails: true,
+        };
+        let availability = report_denylist_status(&reader, &localdev_denylist_config());
+        assert_eq!(availability, DenylistAvailability::StorageUnreadable);
+        assert!(logs_contain(
+            "Arc denylist status enabled=true \
+             contract_address=0x36059b615370eB999e8eC0c9401835B407834221 \
+             storage_slot=0x1d7e1388d3ae56f3d9c18b1ce8d2b3b1a238a0edf682d2053af5d8a1d2f12f00 \
+             diagnosis=\"failed\""
+        ));
+        // The WARN line must carry the underlying read error, not only the reason.
+        assert!(logs_contain(
+            "Arc denylist is not available \
+             contract_address=0x36059b615370eB999e8eC0c9401835B407834221 \
+             reason=\"denylist contract could not be read\" \
+             err=Storage read failed: this provider does not support this request"
+        ));
+    }
+
+    #[test]
+    fn strict_abort_message_is_exact() {
+        let err = enforce_denylist_strict(DenylistAvailability::ContractMissing, true).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Arc denylist is unavailable (no contract code at the configured denylist address); \
+             refusing to start because --arc.denylist.strict is set"
+        );
+    }
+
+    #[test]
     fn test_build_addresses_denylist_config_uses_chain_spec_address() {
         use arc_execution_config::chainspec::{DEVNET, LOCAL_DEV, MAINNET, TESTNET};
 
@@ -1332,14 +1940,49 @@ mod tests {
         }
     }
 
+    #[test]
+    fn full_preset_is_exact() {
+        let defaults = arc_pruning_defaults();
+
+        assert_eq!(
+            defaults.full_prune_modes,
+            PruneModes {
+                sender_recovery: Some(PruneMode::Full),
+                transaction_lookup: Some(PruneMode::Distance(PRESETS_PRUNE_FULL_DISTANCE)),
+                receipts: Some(PruneMode::Distance(PRESETS_PRUNE_FULL_DISTANCE)),
+                account_history: Some(PruneMode::Distance(PRESETS_PRUNE_FULL_DISTANCE)),
+                storage_history: Some(PruneMode::Distance(PRESETS_PRUNE_FULL_DISTANCE)),
+                bodies_history: Some(PruneMode::Distance(PRESETS_PRUNE_FULL_DISTANCE)),
+                receipts_log_filter: Default::default(),
+            }
+        );
+        assert!(!defaults.full_bodies_history_use_pre_merge);
+    }
+
+    #[test]
+    fn minimal_preset_is_exact() {
+        let defaults = arc_pruning_defaults();
+
+        assert_eq!(
+            defaults.minimal_prune_modes,
+            PruneModes {
+                sender_recovery: Some(PruneMode::Full),
+                transaction_lookup: Some(PruneMode::Distance(
+                    PRESETS_PRUNE_MINIMAL_TX_LOOKUP_DISTANCE
+                )),
+                receipts: Some(PruneMode::Distance(PRESETS_PRUNE_MINIMAL_RECEIPTS_DISTANCE)),
+                account_history: Some(PruneMode::Distance(PRESETS_PRUNE_MINIMAL_DISTANCE)),
+                storage_history: Some(PruneMode::Distance(PRESETS_PRUNE_MINIMAL_DISTANCE)),
+                bodies_history: Some(PruneMode::Distance(PRESETS_PRUNE_MINIMAL_DISTANCE)),
+                receipts_log_filter: Default::default(),
+            }
+        );
+    }
+
     /// --full gets --prune.block-interval=128 injected.
     #[test]
     fn test_full_preset_argv_translation() {
-        let argv = init_arc_pruning(["arc-node", "node", "--full"]);
-        let translated: Vec<_> = argv
-            .iter()
-            .map(|s| s.to_str().unwrap().to_owned())
-            .collect();
+        let translated = for_args(["arc-node", "node", "--full"]);
         assert!(
             translated.contains(&"--full".to_owned()),
             "must retain --full"
@@ -1353,11 +1996,7 @@ mod tests {
     /// --minimal gets --prune.block-interval=128 injected.
     #[test]
     fn test_minimal_preset_argv_translation() {
-        let argv = init_arc_pruning(["arc-node", "node", "--minimal"]);
-        let translated: Vec<_> = argv
-            .iter()
-            .map(|s| s.to_str().unwrap().to_owned())
-            .collect();
+        let translated = for_args(["arc-node", "node", "--minimal"]);
         assert!(
             translated.contains(&"--minimal".to_owned()),
             "must retain --minimal"
@@ -1371,11 +2010,7 @@ mod tests {
     /// Explicit --prune.block-interval overrides the injected default.
     #[test]
     fn test_full_preset_explicit_block_interval_overrides() {
-        let argv = init_arc_pruning(["arc-node", "node", "--full", "--prune.block-interval=1000"]);
-        let translated: Vec<_> = argv
-            .iter()
-            .map(|s| s.to_str().unwrap().to_owned())
-            .collect();
+        let translated = for_args(["arc-node", "node", "--full", "--prune.block-interval=1000"]);
         assert!(
             translated.contains(&"--full".to_owned()),
             "must retain --full"
@@ -1394,11 +2029,7 @@ mod tests {
     /// is a restore profile there, not a node pruning preset.
     #[test]
     fn test_download_full_does_not_inject_block_interval() {
-        let argv = init_arc_pruning(["arc-node", "download", "--full"]);
-        let translated: Vec<_> = argv
-            .iter()
-            .map(|s| s.to_str().unwrap().to_owned())
-            .collect();
+        let translated = for_args(["arc-node", "download", "--full"]);
         assert!(
             translated.contains(&"--full".to_owned()),
             "must retain --full"
@@ -1412,11 +2043,7 @@ mod tests {
     /// `download --minimal` must not get --prune.block-interval injected either.
     #[test]
     fn test_download_minimal_does_not_inject_block_interval() {
-        let argv = init_arc_pruning(["arc-node", "download", "--minimal"]);
-        let translated: Vec<_> = argv
-            .iter()
-            .map(|s| s.to_str().unwrap().to_owned())
-            .collect();
+        let translated = for_args(["arc-node", "download", "--minimal"]);
         assert!(
             translated.contains(&"--minimal".to_owned()),
             "must retain --minimal"
@@ -1430,11 +2057,7 @@ mod tests {
     /// Unrelated args are passed through and --datadir is injected.
     #[test]
     fn test_arc_pruning_init_injects_datadir() {
-        let argv = init_arc_pruning(["arc-node", "node", "--http"]);
-        let translated: Vec<_> = argv
-            .iter()
-            .map(|s| s.to_str().unwrap().to_owned())
-            .collect();
+        let translated = for_args(["arc-node", "node", "--http"]);
         assert!(translated.contains(&"arc-node".to_owned()));
         assert!(translated.contains(&"--http".to_owned()));
         assert!(
@@ -1450,11 +2073,7 @@ mod tests {
     /// Explicit --datadir is not overridden.
     #[test]
     fn test_arc_pruning_explicit_datadir_not_overridden() {
-        let argv = init_arc_pruning(["arc-node", "node", "--datadir=/custom/path"]);
-        let translated: Vec<_> = argv
-            .iter()
-            .map(|s| s.to_str().unwrap().to_owned())
-            .collect();
+        let translated = for_args(["arc-node", "node", "--datadir=/custom/path"]);
         assert!(translated.contains(&"--datadir=/custom/path".to_owned()));
         assert_eq!(
             translated
@@ -1469,11 +2088,7 @@ mod tests {
     /// Subcommands that don't accept --datadir must not receive the injected flag.
     #[test]
     fn test_arc_pruning_no_datadir_for_p2p() {
-        let argv = init_arc_pruning(["arc-node", "p2p"]);
-        let translated: Vec<_> = argv
-            .iter()
-            .map(|s| s.to_str().unwrap().to_owned())
-            .collect();
+        let translated = for_args(["arc-node", "p2p"]);
         assert!(
             !translated.iter().any(|s| s.starts_with("--datadir")),
             "p2p must not receive --datadir"
@@ -1482,11 +2097,7 @@ mod tests {
 
     #[test]
     fn test_arc_pruning_no_datadir_for_config() {
-        let argv = init_arc_pruning(["arc-node", "config"]);
-        let translated: Vec<_> = argv
-            .iter()
-            .map(|s| s.to_str().unwrap().to_owned())
-            .collect();
+        let translated = for_args(["arc-node", "config"]);
         assert!(
             !translated.iter().any(|s| s.starts_with("--datadir")),
             "config must not receive --datadir"
@@ -1495,14 +2106,98 @@ mod tests {
 
     #[test]
     fn test_arc_pruning_no_datadir_for_dump_genesis() {
-        let argv = init_arc_pruning(["arc-node", "dump-genesis"]);
-        let translated: Vec<_> = argv
-            .iter()
-            .map(|s| s.to_str().unwrap().to_owned())
-            .collect();
+        let translated = for_args(["arc-node", "dump-genesis"]);
         assert!(
             !translated.iter().any(|s| s.starts_with("--datadir")),
             "dump-genesis must not receive --datadir"
+        );
+    }
+
+    /// A valueless global flag before the subcommand must not suppress the injection.
+    #[test]
+    fn test_global_flag_before_node_still_injects_block_interval() {
+        let translated = for_args(["arc-node", "-vvv", "node", "--full"]);
+        assert!(
+            translated.iter().any(|s| s == FLAG_BLOCK_INTERVAL),
+            "must inject --prune.block-interval"
+        );
+    }
+
+    /// Same when the global flag consumes the token after it.
+    #[test]
+    fn test_valued_global_flag_before_node_still_injects_block_interval() {
+        let translated = for_args(["arc-node", "--log.file.directory", "/x", "node", "--full"]);
+        assert!(
+            translated.iter().any(|s| s == FLAG_BLOCK_INTERVAL),
+            "must inject --prune.block-interval"
+        );
+    }
+
+    /// Explicit --prune.block-interval still wins when a global flag precedes the subcommand.
+    #[test]
+    fn test_explicit_block_interval_overrides_after_global_flag() {
+        let translated = for_args([
+            "arc-node",
+            "--log.file.directory",
+            "/x",
+            "node",
+            "--prune.block-interval=1000",
+        ]);
+        assert!(
+            translated.contains(&"--prune.block-interval=1000".to_owned()),
+            "must keep user-supplied block interval"
+        );
+        assert!(
+            !translated.contains(&FLAG_BLOCK_INTERVAL.to_owned()),
+            "must not inject default block interval when user supplied one"
+        );
+    }
+
+    /// A global flag's value is not the subcommand: `dump-genesis` is the value of
+    /// `--log.file.directory`, and `node` is the real subcommand.
+    #[test]
+    fn test_global_flag_value_is_not_read_as_subcommand() {
+        let translated = for_args([
+            "arc-node",
+            "--log.file.directory",
+            "dump-genesis",
+            "node",
+            "--full",
+        ]);
+        assert!(
+            translated.iter().any(|s| s == FLAG_BLOCK_INTERVAL),
+            "must resolve `node` past the flag value and inject --prune.block-interval"
+        );
+        assert!(
+            translated.iter().any(|s| s.starts_with("--datadir")),
+            "must resolve `node` past the flag value and inject --datadir"
+        );
+    }
+
+    /// Pins `detect_subcommand`'s contract, so a `None` from a failed parse cannot be
+    /// mistaken for a correctly excluded subcommand.
+    #[test]
+    fn test_detect_subcommand_contract() {
+        let cmd = patch_node_command_defaults(ArcCli::command());
+        let detect = |argv: &[&str]| {
+            let args: Vec<std::ffi::OsString> = argv.iter().map(std::ffi::OsString::from).collect();
+            detect_subcommand(&cmd, &args)
+        };
+        assert_eq!(detect(&["arc-node", "node"]).as_deref(), Some("node"));
+        assert_eq!(
+            detect(&["arc-node", "--log.file.directory", "dump-genesis", "node"]).as_deref(),
+            Some("node"),
+            "a flag's value must not be read as the subcommand"
+        );
+        assert_eq!(
+            detect(&["arc-node", "dump-genesis"]).as_deref(),
+            Some("dump-genesis")
+        );
+        assert_eq!(detect(&["arc-node"]), None, "no subcommand");
+        assert_eq!(
+            detect(&["arc-node", "--not-a-flag"]),
+            None,
+            "unparseable argv"
         );
     }
 

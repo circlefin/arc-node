@@ -20,38 +20,32 @@
 //! with a non-empty withdrawals list, since Arc never applies withdrawals to balances.
 
 use alloy_rpc_types_engine::PayloadStatusEnum;
-use alloy_rpc_types_eth::BlockNumberOrTag;
+use arc_consensus_types::header::ArcHeaderVersion;
 use arc_execution_e2e::{ArcSetup, ArcTestNode};
 use eyre::Result;
+use rstest::rstest;
 
-use super::helpers::payload::{forkchoice_state, mutate_payload, next_payload_attributes};
+use super::helpers::payload::{build_arc_payload, mutate_arc_payload};
 
 /// A payload with a non-empty withdrawals list is rejected as INVALID via `engine_newPayload`.
+#[rstest]
+#[case::v1(Some(ArcHeaderVersion::V1))]
+#[case::legacy(None)]
 #[tokio::test]
-async fn test_payload_with_withdrawals_rejected() -> Result<()> {
+async fn test_payload_with_withdrawals_rejected(
+    #[case] version: Option<ArcHeaderVersion>,
+) -> Result<()> {
     reth_tracing::init_test_tracing();
 
-    let node = ArcTestNode::start(ArcSetup::new()).await?;
+    let node = ArcTestNode::start(ArcSetup::new().with_forced_header_version(version)).await?;
 
-    let parent = node.get_block(BlockNumberOrTag::Latest).await?;
-    let fork_choice_state = forkchoice_state(parent.header.hash);
-    let payload_attributes = next_payload_attributes(parent.header.timestamp);
-    let fcu_result = node
-        .fork_choice_updated(fork_choice_state, Some(payload_attributes))
-        .await?;
-    let payload_id = fcu_result
-        .payload_id
-        .ok_or_else(|| eyre::eyre!("forkChoiceUpdated did not return a payload ID"))?;
-    let mut payload = node.get_payload(payload_id).await?;
+    let mut payload = build_arc_payload(&node).await?;
 
-    mutate_payload(&mut payload, |payload| {
-        payload
-            .as_v2_mut()
-            .expect("expected ExecutionPayloadV2+")
-            .withdrawals = vec![Default::default()];
+    mutate_arc_payload(&mut payload, |inner| {
+        inner.payload_inner.withdrawals = vec![Default::default()];
     })?;
 
-    let status = node.new_payload(payload).await?;
+    let status = node.new_payload_arc(&payload).await?;
 
     match status {
         PayloadStatusEnum::Invalid { validation_error } => {

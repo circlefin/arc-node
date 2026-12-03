@@ -56,6 +56,37 @@ record_failure() {
   echo ""
 }
 
+# Dump every node's EL/CL container output for a failed manifest. The phase logs
+# only capture quake's own stdout/stderr, not the per-container logs needed to
+# see *why* a node never reached the target height (e.g. a non-consensus full
+# node that never peers or whose Engine API stalls). Must run before `clean`,
+# while the (possibly exited) containers still exist. Best-effort: never fails
+# the run.
+capture_container_logs() {
+  local name="$1"
+  local compose_file="$2"
+  local out_dir="${REPORT_DIR}/container-logs_${name}"
+
+  [[ -f "$compose_file" ]] || return 0
+  mkdir -p "$out_dir"
+  echo "Capturing container logs for $name -> $out_dir"
+
+  local services
+  services="$(docker compose -f "$compose_file" ps --all --services 2>/dev/null || true)"
+  if [[ -z "$services" ]]; then
+    docker compose -f "$compose_file" logs --no-color --timestamps \
+      > "${out_dir}/all-containers.log" 2>&1 || true
+    return 0
+  fi
+
+  while IFS= read -r svc; do
+    [[ -n "$svc" ]] || continue
+    docker compose -f "$compose_file" logs --no-color --timestamps "$svc" \
+      > "${out_dir}/${svc}.log" 2>&1 || true
+  done <<< "$services"
+  return 0
+}
+
 errors_occurred=0
 
 run_phase() {
@@ -117,7 +148,10 @@ for manifest in "${manifests[@]}"; do
   if ! run_phase "$manifest" "setup" setup --num-extra-accounts 100; then
     failed_phase="setup"
   fi
-  if [[ -z "$failed_phase" ]] && ! run_phase "$manifest" "start" start; then
+  # Skip the monitoring stack (Prometheus, Grafana, cAdvisor, Blockscout): the
+  # quake test suite never queries it, and starting it for every manifest is a
+  # large per-deploy resource cost on the shared dind runners.
+  if [[ -z "$failed_phase" ]] && ! run_phase "$manifest" "start" start --monitoring=false; then
     failed_phase="start"
   fi
   if [[ -z "$failed_phase" ]] && ! run_phase "$manifest" "wait" wait height 140 --timeout 90; then  # timeout in seconds
@@ -125,6 +159,12 @@ for manifest in "${manifests[@]}"; do
   fi
   if [[ -z "$failed_phase" ]] && ! run_phase "$manifest" "test" test --rpc-timeout 15s; then
     failed_phase="test"
+  fi
+
+  # Capture per-container logs before `clean` tears the testnet down, so a
+  # setup/start/wait/test failure ships the node logs (not just quake's) to S3.
+  if [[ -n "$failed_phase" ]]; then
+    capture_container_logs "$name" "$COMPOSE_FILE" || true
   fi
 
   run_phase "$manifest" "clean" clean --all

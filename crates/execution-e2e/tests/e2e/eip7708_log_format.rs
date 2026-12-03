@@ -20,9 +20,10 @@
 //! topic[0] (event signature), topic[1] (from), topic[2] (to), data (value).
 
 use super::helpers::{
-    eip7708::{call_tracer_options, SYSTEM_ADDRESS, TRANSFER_EVENT_SIGNATURE},
+    eip7708::{SYSTEM_ADDRESS, TRANSFER_EVENT_SIGNATURE},
     utils::send_and_mine,
 };
+use alloy_network::ReceiptResponse;
 use alloy_primitives::{address, Bytes, U256};
 use alloy_rpc_types_eth::TransactionRequest;
 use arc_execution_e2e::{ArcSetup, ArcTestNode, TxKind};
@@ -62,8 +63,6 @@ async fn test_transfer_log_topic0_matches_erc20_signature() -> Result<()> {
     assert_eq!(log.address(), SYSTEM_ADDRESS);
     assert_eq!(log.topics(), expected_topics.as_slice());
     assert_eq!(log.data().data, expected_data);
-    node.trace_transaction(receipt.transaction_hash, call_tracer_options())
-        .await?;
     Ok(())
 }
 

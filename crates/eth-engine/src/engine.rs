@@ -15,10 +15,8 @@
 // limitations under the License.
 
 use eyre::{eyre, Context};
-use reqwest::Url;
 use std::{
     ops::Deref,
-    path::Path,
     sync::{Arc, OnceLock},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -27,13 +25,14 @@ use tokio::sync::watch;
 use async_trait::async_trait;
 use tracing::debug;
 
-use alloy_rpc_types::BlockNumberOrTag;
+use alloy_rpc_types::{BlockId, BlockNumberOrTag};
 use alloy_rpc_types_engine::{
-    ExecutionPayloadV3, ForkchoiceUpdated, PayloadAttributes, PayloadId as AlloyPayloadId,
-    PayloadStatus, PayloadStatusEnum,
+    ForkchoiceUpdated, PayloadAttributes, PayloadId as AlloyPayloadId, PayloadStatus,
+    PayloadStatusEnum,
 };
-use alloy_rpc_types_txpool::{TxpoolInspect, TxpoolStatus};
 
+use arc_consensus_types::payload::ArcPayload;
+use arc_consensus_types::payload_attributes::ArcPayloadAttributes;
 use arc_consensus_types::{Address, BlockHash, ConsensusParams, ValidatorSet, B256};
 
 use crate::capabilities::{check_capabilities, EngineCapabilities};
@@ -43,17 +42,6 @@ use crate::constants::{
 use crate::deadline::EngineDeadline;
 use crate::ipc::{engine_ipc::EngineIPC, ethereum_ipc::EthereumIPC};
 use crate::json_structures::ExecutionBlock;
-use crate::rpc::{engine_rpc::EngineRpc, ethereum_rpc::EthereumRPC};
-
-/// A subscription-capable transport endpoint for the execution layer.
-///
-/// Exposed so that callers (e.g. startup replay, RPC sync) can establish
-/// auxiliary subscriptions without Engine needing to know about those concerns.
-#[derive(Clone, Debug)]
-pub enum SubscriptionEndpoint {
-    Ipc { socket_path: String },
-    Ws { url: Url },
-}
 
 #[cfg_attr(any(test, feature = "mocks"), mockall::automock)]
 #[async_trait]
@@ -66,7 +54,7 @@ pub trait EngineAPI: Send + Sync {
     async fn forkchoice_updated(
         &self,
         head_block_hash: BlockHash,
-        maybe_payload_attributes: Option<PayloadAttributes>,
+        maybe_payload_attributes: Option<ArcPayloadAttributes>,
         timeout: Duration,
     ) -> eyre::Result<ForkchoiceUpdated>;
     /// Get a payload by its ID.
@@ -78,19 +66,21 @@ pub trait EngineAPI: Send + Sync {
         payload_id: AlloyPayloadId,
         use_v5: bool,
         timeout: Duration,
-    ) -> eyre::Result<ExecutionPayloadV3>;
+    ) -> eyre::Result<ArcPayload>;
     /// Notify that a new payload has been created.
     /// `timeout` bounds this single request; resolved by [`Engine`] from the
     /// static floor and any active consensus deadline.
     async fn new_payload(
         &self,
-        execution_payload: &ExecutionPayloadV3,
+        execution_payload: &ArcPayload,
         versioned_hashes: Vec<B256>,
         parent_block_hash: BlockHash,
         timeout: Duration,
     ) -> eyre::Result<PayloadStatus>;
 }
 
+/// Execution-layer queries made by the consensus client over its `--eth-socket`. They may only
+/// use RPC methods listed in `CONSENSUS_IPC_METHODS` (`arc-evm-node`); extend both together.
 #[cfg_attr(any(test, feature = "mocks"), mockall::automock)]
 #[async_trait]
 pub trait EthereumAPI: Send + Sync {
@@ -113,11 +103,12 @@ pub trait EthereumAPI: Send + Sync {
     async fn get_execution_payloads(
         &self,
         block_numbers: &[BlockNumberOrTag],
-    ) -> eyre::Result<Vec<Option<ExecutionPayloadV3>>>;
-    /// Get the status of the transaction pool.
-    async fn txpool_status(&self) -> eyre::Result<TxpoolStatus>;
-    /// Get the contents of the transaction pool.
-    async fn txpool_inspect(&self) -> eyre::Result<TxpoolInspect>;
+    ) -> eyre::Result<Vec<Option<ArcPayload>>>;
+
+    /// Whether `address` is on the NativeCoinControl native-coin blocklist at
+    /// `block`. `true` means a block whose beneficiary is this address would be
+    /// rejected by the execution layer's beneficiary check.
+    async fn is_address_blocklisted(&self, address: Address, block: BlockId) -> eyre::Result<bool>;
 }
 
 /// Function that checks whether Osaka is active at a given timestamp.
@@ -147,49 +138,22 @@ impl Engine {
             disconnect_tx.send(true).ok();
         });
 
-        let sub_endpoint = SubscriptionEndpoint::Ipc {
-            socket_path: eth_socket.to_owned(),
-        };
         Ok(Self(Arc::new(Inner::new(
             Box::new(api),
             Box::new(eth),
-            Some(sub_endpoint),
             Some(disconnect_rx),
         ))))
     }
 
-    /// Create a new engine using RPC.
-    ///
-    /// Probes the RPC server with `net_listening` to confirm it is
-    /// reachable before returning.
-    pub async fn new_rpc(
-        execution_endpoint: Url,
-        eth_endpoint: Url,
-        ws_endpoint: Option<Url>,
-        execution_jwt: &str,
-    ) -> eyre::Result<Self> {
-        let api = Box::new(EngineRpc::new(
-            execution_endpoint,
-            Path::new(execution_jwt),
-        )?);
-        let eth = Box::new(EthereumRPC::new(eth_endpoint)?);
-
-        // Probe the RPC server to confirm it is reachable.
-        eth.check_connectivity().await?;
-
-        let sub_endpoint = ws_endpoint.map(|url| SubscriptionEndpoint::Ws { url });
-        Ok(Self(Arc::new(Inner::new(api, eth, sub_endpoint, None))))
-    }
-
     /// Create a new engine with custom API implementations.
     pub fn new(api: Box<dyn EngineAPI>, eth: Box<dyn EthereumAPI>) -> Self {
-        Self(Arc::new(Inner::new(api, eth, None, None)))
+        Self(Arc::new(Inner::new(api, eth, None)))
     }
 
     /// Resolves when either IPC connection to the EL closes.
     ///
-    /// Stays pending forever for non-IPC engines (RPC, mock), so calling code can
-    /// unconditionally `select!` on this without special-casing the transport.
+    /// Stays pending forever for mock engines, so calling code can
+    /// unconditionally `select!` on this without special-casing them.
     pub async fn wait_for_disconnect(&self) {
         match &self.disconnect_rx {
             // wait_for checks the current value first, so late subscribers see a prior disconnect.
@@ -217,14 +181,9 @@ impl Engine {
     /// decision always aligns — even when the file is patched at runtime
     /// (e.g. nightly-upgrade tests that set a future `osakaTime`).
     pub fn set_osaka_from_genesis_file(&self, genesis_path: &str) -> eyre::Result<()> {
-        use arc_execution_config::chainspec::ArcChainSpec;
         use reth_chainspec::EthereumHardforks;
 
-        let raw = std::fs::read_to_string(genesis_path)
-            .wrap_err_with(|| format!("Failed to read genesis file: {genesis_path}"))?;
-        let genesis: alloy_genesis::Genesis = serde_json::from_str(&raw)
-            .wrap_err_with(|| format!("Failed to parse genesis file: {genesis_path}"))?;
-        let chainspec = Arc::new(ArcChainSpec::from(genesis));
+        let chainspec = crate::genesis::chainspec_from_genesis_file(genesis_path)?;
         let osaka_active_at_zero = chainspec.is_osaka_active_at_timestamp(0);
         tracing::info!(
             genesis_path,
@@ -262,7 +221,7 @@ impl Engine {
         }));
     }
 
-    /// Returns the duration since the unix epoch.
+    /// Returns the duration since the unix epoch, in seconds.
     pub fn timestamp_now() -> u64 {
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -270,11 +229,13 @@ impl Engine {
             .as_secs()
     }
 
-    /// Returns the subscription-capable endpoint for the execution layer,
-    /// if one was configured. `None` for test/mock engines or RPC without
-    /// `--execution-ws-endpoint`.
-    pub fn subscription_endpoint(&self) -> Option<&SubscriptionEndpoint> {
-        self.subscription_endpoint.as_ref()
+    /// Returns the duration since the unix epoch, in milliseconds.
+    pub fn timestamp_now_millis() -> u64 {
+        let duration = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("Clock is before UNIX epoch!");
+
+        u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
     }
 }
 
@@ -286,18 +247,57 @@ impl Deref for Engine {
     }
 }
 
+/// Why a forkchoice update did not make the requested head canonical.
+///
+/// `Invalid` is a verdict on the block itself, so it is stable: the same call
+/// re-derives it. The other two mean the EL has not caught up yet, which time
+/// or a restart can resolve.
+#[derive(Debug)]
+pub enum ForkchoiceVerdict {
+    Invalid { validation_error: String },
+    Syncing,
+    Accepted,
+}
+
+impl ForkchoiceVerdict {
+    /// Whether the execution layer rejected the block outright, as opposed to
+    /// reporting that it is not ready to answer.
+    pub fn is_invalid(&self) -> bool {
+        matches!(self, Self::Invalid { .. })
+    }
+}
+
+impl std::fmt::Display for ForkchoiceVerdict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Invalid { validation_error } => write!(f, "INVALID ({validation_error})"),
+            Self::Syncing => write!(f, "SYNCING"),
+            Self::Accepted => write!(f, "ACCEPTED"),
+        }
+    }
+}
+
+/// A forkchoice update that returned a status other than `VALID`.
+///
+/// Typed so callers can tell a stable rejection from a not-ready execution
+/// layer, e.g. via [`eyre::Report::chain`].
+#[derive(Debug, thiserror::Error)]
+#[error("forkchoice update to head {head_block_hash} returned {verdict}")]
+pub struct ForkchoiceNotApplied {
+    pub head_block_hash: BlockHash,
+    pub verdict: ForkchoiceVerdict,
+}
+
 pub struct Inner {
     /// Client for Engine API.
     pub api: Box<dyn EngineAPI>,
     /// Client for Ethereum API.
     pub eth: Box<dyn EthereumAPI>,
-    /// Subscription-capable endpoint for the execution layer.
-    subscription_endpoint: Option<SubscriptionEndpoint>,
     /// Optional function to check if Osaka is active at a given timestamp.
     /// Set after construction via [`Engine::set_is_osaka_active`].
     /// When `None`, defaults to `false` (use V4).
     is_osaka_active: OnceLock<IsOsakaActiveFn>,
-    /// Set to `true` when either IPC connection to the EL drops. `None` for non-IPC engines.
+    /// Set to `true` when either IPC connection to the EL drops. `None` for mock engines.
     disconnect_rx: Option<watch::Receiver<bool>>,
 }
 
@@ -305,13 +305,11 @@ impl Inner {
     fn new(
         api: Box<dyn EngineAPI>,
         eth: Box<dyn EthereumAPI>,
-        subscription_endpoint: Option<SubscriptionEndpoint>,
         disconnect_rx: Option<watch::Receiver<bool>>,
     ) -> Self {
         Self {
             api,
             eth,
-            subscription_endpoint,
             is_osaka_active: OnceLock::new(),
             disconnect_rx,
         }
@@ -358,19 +356,25 @@ impl Inner {
             (PayloadStatusEnum::Valid, None) => payload_status.latest_valid_hash.ok_or_else(|| {
                 eyre!("set_latest_forkchoice_state: Valid status must have latest_valid_hash")
             }),
-            (PayloadStatusEnum::Syncing, _) if payload_status.latest_valid_hash.is_none() => {
-                // Engine API spec 8: SYNCING with null latestValidHash means the head
-                // references an unknown payload. Arc never hits this path because we
-                // always call new_payload before forkchoice_updated, so treat it as error.
-                Err(eyre!(
-                    "set_latest_forkchoice_state: headBlockHash={:?} references an unknown payload or a payload that can't be validated",
-                    head_block_hash
-                ))
+            (PayloadStatusEnum::Invalid { validation_error }, _) => {
+                Err(eyre::Report::new(ForkchoiceNotApplied {
+                    head_block_hash,
+                    verdict: ForkchoiceVerdict::Invalid { validation_error },
+                }))
             }
-            (status, _) => Err(eyre!(
-                "set_latest_forkchoice_state: Invalid payload status: {}",
-                status
-            )),
+            // Engine API spec 8: SYNCING with null latestValidHash means the head
+            // references an unknown payload. Arc always calls new_payload before
+            // forkchoice_updated, so neither SYNCING form is expected here.
+            (PayloadStatusEnum::Syncing, _) => Err(eyre::Report::new(ForkchoiceNotApplied {
+                head_block_hash,
+                verdict: ForkchoiceVerdict::Syncing,
+            })),
+            // ACCEPTED is a newPayload-only status; the decided path sends
+            // forkchoice alone, so the EL should never answer with it.
+            (PayloadStatusEnum::Accepted, _) => Err(eyre::Report::new(ForkchoiceNotApplied {
+                head_block_hash,
+                verdict: ForkchoiceVerdict::Accepted,
+            })),
         }
     }
 
@@ -378,6 +382,12 @@ impl Inner {
     /// - latest_block: The latest block to generate a new block on top of.
     /// - timestamp: Unix timestamp for when the payload is expected to be executed.
     ///   It should be greater than or equal to that of forkchoiceState.headBlockHash.
+    /// - suggested_fee_recipient / proposer: taken as `&Address` and `Address` to match how each
+    ///   reaches the call site. The fee recipient is borrowed from the caller; the proposer is a
+    ///   `Copy` field on the `EnginePayloadGenerator`. The type split also makes a swap of the two
+    ///   a compile error, since they are otherwise interchangeable addresses.
+    /// - proposer: The consensus proposer's address; the payload builder stamps it into the V1
+    ///   header's `proposer`.
     /// - deadline: Consensus budget for the whole sequence; extends the
     ///   per-call timeout floors when set (proposer path).
     pub async fn generate_block(
@@ -385,8 +395,9 @@ impl Inner {
         latest_block: &ExecutionBlock,
         timestamp: u64,
         suggested_fee_recipient: &Address,
+        proposer: Address,
         deadline: Option<EngineDeadline>,
-    ) -> eyre::Result<ExecutionPayloadV3> {
+    ) -> eyre::Result<ArcPayload> {
         debug!("🟠 Generating block on top of {}", latest_block.block_hash);
 
         let block_hash = latest_block.block_hash;
@@ -415,6 +426,7 @@ impl Inner {
 
             // EIP-7843 beacon slot number — Arc has no beacon chain.
             slot_number: None,
+            target_gas_limit: None,
         };
         // Build a new block on top of parent_hash
         //
@@ -432,7 +444,7 @@ impl Inner {
             .api
             .forkchoice_updated(
                 block_hash,
-                Some(payload_attributes),
+                Some(ArcPayloadAttributes::new(payload_attributes, proposer)),
                 EngineDeadline::resolve(deadline, ENGINE_FORKCHOICE_UPDATED_TIMEOUT),
             )
             .await
@@ -456,7 +468,7 @@ impl Inner {
                     ));
                 }
 
-                // Complete ExecutionPayloadV3 with all transactions and computed state
+                // Complete payload with all transactions and computed state
                 // See https://github.com/ethereum/consensus-specs/blob/v1.1.5/specs/merge/validator.md#block-proposal
                 let use_v5 = self.use_v5(timestamp);
                 // Resolved after forkchoice_updated, so time spent there
@@ -489,11 +501,11 @@ impl Inner {
     ///   set (proposer self-validation path).
     pub async fn notify_new_block(
         &self,
-        execution_payload: &ExecutionPayloadV3,
+        execution_payload: &ArcPayload,
         versioned_hashes: Vec<B256>,
         deadline: Option<EngineDeadline>,
     ) -> eyre::Result<PayloadStatus> {
-        let parent_block_hash = execution_payload.payload_inner.payload_inner.parent_hash;
+        let parent_block_hash = execution_payload.parent_hash();
         // Validate the block I just received.
         //
         // EL Process:
@@ -527,7 +539,7 @@ where
     async fn forkchoice_updated(
         &self,
         head_block_hash: BlockHash,
-        maybe_payload_attributes: Option<PayloadAttributes>,
+        maybe_payload_attributes: Option<ArcPayloadAttributes>,
         timeout: Duration,
     ) -> eyre::Result<ForkchoiceUpdated> {
         (**self)
@@ -540,13 +552,13 @@ where
         payload_id: AlloyPayloadId,
         use_v5: bool,
         timeout: Duration,
-    ) -> eyre::Result<ExecutionPayloadV3> {
+    ) -> eyre::Result<ArcPayload> {
         (**self).get_payload(payload_id, use_v5, timeout).await
     }
 
     async fn new_payload(
         &self,
-        execution_payload: &ExecutionPayloadV3,
+        execution_payload: &ArcPayload,
         versioned_hashes: Vec<B256>,
         parent_block_hash: BlockHash,
         timeout: Duration,
@@ -571,7 +583,7 @@ impl EngineAPI for Box<dyn EngineAPI> {
     async fn forkchoice_updated(
         &self,
         head_block_hash: BlockHash,
-        maybe_payload_attributes: Option<PayloadAttributes>,
+        maybe_payload_attributes: Option<ArcPayloadAttributes>,
         timeout: Duration,
     ) -> eyre::Result<ForkchoiceUpdated> {
         (**self)
@@ -584,13 +596,13 @@ impl EngineAPI for Box<dyn EngineAPI> {
         payload_id: AlloyPayloadId,
         use_v5: bool,
         timeout: Duration,
-    ) -> eyre::Result<ExecutionPayloadV3> {
+    ) -> eyre::Result<ArcPayload> {
         (**self).get_payload(payload_id, use_v5, timeout).await
     }
 
     async fn new_payload(
         &self,
-        execution_payload: &ExecutionPayloadV3,
+        execution_payload: &ArcPayload,
         versioned_hashes: Vec<B256>,
         parent_block_hash: BlockHash,
         timeout: Duration,
@@ -637,16 +649,12 @@ where
     async fn get_execution_payloads(
         &self,
         block_numbers: &[BlockNumberOrTag],
-    ) -> eyre::Result<Vec<Option<ExecutionPayloadV3>>> {
+    ) -> eyre::Result<Vec<Option<ArcPayload>>> {
         (**self).get_execution_payloads(block_numbers).await
     }
 
-    async fn txpool_status(&self) -> eyre::Result<TxpoolStatus> {
-        (**self).txpool_status().await
-    }
-
-    async fn txpool_inspect(&self) -> eyre::Result<TxpoolInspect> {
-        (**self).txpool_inspect().await
+    async fn is_address_blocklisted(&self, address: Address, block: BlockId) -> eyre::Result<bool> {
+        (**self).is_address_blocklisted(address, block).await
     }
 }
 
@@ -678,16 +686,12 @@ impl EthereumAPI for Box<dyn EthereumAPI> {
     async fn get_execution_payloads(
         &self,
         block_numbers: &[BlockNumberOrTag],
-    ) -> eyre::Result<Vec<Option<ExecutionPayloadV3>>> {
+    ) -> eyre::Result<Vec<Option<ArcPayload>>> {
         (**self).get_execution_payloads(block_numbers).await
     }
 
-    async fn txpool_status(&self) -> eyre::Result<TxpoolStatus> {
-        (**self).txpool_status().await
-    }
-
-    async fn txpool_inspect(&self) -> eyre::Result<TxpoolInspect> {
-        (**self).txpool_inspect().await
+    async fn is_address_blocklisted(&self, address: Address, block: BlockId) -> eyre::Result<bool> {
+        (**self).is_address_blocklisted(address, block).await
     }
 }
 
@@ -713,7 +717,6 @@ mod tests {
         let engine = Engine(Arc::new(Inner::new(
             Box::new(MockEngineAPI::new()),
             Box::new(MockEthereumAPI::new()),
-            None,
             Some(rx),
         )));
         (engine, tx)
@@ -734,15 +737,90 @@ mod tests {
         tx
     }
 
+    /// Builds an engine whose forkchoice update answers with `status`.
+    fn engine_answering_forkchoice(
+        status: PayloadStatusEnum,
+        latest_valid_hash: Option<BlockHash>,
+    ) -> Engine {
+        let mut api = MockEngineAPI::new();
+        api.expect_forkchoice_updated().returning(move |_, _, _| {
+            Ok(ForkchoiceUpdated {
+                payload_status: PayloadStatus {
+                    status: status.clone(),
+                    latest_valid_hash,
+                },
+                payload_id: None,
+            })
+        });
+        Engine::new(Box::new(api), Box::new(MockEthereumAPI::new()))
+    }
+
+    /// Every non-`VALID` status must reach the caller as a typed verdict. A
+    /// stringly-typed error would collapse a rejection of the block and an
+    /// execution layer that is merely behind into the same outcome.
+    #[rstest]
+    #[case(PayloadStatusEnum::Invalid { validation_error: "bad state root".to_string() }, true)]
+    #[case(PayloadStatusEnum::Syncing, false)]
+    #[case(PayloadStatusEnum::Accepted, false)]
+    #[tokio::test]
+    async fn forkchoice_reports_a_typed_verdict_for_every_non_valid_status(
+        #[case] status: PayloadStatusEnum,
+        #[case] expect_invalid: bool,
+    ) {
+        let head = BlockHash::repeat_byte(0x22);
+        let engine = engine_answering_forkchoice(status, Some(head));
+
+        let error = engine
+            .set_latest_forkchoice_state(head)
+            .await
+            .expect_err("a non-VALID status must not read as success");
+
+        let rejection = error
+            .chain()
+            .find_map(|cause| cause.downcast_ref::<ForkchoiceNotApplied>())
+            .expect("the status must survive as a typed cause");
+
+        assert_eq!(rejection.head_block_hash, head);
+        assert_eq!(rejection.verdict.is_invalid(), expect_invalid);
+    }
+
+    /// `SYNCING` with a null `latestValidHash` is a distinct Engine API case;
+    /// it must classify the same way as the form that carries a hash.
+    #[tokio::test]
+    async fn a_syncing_forkchoice_without_a_valid_hash_is_not_a_rejection() {
+        let head = BlockHash::repeat_byte(0x22);
+        let engine = engine_answering_forkchoice(PayloadStatusEnum::Syncing, None);
+
+        let error = engine.set_latest_forkchoice_state(head).await.unwrap_err();
+
+        let rejection = error
+            .chain()
+            .find_map(|cause| cause.downcast_ref::<ForkchoiceNotApplied>())
+            .expect("the status must survive as a typed cause");
+
+        assert!(!rejection.verdict.is_invalid());
+    }
+
+    #[tokio::test]
+    async fn a_valid_forkchoice_returns_the_latest_valid_hash() {
+        let head = BlockHash::repeat_byte(0x22);
+        let engine = engine_answering_forkchoice(PayloadStatusEnum::Valid, Some(head));
+
+        assert_eq!(
+            engine.set_latest_forkchoice_state(head).await.unwrap(),
+            head
+        );
+    }
+
     #[test]
     fn test_timestamp_now() {
         let now = Engine::timestamp_now();
         assert!(now > 0);
     }
 
-    fn test_payload() -> ExecutionPayloadV3 {
-        use alloy_rpc_types_engine::{ExecutionPayloadV1, ExecutionPayloadV2};
-        ExecutionPayloadV3 {
+    fn test_payload() -> ArcPayload {
+        use alloy_rpc_types_engine::{ExecutionPayloadV1, ExecutionPayloadV2, ExecutionPayloadV3};
+        ArcPayload::Legacy(ExecutionPayloadV3 {
             payload_inner: ExecutionPayloadV2 {
                 payload_inner: ExecutionPayloadV1 {
                     parent_hash: B256::ZERO,
@@ -764,7 +842,7 @@ mod tests {
             },
             blob_gas_used: 0,
             excess_blob_gas: 0,
-        }
+        })
     }
 
     fn parent_block() -> ExecutionBlock {
@@ -805,6 +883,7 @@ mod tests {
                 &parent_block(),
                 1000,
                 &Address::from(alloy_primitives::Address::ZERO),
+                Address::ZERO,
                 None,
             )
             .await
@@ -820,10 +899,54 @@ mod tests {
                 &parent_block(),
                 1000,
                 &Address::from(alloy_primitives::Address::ZERO),
+                Address::ZERO,
                 Some(deadline),
             )
             .await
             .expect("generate_block should succeed");
+    }
+
+    #[tokio::test]
+    async fn generate_block_forwards_the_proposer_into_the_payload_attributes() {
+        // The two timeout tests above discard the attributes in the mock, so nothing
+        // pins that `proposer` reaches them. Capture it here.
+        let proposer = Address::from(alloy_primitives::Address::repeat_byte(0x42));
+        let parent_hash = parent_block().block_hash;
+
+        let seen = Arc::new(std::sync::Mutex::new(None));
+        let seen_writer = Arc::clone(&seen);
+
+        let mut api = MockEngineAPI::new();
+        api.expect_forkchoice_updated()
+            .return_once(move |_, attrs, _| {
+                *seen_writer.lock().expect("lock is not poisoned") =
+                    attrs.as_ref().map(ArcPayloadAttributes::proposer);
+                Ok(ForkchoiceUpdated::new(PayloadStatus {
+                    status: PayloadStatusEnum::Valid,
+                    latest_valid_hash: Some(parent_hash),
+                })
+                .with_payload_id(AlloyPayloadId::new([1; 8])))
+            });
+        api.expect_get_payload()
+            .return_once(move |_, _, _| Ok(test_payload()));
+        let engine = Engine::new(Box::new(api), Box::new(MockEthereumAPI::new()));
+
+        engine
+            .generate_block(
+                &parent_block(),
+                1000,
+                &Address::from(alloy_primitives::Address::ZERO),
+                proposer,
+                None,
+            )
+            .await
+            .expect("generate_block should succeed");
+
+        assert_eq!(
+            *seen.lock().expect("lock is not poisoned"),
+            Some(proposer),
+            "the proposer must reach the payload attributes unchanged",
+        );
     }
 
     #[tokio::test]
@@ -949,12 +1072,6 @@ mod tests {
             engine.use_v5(0),
             "subsequent calls to set_is_osaka_active must be ignored"
         );
-    }
-
-    #[test]
-    fn test_subscription_endpoint_none_for_mock() {
-        let engine = mock_engine();
-        assert!(engine.subscription_endpoint().is_none());
     }
 
     #[tokio::test]

@@ -73,6 +73,68 @@ pub(crate) fn validate_node_volume(volume_type: Option<&str>, iops: Option<u32>)
     Ok(())
 }
 
+fn validate_consensus_params(cp: &ConsensusParamsOverride) -> Result<()> {
+    use arc_consensus_types::bounds;
+    use std::time::Duration;
+
+    let checks: &[(&str, Option<u64>, &bounds::Bounds)] = &[
+        (
+            "timeout_propose_ms",
+            cp.timeout_propose_ms,
+            &bounds::timeout_propose,
+        ),
+        (
+            "timeout_propose_delta_ms",
+            cp.timeout_propose_delta_ms,
+            &bounds::timeout_delta,
+        ),
+        (
+            "timeout_prevote_ms",
+            cp.timeout_prevote_ms,
+            &bounds::timeout_prevote,
+        ),
+        (
+            "timeout_prevote_delta_ms",
+            cp.timeout_prevote_delta_ms,
+            &bounds::timeout_delta,
+        ),
+        (
+            "timeout_precommit_ms",
+            cp.timeout_precommit_ms,
+            &bounds::timeout_precommit,
+        ),
+        (
+            "timeout_precommit_delta_ms",
+            cp.timeout_precommit_delta_ms,
+            &bounds::timeout_delta,
+        ),
+        (
+            "timeout_rebroadcast_ms",
+            cp.timeout_rebroadcast_ms,
+            &bounds::timeout_rebroadcast,
+        ),
+        (
+            "target_block_time_ms",
+            cp.target_block_time_ms,
+            &bounds::target_block_time,
+        ),
+    ];
+
+    for (name, value, bound) in checks {
+        if let Some(ms) = value {
+            let dur = Duration::from_millis(*ms);
+            if !bound.range.contains(&dur) {
+                bail!(
+                    "consensus_params.{name} = {ms}ms is out of bounds [{:?}..={:?}]",
+                    bound.range.start(),
+                    bound.range.end(),
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 fn validate_resource_limits(
     el_cpu_limit: Option<f64>,
     el_memory_limit_gb: Option<f64>,
@@ -96,6 +158,7 @@ fn validate_resource_limits(
 
 pub(crate) use generate::generate_manifests;
 pub(crate) use raw::is_validator;
+pub(crate) use raw::ConsensusParamsOverride;
 pub(crate) use subnets::Subnets;
 
 /// Structure for deserializing arc-remote-signer keys from JSON file.
@@ -117,9 +180,9 @@ static PREDEFINED_ARC_REMOTE_SIGNER_PUBLIC_KEYS: Lazy<Vec<String>> = Lazy::new(|
     parsed.keys
 });
 
-/// Get an arc-remote-signer public key by index (0-based).
-fn get_predefined_public_key(index: usize) -> &'static str {
-    &PREDEFINED_ARC_REMOTE_SIGNER_PUBLIC_KEYS[index]
+/// Get an arc-remote-signer public key by key ID.
+pub(crate) fn get_predefined_public_key(key_id: RemoteKeyId) -> &'static str {
+    &PREDEFINED_ARC_REMOTE_SIGNER_PUBLIC_KEYS[key_id.get() - 1]
 }
 
 /// Maximum number of nodes that can use remote signing service.
@@ -231,9 +294,16 @@ impl Default for ElBuilderConfig {
 pub struct ElEngineConfig {
     pub disable_state_cache: Option<bool>,
     pub cross_block_cache_size: Option<u64>,
-    pub persistence_threshold: u64,
-    pub memory_block_buffer_target: u64,
-    pub legacy_state_root: Option<bool>,
+    /// Unset emits no flag, so arc-node-execution's defaults
+    /// (`ARC_DEFAULT_NODE_FLAGS`) apply.
+    pub persistence_threshold: Option<u64>,
+    pub memory_block_buffer_target: Option<u64>,
+    /// `Option` so the unset default emits no flag, and
+    /// arc-node-execution's own default of 16 (`ARC_DEFAULT_NODE_FLAGS`)
+    /// applies; a bare `u64` default of 0 would violate reth's
+    /// `> persistence_threshold`.
+    pub persistence_backpressure_threshold: Option<u64>,
+    pub state_root_fallback: Option<bool>,
     pub share_sparse_trie_with_payload_builder: Option<bool>,
 }
 
@@ -244,6 +314,32 @@ pub struct ElEngineConfig {
 #[serde(deny_unknown_fields, default)]
 pub struct ElStorageConfig {
     pub v2: Option<bool>,
+}
+
+/// Execution layer (Reth) static file configuration overrides.
+///
+/// Fields mirror reth's `StaticFilesArgs` and correspond to `--static-files.*`
+/// CLI flags.
+#[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Default)]
+#[serde(deny_unknown_fields, default)]
+pub struct ElStaticFilesConfig {
+    pub blocks_per_file: ElBlocksPerFileConfig,
+}
+
+/// Number of blocks each static file jar holds, per segment.
+///
+/// Jars are the unit of history expiry, so a segment only loses data once the
+/// prune horizon clears a jar boundary. At reth's 500k default that never happens
+/// inside a test run. See `scenarios/examples/pruned-genesis.toml`.
+#[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Default)]
+#[serde(deny_unknown_fields, default)]
+pub struct ElBlocksPerFileConfig {
+    pub headers: Option<u64>,
+    pub transactions: Option<u64>,
+    pub receipts: Option<u64>,
+    pub transaction_senders: Option<u64>,
+    pub account_change_sets: Option<u64>,
+    pub storage_change_sets: Option<u64>,
 }
 
 /// Execution layer (Reth) gas price oracle configuration overrides.
@@ -308,15 +404,12 @@ impl Default for ElLogConfig {
 #[serde(deny_unknown_fields, default)]
 pub struct ElRpcConfig {
     pub txfeecap: u64,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub forwarder: Option<String>,
 }
 
 impl Default for ElRpcConfig {
     fn default() -> Self {
         Self {
             txfeecap: EL_DEFAULT_RPC_TXFEECAP,
-            forwarder: None,
         }
     }
 }
@@ -485,12 +578,14 @@ pub struct ElConfigOverride {
     pub log: ElLogConfig,
     pub rpc: ElRpcConfig,
     pub ws: ElWsConfig,
-    pub trusted_peers: Vec<String>,
+    /// Unset uses full mesh; `[]` uses no peers; a list uses only those peers.
+    pub trusted_peers: Option<Vec<String>>,
     pub trusted_only: bool,
     pub tx_propagation_policy: Option<String>,
     pub arc: ElArcConfig,
     pub prune: ElPruneConfig,
     pub storage: ElStorageConfig,
+    pub static_files: ElStaticFilesConfig,
 }
 
 impl Default for ElConfigOverride {
@@ -506,12 +601,13 @@ impl Default for ElConfigOverride {
             log: ElLogConfig::default(),
             rpc: ElRpcConfig::default(),
             ws: ElWsConfig::default(),
-            trusted_peers: Vec::default(),
+            trusted_peers: None,
             trusted_only: bool::default(),
             tx_propagation_policy: Option::default(),
             arc: ElArcConfig::default(),
             prune: ElPruneConfig::default(),
             storage: ElStorageConfig::default(),
+            static_files: ElStaticFilesConfig::default(),
         }
     }
 }
@@ -524,7 +620,6 @@ pub(crate) struct Manifest {
     pub description: Option<String>,
     pub latency_emulation: bool,
     pub monitoring_bind_host: Option<String>,
-    pub engine_api_connection: Option<EngineApiConnection>,
     /// Subnets derived from the manifest
     pub subnets: Subnets,
     /// Docker images for the consensus and execution layers, and their upgrade versions
@@ -534,7 +629,7 @@ pub(crate) struct Manifest {
     /// Custom node groups from the manifest, preserved in the order they are
     /// defined in the manifest.
     pub node_groups: IndexMap<String, Vec<String>>,
-    /// Execution layer initial hardfork name for the network (e.g. "zero3", "zero4", "zero5")
+    /// Execution layer initial hardfork name for the network (e.g. "zero8", "zero9")
     pub el_init_hardfork: Option<String>,
     /// EC2 instance type for validator/full nodes (remote only).
     pub node_size: Option<String>,
@@ -550,6 +645,9 @@ pub(crate) struct Manifest {
     /// ProtocolConfig blockGasLimit and genesis header gas limit.
     /// Defaults to 30_000_000 when unset.
     pub block_gas_limit: Option<u64>,
+    /// Per-field overrides for `ProtocolConfig.consensusParams` in the genesis.
+    /// Declare as `[consensus_params]` in the manifest TOML; omitted fields keep defaults.
+    pub consensus_params: Option<ConsensusParamsOverride>,
     /// Root EBS volume type for nodes (e.g. "gp3", "io2") (remote only).
     pub node_volume_type: Option<String>,
     /// Provisioned IOPS for the node root EBS volume (remote only).
@@ -583,13 +681,6 @@ impl Manifest {
             ..Default::default()
         }
     }
-}
-
-#[derive(Debug, Deserialize, Serialize, Clone, PartialEq)]
-#[serde(rename_all = "lowercase")]
-pub enum EngineApiConnection {
-    Ipc,
-    Rpc,
 }
 
 /// GossipSub configuration for a consensus layer node.
@@ -643,7 +734,8 @@ pub struct Node {
     /// GossipSub configuration overrides
     pub cl_gossipsub: ClGossipSubConfig,
 
-    /// Execution layer (Reth) trusted peers: node names or group names, resolved to enodes for --trusted-peers.
+    /// Execution layer trusted peer node or group names, resolved to enodes.
+    /// Unset uses full mesh; `[]` uses no peers; a list uses only those peers.
     pub el_trusted_peers: Option<Vec<String>>,
 
     /// Use the remote signing service for this node
@@ -655,6 +747,10 @@ pub struct Node {
 
     /// Node names to fetch blocks from in follow mode
     pub follow_endpoints: Vec<String>,
+
+    /// Start the EL with `--consensus-ipcpath` and point the CL's `--eth-socket` at it,
+    /// instead of sharing `--ipcpath` with other IPC clients
+    pub consensus_ipc: bool,
 
     /// Voting power for this validator in the genesis validator set.
     /// Only meaningful for validator nodes. When set, all validators must specify it.
@@ -672,6 +768,14 @@ pub struct Node {
     /// External validators are expected to be multi-hop in mesh health checks
     /// rather than fully-connected. Also applies to their dedicated sentries.
     pub external: bool,
+
+    /// Consensus layer upgrade image for this node or `None` to use the global
+    /// `image_cl_upgrade`.
+    pub image_cl_upgrade: Option<String>,
+
+    /// Execution layer upgrade image for this node or `None` to use the global
+    /// `image_el_upgrade`.
+    pub image_el_upgrade: Option<String>,
 
     /// Environment variables for the execution layer (Reth) container, merged
     /// from the global `el.env` table and this node's `el.env` overrides.
@@ -700,6 +804,15 @@ impl Node {
 
     pub fn follow(&self) -> bool {
         self.follow
+    }
+
+    /// Whether this node takes part in consensus. A node stays out of consensus
+    /// when it sets `cl.config.no_consensus`, or when it is a follow node, which
+    /// copies finished blocks over RPC from its `follow_endpoints` instead. The
+    /// node binary applies the same rule at startup, so quake's start order and
+    /// reports match what the node actually does.
+    pub fn consensus_enabled(&self) -> bool {
+        !self.cl_config.no_consensus && !self.follow
     }
 
     pub fn follow_endpoints(&self) -> &[String] {
@@ -756,6 +869,41 @@ impl Node {
                 .unwrap_or_else(|| global_el.to_string()),
         )
     }
+
+    /// Resolve the upgrade images for `perturb upgrade`: this node's
+    /// per-node/per-group override for each layer, else the given global
+    /// upgrade image. Returns `Some((cl, el))` when both resolve and `None`
+    /// when neither does; a partial pair is rejected so a node never renders
+    /// one upgrade container without the other.
+    pub fn resolve_upgrade_images(
+        &self,
+        name: &str,
+        global_cl_upgrade: Option<&str>,
+        global_el_upgrade: Option<&str>,
+    ) -> Result<Option<(String, String)>> {
+        let cl = self
+            .image_cl_upgrade
+            .clone()
+            .or_else(|| global_cl_upgrade.map(str::to_string));
+        let el = self
+            .image_el_upgrade
+            .clone()
+            .or_else(|| global_el_upgrade.map(str::to_string));
+        match (cl, el) {
+            (Some(cl), Some(el)) => Ok(Some((cl, el))),
+            (None, None) => Ok(None),
+            (Some(_), None) => bail!(
+                "node '{name}': an upgrade image is set for the consensus layer \
+                 but not the execution layer; set image_cl_upgrade and \
+                 image_el_upgrade together or neither"
+            ),
+            (None, Some(_)) => bail!(
+                "node '{name}': an upgrade image is set for the execution layer \
+                 but not the consensus layer; set image_cl_upgrade and \
+                 image_el_upgrade together or neither"
+            ),
+        }
+    }
 }
 
 #[derive(Debug, Deserialize, Serialize, PartialEq, Eq, Clone, Default)]
@@ -787,6 +935,26 @@ impl Manifest {
             path,
             toml::to_string(&raw_manifest).context("Failed to serialize manifest")?,
         )?;
+        Ok(())
+    }
+
+    /// Per-node upgrade images need the `_u` compose services that only local
+    /// infrastructure generates; reject them for remote testnets, mirroring the
+    /// global-image guard in [`DockerImages::to_remote`]. A `[group_images.*]`
+    /// entry is flattened into these per-node fields during the
+    /// `RawManifest` -> `Manifest` conversion, so both sources are caught.
+    pub(crate) fn ensure_no_remote_per_node_upgrade(&self) -> Result<()> {
+        if let Some((name, _)) = self
+            .nodes
+            .iter()
+            .find(|(_, n)| n.image_cl_upgrade.is_some() || n.image_el_upgrade.is_some())
+        {
+            bail!(
+                "Per-node upgrade images are not supported in remote \
+                 infrastructure (node '{name}', set via a [nodes.{name}] \
+                 upgrade override or a [group_images.<group>] entry)"
+            );
+        }
         Ok(())
     }
 
@@ -895,6 +1063,9 @@ impl Manifest {
             if gb < MIN_DISK_GB {
                 bail!("cc_disk_gb must be at least {MIN_DISK_GB} (got {gb})");
             }
+        }
+        if let Some(cp) = &self.consensus_params {
+            validate_consensus_params(cp)?;
         }
         validate_node_volume(self.node_volume_type.as_deref(), self.node_volume_iops)?;
         validate_resource_limits(
@@ -1091,8 +1262,7 @@ impl Manifest {
 
         for (i, node) in self.nodes.values().enumerate() {
             if let Some(key_id) = node.remote_signer {
-                let key_idx = key_id.get() - 1; // Convert to 0-based index
-                overrides.insert(i + 1, get_predefined_public_key(key_idx).to_string());
+                overrides.insert(i + 1, get_predefined_public_key(key_id).to_string());
             }
         }
 
@@ -1191,12 +1361,16 @@ pub(crate) struct DockerImages {
     pub el_upgrade: Option<String>,
 }
 
-/// Per-node or per-node-group CL/EL image override for mixed-version networks.
-/// Absent fields fall back to the global manifest images.
+/// Per-node or per-node-group image override for mixed-version networks,
+/// covering both the base (`image_cl`/`image_el`) and upgrade
+/// (`image_cl_upgrade`/`image_el_upgrade`) images. Absent fields fall back to
+/// the global manifest images.
 #[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Default)]
 pub(crate) struct ImageOverride {
     pub image_cl: Option<String>,
     pub image_el: Option<String>,
+    pub image_cl_upgrade: Option<String>,
+    pub image_el_upgrade: Option<String>,
 }
 
 impl DockerImages {
@@ -1288,7 +1462,6 @@ mod tests {
         // Check first-level keys
         assert_eq!(manifest.name, Some("testnet".to_string()));
         assert_eq!(manifest.description, Some("test".to_string()));
-        assert!(manifest.engine_api_connection.is_none());
 
         let expected_node_names = vec!["validator1", "validator2", "full1", "full2", "validator3"];
         let expected_types = vec![
@@ -1505,6 +1678,197 @@ mod tests {
     }
 
     #[test]
+    fn test_rejects_pre_v0_5_0_per_node_cl_upgrade_image() {
+        let str = r#"
+        [nodes.validator1]
+        image_cl_upgrade = "arc_consensus:v0.4.0"
+        "#;
+        let err = Manifest::from_string(str).unwrap_err();
+        assert!(
+            err.to_string().contains("predates v0.5.0"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn test_per_node_upgrade_image_override() {
+        let str = r#"
+        image_cl_upgrade = "arc_consensus:global"
+        image_el_upgrade = "arc_execution:global"
+        [nodes.validator1]
+        image_cl_upgrade = "arc_consensus:v1"
+        image_el_upgrade = "arc_execution:v1"
+        [nodes.validator2]
+        "#;
+        let manifest = Manifest::from_string(str).unwrap();
+
+        assert_eq!(
+            manifest.nodes["validator1"].image_cl_upgrade,
+            Some("arc_consensus:v1".to_string())
+        );
+        assert_eq!(
+            manifest.nodes["validator1"].image_el_upgrade,
+            Some("arc_execution:v1".to_string())
+        );
+
+        // No override stays None; the global upgrade image is applied later
+        // (nodes.rs).
+        assert!(manifest.nodes["validator2"].image_cl_upgrade.is_none());
+        assert!(manifest.nodes["validator2"].image_el_upgrade.is_none());
+    }
+
+    #[test]
+    fn test_group_upgrade_image_override_applies_to_members() {
+        let str = r#"
+        [node_groups]
+        OLDIES = ["validator1"]
+        [group_images.OLDIES]
+        image_cl_upgrade = "arc_consensus:0.6.0"
+        image_el_upgrade = "arc_execution:0.6.0"
+        [nodes.validator1]
+        [nodes.validator2]
+        "#;
+        let manifest = Manifest::from_string(str).unwrap();
+        assert_eq!(
+            manifest.nodes["validator1"].image_cl_upgrade,
+            Some("arc_consensus:0.6.0".to_string())
+        );
+        assert_eq!(
+            manifest.nodes["validator1"].image_el_upgrade,
+            Some("arc_execution:0.6.0".to_string())
+        );
+        assert!(manifest.nodes["validator2"].image_cl_upgrade.is_none());
+    }
+
+    #[test]
+    fn test_per_node_upgrade_overrides_group() {
+        let str = r#"
+        [node_groups]
+        OLDIES = ["validator1"]
+        [group_images.OLDIES]
+        image_cl_upgrade = "arc_consensus:0.6.0"
+        image_el_upgrade = "arc_execution:0.6.0"
+        [nodes.validator1]
+        image_cl_upgrade = "arc_consensus:0.7.0"
+        image_el_upgrade = "arc_execution:0.7.0"
+        "#;
+        let manifest = Manifest::from_string(str).unwrap();
+        // The inline node override wins over the group override.
+        assert_eq!(
+            manifest.nodes["validator1"].image_cl_upgrade,
+            Some("arc_consensus:0.7.0".to_string())
+        );
+        assert_eq!(
+            manifest.nodes["validator1"].image_el_upgrade,
+            Some("arc_execution:0.7.0".to_string())
+        );
+    }
+
+    #[test]
+    fn test_resolve_upgrade_images_rejects_partial() {
+        // A CL upgrade image with no EL upgrade (and no global EL fallback) is a
+        // partial pair and must be rejected.
+        let node = Node {
+            image_cl_upgrade: Some("arc_consensus:v1".to_string()),
+            ..Node::default()
+        };
+        let err = node
+            .resolve_upgrade_images("validator1", None, None)
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("execution layer"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn test_group_partial_upgrade_pair_rejected() {
+        // A group that sets only image_cl_upgrade flattens to a member with a
+        // CL upgrade and no EL upgrade. from_string does not reject this — the
+        // partial pair is caught by resolve_upgrade_images at node build.
+        let str = r#"
+        [node_groups]
+        OLDIES = ["validator1"]
+        [group_images.OLDIES]
+        image_cl_upgrade = "arc_consensus:0.6.0"
+        [nodes.validator1]
+        "#;
+        let manifest = Manifest::from_string(str).unwrap();
+        assert_eq!(
+            manifest.nodes["validator1"].image_cl_upgrade,
+            Some("arc_consensus:0.6.0".to_string())
+        );
+        assert!(manifest.nodes["validator1"].image_el_upgrade.is_none());
+
+        let err = manifest.nodes["validator1"]
+            .resolve_upgrade_images("validator1", None, None)
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("execution layer"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn test_resolve_upgrade_images_fills_from_global() {
+        // Overriding only CL is coherent when the global supplies EL.
+        let node = Node {
+            image_cl_upgrade: Some("arc_consensus:v1".to_string()),
+            ..Node::default()
+        };
+        let (cl, el) = node
+            .resolve_upgrade_images("validator1", None, Some("arc_execution:global"))
+            .unwrap()
+            .expect("both layers resolve");
+        assert_eq!(cl, "arc_consensus:v1");
+        assert_eq!(el, "arc_execution:global");
+    }
+
+    #[test]
+    fn test_resolve_upgrade_images_none_when_unset() {
+        let node = Node::default();
+        assert!(node
+            .resolve_upgrade_images("v", None, None)
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn test_per_node_upgrade_rejected_for_remote() {
+        let str = r#"
+        [nodes.validator1]
+        image_cl_upgrade = "arc_consensus:v1"
+        image_el_upgrade = "arc_execution:v1"
+        "#;
+        let manifest = Manifest::from_string(str).unwrap();
+        let err = manifest.ensure_no_remote_per_node_upgrade().unwrap_err();
+        assert!(
+            err.to_string().contains("remote infrastructure"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn test_group_upgrade_rejected_for_remote() {
+        // A group-sourced upgrade image is flattened into the member's
+        // per-node fields, so the remote guard must reject it too.
+        let str = r#"
+        [node_groups]
+        OLDIES = ["validator1"]
+        [group_images.OLDIES]
+        image_cl_upgrade = "arc_consensus:v1"
+        image_el_upgrade = "arc_execution:v1"
+        [nodes.validator1]
+        "#;
+        let manifest = Manifest::from_string(str).unwrap();
+        let err = manifest.ensure_no_remote_per_node_upgrade().unwrap_err();
+        assert!(
+            err.to_string().contains("remote infrastructure"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
     fn test_load_manifest_without_latency_emulation() {
         let str = r#"
         latency_emulation = false
@@ -1552,18 +1916,11 @@ mod tests {
     #[test]
     fn test_load_manifest_with_top_level_settings() {
         let str = r#"
-        engine_api_connection = "rpc"
         image_cl = "arc_consensus:latest"
         [nodes.validator1]
         "#;
         let manifest = Manifest::from_string(str).unwrap();
 
-        // Check engine API connection
-        assert!(manifest.engine_api_connection.is_some());
-        assert!(matches!(
-            manifest.engine_api_connection,
-            Some(EngineApiConnection::Rpc)
-        ));
         assert!(manifest.images.cl.is_some());
         assert_eq!(manifest.images.cl, Some("arc_consensus:latest".to_string()));
     }
@@ -1839,6 +2196,30 @@ mod tests {
             .el_cli_flags()
             .unwrap()
             .contains(&"--txpool.nolocals".to_string()));
+    }
+
+    #[test]
+    fn test_persistence_backpressure_threshold_override() {
+        // Set: emits the reth flag. Unset: omits it so
+        // arc-node-execution's default 16 applies.
+        let set = r#"
+        [nodes.validator1]
+        el.config.engine.persistence_backpressure_threshold = 100000
+        "#;
+        let flags = Manifest::from_string(set).unwrap().nodes["validator1"]
+            .el_cli_flags()
+            .unwrap();
+        assert!(flags.contains(&"--engine.persistence-backpressure-threshold=100000".to_string()));
+
+        let unset = r#"
+        [nodes.validator1]
+        "#;
+        let flags = Manifest::from_string(unset).unwrap().nodes["validator1"]
+            .el_cli_flags()
+            .unwrap();
+        assert!(!flags
+            .iter()
+            .any(|f| f.contains("persistence-backpressure-threshold")));
     }
 
     #[test]
@@ -2132,11 +2513,15 @@ mod tests {
             .any(|f| f.contains("disable-discovery")));
 
         // validator2: inherits all defaults unchanged
-        // (just checking a subset of them here).
-        assert!(manifest.nodes["validator2"]
+        // (just checking a subset of them here). Persistence flags are left
+        // to arc-node-execution's defaults.
+        assert!(!manifest.nodes["validator2"]
             .el_cli_flags()
             .unwrap()
-            .contains(&"--engine.persistence-threshold=0".to_string()));
+            .iter()
+            .any(
+                |f| f.contains("persistence-threshold") || f.contains("memory-block-buffer-target")
+            ));
         assert!(manifest.nodes["validator2"]
             .el_cli_flags()
             .unwrap()
@@ -2339,31 +2724,17 @@ mod tests {
     }
 
     #[test]
-    fn test_rpc_forwarder_set() {
+    fn test_rpc_forwarder_is_rejected() {
         let str = r#"
         [nodes.validator1]
         el.config.rpc.forwarder = "http://sentry:8545"
         "#;
-        let manifest = Manifest::from_string(str).unwrap();
-
-        assert!(manifest.nodes["validator1"]
-            .el_cli_flags()
-            .unwrap()
-            .contains(&"--rpc.forwarder=http://sentry:8545".to_string()));
-    }
-
-    #[test]
-    fn test_rpc_forwarder_omitted_when_unset() {
-        let str = r#"
-        [nodes.validator1]
-        "#;
-        let manifest = Manifest::from_string(str).unwrap();
-
-        assert!(!manifest.nodes["validator1"]
-            .el_cli_flags()
-            .unwrap()
-            .iter()
-            .any(|f| f.contains("rpc.forwarder")));
+        let err = Manifest::from_string(str).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("forwarder") || msg.contains("unknown field"),
+            "rpc.forwarder should be rejected, got: {msg}"
+        );
     }
 
     #[test]
@@ -2924,6 +3295,7 @@ mod tests {
     #[test]
     fn test_scenario_toml_files_are_valid() {
         unsafe { env::set_var("IMAGE_REGISTRY_URL", "ghcr.io/test-org/test-repo") };
+        unsafe { env::set_var("QUAKE_IMAGE_TAG", "quake-deadbeef-dev") };
         let scenarios_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("scenarios");
         let toml_files: Vec<_> = [
             scenarios_dir.as_path(),
@@ -2951,7 +3323,74 @@ mod tests {
                 panic!("Failed to create Manifest from {}: {}", path.display(), e)
             });
         }
+
+        let upgrade = Manifest::from_file(&scenarios_dir.join("examples/5nodes_upgrade.toml"))
+            .expect("5nodes_upgrade.toml should load");
+        assert_eq!(upgrade.el_init_hardfork.as_deref(), Some("zero6"));
+        assert_eq!(
+            upgrade.images.cl.as_deref(),
+            Some("ghcr.io/test-org/test-repo/arc-consensus:latest")
+        );
+        assert_eq!(
+            upgrade.images.el.as_deref(),
+            Some("ghcr.io/test-org/test-repo/arc-execution:latest")
+        );
+        assert_eq!(
+            upgrade.images.cl_upgrade.as_deref(),
+            Some("arc_consensus:latest")
+        );
+        assert_eq!(
+            upgrade.images.el_upgrade.as_deref(),
+            Some("arc_execution:latest")
+        );
+        assert_eq!(
+            upgrade.nodes["validator1"].image_cl_upgrade.as_deref(),
+            Some("ghcr.io/test-org/test-repo/arc-consensus:latest")
+        );
+        assert_eq!(
+            upgrade.nodes["validator1"].image_el_upgrade.as_deref(),
+            Some("ghcr.io/test-org/test-repo/arc-execution:latest")
+        );
+        assert!(upgrade.nodes["validator2"].image_cl_upgrade.is_none());
+
         unsafe { env::remove_var("IMAGE_REGISTRY_URL") };
+        unsafe { env::remove_var("QUAKE_IMAGE_TAG") };
+    }
+
+    /// The GHCR variant must resolve both node images to `ghcr.io` refs so Quake
+    /// pulls them and builds none (the all-remote case that leaves arc_builders.yaml
+    /// with no services), and it must stay in step with the base scenario it mirrors.
+    #[test]
+    fn localdev_ghcr_scenario_pulls_all_images() {
+        unsafe { env::set_var("IMAGE_REGISTRY_URL", "ghcr.io/test-org/test-repo") };
+        unsafe { env::set_var("QUAKE_IMAGE_TAG", "quake-deadbeef-dev") };
+        let scenarios = Path::new(env!("CARGO_MANIFEST_DIR")).join("scenarios");
+        let manifest = Manifest::from_file(&scenarios.join("localdev-ghcr.toml"))
+            .expect("localdev-ghcr.toml should load");
+
+        let cl = manifest.images.cl.clone().expect("cl image override");
+        let el = manifest.images.el.clone().expect("el image override");
+        assert_eq!(
+            cl,
+            "ghcr.io/test-org/test-repo/arc-consensus:quake-deadbeef-dev"
+        );
+        assert_eq!(
+            el,
+            "ghcr.io/test-org/test-repo/arc-execution:quake-deadbeef-dev"
+        );
+
+        // The ghcr variant must stay in step with the base scenario except for the
+        // pulled image refs. Neutralize those, then compare the whole structure so a
+        // drifted fee recipient, node set, or config flag fails with a readable diff.
+        let base = Manifest::from_file(&scenarios.join("localdev.toml"))
+            .expect("base localdev.toml should load");
+        let mut normalized = manifest.clone();
+        normalized.images.cl = base.images.cl.clone();
+        normalized.images.el = base.images.el.clone();
+        assert_eq!(normalized, base);
+
+        unsafe { env::remove_var("IMAGE_REGISTRY_URL") };
+        unsafe { env::remove_var("QUAKE_IMAGE_TAG") };
     }
 
     #[test]
@@ -3132,5 +3571,194 @@ mod tests {
     fn validate_resource_limits_rejects_negative_memory() {
         let err = validate_resource_limits(None, Some(-2.0), None, None).unwrap_err();
         assert!(err.to_string().contains("el_memory_limit_gb"));
+    }
+
+    #[test]
+    fn validate_consensus_params_accepts_values_within_bounds() {
+        use arc_consensus_types::bounds;
+        let cp = ConsensusParamsOverride {
+            timeout_propose_ms: Some(bounds::timeout_propose.default.as_millis() as u64),
+            timeout_propose_delta_ms: Some(bounds::timeout_delta.default.as_millis() as u64),
+            timeout_prevote_ms: Some(bounds::timeout_prevote.default.as_millis() as u64),
+            timeout_prevote_delta_ms: Some(bounds::timeout_delta.default.as_millis() as u64),
+            timeout_precommit_ms: Some(bounds::timeout_precommit.default.as_millis() as u64),
+            timeout_precommit_delta_ms: Some(bounds::timeout_delta.default.as_millis() as u64),
+            timeout_rebroadcast_ms: Some(bounds::timeout_rebroadcast.default.as_millis() as u64),
+            target_block_time_ms: Some(bounds::target_block_time.default.as_millis() as u64),
+        };
+        assert!(validate_consensus_params(&cp).is_ok());
+    }
+
+    #[test]
+    fn validate_consensus_params_accepts_boundary_values() {
+        use arc_consensus_types::bounds;
+        // Each field at its minimum bound
+        let cp_min = ConsensusParamsOverride {
+            timeout_propose_ms: Some(bounds::timeout_propose.range.start().as_millis() as u64),
+            timeout_propose_delta_ms: Some(bounds::timeout_delta.range.start().as_millis() as u64),
+            timeout_prevote_ms: Some(bounds::timeout_prevote.range.start().as_millis() as u64),
+            timeout_prevote_delta_ms: Some(bounds::timeout_delta.range.start().as_millis() as u64),
+            timeout_precommit_ms: Some(bounds::timeout_precommit.range.start().as_millis() as u64),
+            timeout_precommit_delta_ms: Some(bounds::timeout_delta.range.start().as_millis() as u64),
+            timeout_rebroadcast_ms: Some(
+                bounds::timeout_rebroadcast.range.start().as_millis() as u64
+            ),
+            target_block_time_ms: Some(bounds::target_block_time.range.start().as_millis() as u64),
+        };
+        assert!(validate_consensus_params(&cp_min).is_ok());
+        // Each field at its maximum bound
+        let cp_max = ConsensusParamsOverride {
+            timeout_propose_ms: Some(bounds::timeout_propose.range.end().as_millis() as u64),
+            timeout_propose_delta_ms: Some(bounds::timeout_delta.range.end().as_millis() as u64),
+            timeout_prevote_ms: Some(bounds::timeout_prevote.range.end().as_millis() as u64),
+            timeout_prevote_delta_ms: Some(bounds::timeout_delta.range.end().as_millis() as u64),
+            timeout_precommit_ms: Some(bounds::timeout_precommit.range.end().as_millis() as u64),
+            timeout_precommit_delta_ms: Some(bounds::timeout_delta.range.end().as_millis() as u64),
+            timeout_rebroadcast_ms: Some(bounds::timeout_rebroadcast.range.end().as_millis() as u64),
+            target_block_time_ms: Some(bounds::target_block_time.range.end().as_millis() as u64),
+        };
+        assert!(validate_consensus_params(&cp_max).is_ok());
+    }
+
+    #[test]
+    fn validate_consensus_params_rejects_below_minimum() {
+        use arc_consensus_types::bounds;
+        // target_block_time_ms is excluded: its minimum is 0ms, which has no representable u64 below it.
+        macro_rules! check {
+            ($field:ident, $bound:expr) => {
+                let ms = $bound.range.start().as_millis() as u64 - 1;
+                let cp = ConsensusParamsOverride {
+                    $field: Some(ms),
+                    ..Default::default()
+                };
+                let err = validate_consensus_params(&cp).unwrap_err();
+                assert!(
+                    err.to_string().contains(stringify!($field)),
+                    "expected error to mention {}, got: {err}",
+                    stringify!($field)
+                );
+            };
+        }
+        check!(timeout_propose_ms, bounds::timeout_propose);
+        check!(timeout_propose_delta_ms, bounds::timeout_delta);
+        check!(timeout_prevote_ms, bounds::timeout_prevote);
+        check!(timeout_prevote_delta_ms, bounds::timeout_delta);
+        check!(timeout_precommit_ms, bounds::timeout_precommit);
+        check!(timeout_precommit_delta_ms, bounds::timeout_delta);
+        check!(timeout_rebroadcast_ms, bounds::timeout_rebroadcast);
+    }
+
+    #[test]
+    fn validate_consensus_params_rejects_above_maximum() {
+        use arc_consensus_types::bounds;
+        macro_rules! check {
+            ($field:ident, $bound:expr) => {
+                let ms = $bound.range.end().as_millis() as u64 + 1;
+                let cp = ConsensusParamsOverride {
+                    $field: Some(ms),
+                    ..Default::default()
+                };
+                let err = validate_consensus_params(&cp).unwrap_err();
+                assert!(
+                    err.to_string().contains(stringify!($field)),
+                    "expected error to mention {}, got: {err}",
+                    stringify!($field)
+                );
+            };
+        }
+        check!(timeout_propose_ms, bounds::timeout_propose);
+        check!(timeout_propose_delta_ms, bounds::timeout_delta);
+        check!(timeout_prevote_ms, bounds::timeout_prevote);
+        check!(timeout_prevote_delta_ms, bounds::timeout_delta);
+        check!(timeout_precommit_ms, bounds::timeout_precommit);
+        check!(timeout_precommit_delta_ms, bounds::timeout_delta);
+        check!(timeout_rebroadcast_ms, bounds::timeout_rebroadcast);
+        check!(target_block_time_ms, bounds::target_block_time);
+    }
+
+    #[test]
+    fn validate_consensus_params_accepts_none_fields() {
+        // Omitted fields are not validated — only Some values are checked.
+        assert!(validate_consensus_params(&ConsensusParamsOverride::default()).is_ok());
+    }
+
+    /// The pipeline-sync A/B example scenario must load and wire the pipeline
+    /// flags onto the pipeline node while leaving the baseline node with pipeline
+    /// sync off. Both full nodes join at the same height so the sync-speed
+    /// comparison is apples-to-apples. Guards against the example drifting from
+    /// the StartCmd field names.
+    #[test]
+    fn pipeline_sync_example_scenario_wires_flags() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("scenarios")
+            .join("examples")
+            .join("pipeline-sync.toml");
+        let manifest = Manifest::from_file(&path).expect("pipeline-sync.toml should load");
+
+        let pipeline_node = &manifest.nodes["full-pipeline"];
+        let pipeline = &pipeline_node.cl_config;
+        assert!(
+            pipeline.pipeline_sync,
+            "pipeline node must enable pipeline sync"
+        );
+        assert_eq!(pipeline.pipeline_sync_min_gap, 32);
+        assert_eq!(
+            pipeline.pipeline_sync_peer_probe_timeout,
+            std::time::Duration::from_secs(30)
+        );
+        assert_eq!(
+            pipeline_node.start_at,
+            Some(50),
+            "pipeline node must join the established network at height 50"
+        );
+        assert_eq!(pipeline_node.node_type, NodeType::NonValidator);
+
+        let baseline_node = &manifest.nodes["full-baseline"];
+        assert!(
+            !baseline_node.cl_config.pipeline_sync,
+            "baseline node must keep pipeline sync off (control arm)"
+        );
+        assert_eq!(
+            baseline_node.start_at,
+            Some(50),
+            "baseline node must join at the same height as the pipeline node"
+        );
+        assert_eq!(baseline_node.node_type, NodeType::NonValidator);
+
+        // Follow (RPC-sync) node: pipeline sync must also engage here, and it
+        // MUST have explicit EL trusted peers (validators) — follow nodes
+        // otherwise get no devp2p peers, so pipeline-sync EL backfill would stall.
+        let follow_node = &manifest.nodes["follow"];
+        assert!(follow_node.follow, "follow node must run in follow mode");
+        assert!(
+            follow_node.cl_config.pipeline_sync,
+            "follow node must enable pipeline sync"
+        );
+        assert_eq!(
+            follow_node.start_at,
+            Some(50),
+            "follow node must join at the same height as the other full nodes"
+        );
+        assert_eq!(
+            follow_node.el_trusted_peers,
+            Some(vec![
+                "validator1".to_string(),
+                "validator2".to_string(),
+                "validator3".to_string(),
+                "validator4".to_string(),
+            ]),
+            "follow node must peer its EL with the validators for pipeline-sync backfill"
+        );
+        assert_eq!(
+            follow_node.cl_prune_preset,
+            Some(ClPruningPreset::Full),
+            "follow node must prune certificates so pipeline sync is effective"
+        );
+
+        assert_eq!(
+            pipeline_node.cl_prune_preset,
+            Some(ClPruningPreset::Full),
+            "pipeline node must prune certificates so pipeline sync is effective"
+        );
     }
 }

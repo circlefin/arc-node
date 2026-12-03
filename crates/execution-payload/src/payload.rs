@@ -24,6 +24,7 @@
 use alloy_primitives::U256;
 use alloy_primitives::{hex, TxHash, B256};
 use alloy_rlp::Encodable;
+use arc_primitives::{ArcBlock, ArcPrimitives, ArcTxEnvelope};
 use eyre::Result;
 use reth_basic_payload_builder::{
     is_better_payload, BuildArguments, BuildOutcome, HeaderForPayload, MissingPayloadBehaviour,
@@ -33,9 +34,7 @@ use reth_chainspec::{ChainSpecProvider, EthChainSpec, EthereumHardforks};
 use reth_consensus_common::validation::MAX_RLP_BLOCK_SIZE;
 use reth_errors::{BlockExecutionError, BlockValidationError, ConsensusError};
 use reth_ethereum::trie::updates::TrieUpdates;
-use reth_ethereum_engine_primitives::EthPayloadAttributes;
 use reth_ethereum_payload_builder::EthereumBuilderConfig;
-use reth_ethereum_primitives::{EthPrimitives, TransactionSigned};
 use reth_evm::{
     execute::{BlockBuilder, BlockBuilderOutcome, BlockExecutor},
     ConfigureEvm, Evm, NextBlockEnvAttributes,
@@ -47,16 +46,16 @@ use reth_node_api::{NodeTypes, PrimitivesTy};
 use reth_node_builder::{
     components::PayloadBuilderBuilder, node::FullNodeTypes, BuilderContext, PayloadBuilderConfig,
 };
-use reth_payload_builder::{BlobSidecars, EthBuiltPayload};
 use reth_payload_primitives::PayloadBuilderError;
 use reth_primitives_traits::transaction::error::InvalidTransactionError;
+use reth_primitives_traits::{AlloyBlockHeader, RecoveredBlock, SealedBlock};
 use reth_revm::{database::StateProviderDatabase, db::State};
-use reth_storage_api::{StateProviderBox, StateProviderFactory};
+use reth_storage_api::{EvmStateProvider, StateProvider, StateProviderFactory};
 use reth_transaction_pool::{
     error::InvalidPoolTransactionError, BestTransactions, BestTransactionsAttributes,
     PoolTransaction, TransactionPool, ValidPoolTransaction,
 };
-use reth_trie_parallel::state_root_task::StateRootHandle;
+use reth_trie_parallel::state_root_task::PayloadStateRootHandle;
 use revm::context_interface::result::InvalidTransaction;
 use revm::context_interface::Block as _;
 use std::{
@@ -68,7 +67,11 @@ use tracing::{debug, error, info, trace, warn};
 
 use crate::builder::UnprocessableTransactionError;
 use crate::metrics::PayloadBuildMetrics;
+use crate::ArcBuiltPayload;
+use arc_consensus_types::header::ArcHeader;
+use arc_consensus_types::payload_attributes::ArcPayloadAttributes;
 use arc_execution_txpool::InvalidTxList;
+use arc_precompiles::block_executor_ext::FlushBeforeRootFinalize;
 use arc_precompiles::helpers::ERR_BLOCKED_ADDRESS;
 
 type BestTransactionsIter<Pool> = Box<
@@ -104,7 +107,7 @@ impl<Node, Pool, EvmCfg> PayloadBuilderBuilder<Node, Pool, EvmCfg>
     for ArcNetworkPayloadBuilderBuilder
 where
     Node: FullNodeTypes,
-    Node::Types: NodeTypes<ChainSpec: EthereumHardforks, Primitives = EthPrimitives>,
+    Node::Types: NodeTypes<ChainSpec: EthereumHardforks, Primitives = ArcPrimitives>,
     Pool: TransactionPool<Transaction: PoolTransaction<Consensus = reth_node_api::TxTy<Node::Types>>>
         + Unpin
         + 'static,
@@ -114,9 +117,10 @@ where
         > + Clone
         + Send
         + 'static,
+    EvmCfg::BlockExecutorFactory: FlushBeforeRootFinalize,
     <Node::Types as NodeTypes>::Payload: reth_node_api::PayloadTypes<
-        BuiltPayload = EthBuiltPayload,
-        PayloadAttributes = reth_ethereum_engine_primitives::EthPayloadAttributes,
+        BuiltPayload = ArcBuiltPayload,
+        PayloadAttributes = ArcPayloadAttributes,
     >,
 {
     type PayloadBuilder = InvalidTxFilteringPayloadBuilder<
@@ -441,17 +445,18 @@ impl<Pool, Client, EvmConfig> ArcEthereumPayloadBuilder<Pool, Client, EvmConfig>
 impl<Pool, Client, EvmConfig> RethPayloadBuilder
     for ArcEthereumPayloadBuilder<Pool, Client, EvmConfig>
 where
-    EvmConfig: ConfigureEvm<Primitives = EthPrimitives, NextBlockEnvCtx = NextBlockEnvAttributes>,
+    EvmConfig: ConfigureEvm<Primitives = ArcPrimitives, NextBlockEnvCtx = NextBlockEnvAttributes>,
+    EvmConfig::BlockExecutorFactory: FlushBeforeRootFinalize,
     Client: StateProviderFactory + ChainSpecProvider<ChainSpec: EthereumHardforks> + Clone,
-    Pool: TransactionPool<Transaction: PoolTransaction<Consensus = TransactionSigned>>,
+    Pool: TransactionPool<Transaction: PoolTransaction<Consensus = ArcTxEnvelope>>,
 {
-    type Attributes = EthPayloadAttributes;
-    type BuiltPayload = EthBuiltPayload;
+    type Attributes = ArcPayloadAttributes;
+    type BuiltPayload = ArcBuiltPayload;
 
     fn try_build(
         &self,
-        args: BuildArguments<EthPayloadAttributes, EthBuiltPayload>,
-    ) -> Result<BuildOutcome<EthBuiltPayload>, PayloadBuilderError> {
+        args: BuildArguments<ArcPayloadAttributes, ArcBuiltPayload>,
+    ) -> Result<BuildOutcome<ArcBuiltPayload>, PayloadBuilderError> {
         arc_ethereum_payload(
             self.evm_config.clone(),
             self.client.clone(),
@@ -504,6 +509,15 @@ where
     }
 }
 
+fn record_failed_if_err<T>(
+    result: Result<BuildOutcome<T>, PayloadBuilderError>,
+) -> Result<BuildOutcome<T>, PayloadBuilderError> {
+    if result.is_err() {
+        PayloadBuildMetrics::record_outcome_failed();
+    }
+    result
+}
+
 /// Proposer revenue contributed by a single transaction on Arc.
 ///
 /// On Arc, Proposer revenue equals `effective_gas_price * gas_used`, not
@@ -549,7 +563,7 @@ enum TxOutcome {
 fn classify_tx_outcome(
     result: std::thread::Result<Result<u64, BlockExecutionError>>,
     tx_hash: TxHash,
-    tx: &TransactionSigned,
+    tx: &ArcTxEnvelope,
 ) -> TxOutcome {
     match result {
         Ok(Ok(gas_used)) => TxOutcome::Included(gas_used),
@@ -604,10 +618,10 @@ fn osaka_size_exceeded(is_osaka: bool, size: usize) -> bool {
 /// Returns `state_provider` wrapped in a [`CachedStateProvider`] when an
 /// execution cache is present, otherwise returns it unwrapped. Centralises
 /// the conditional so the caller stays free of control flow.
-fn maybe_wrap_with_execution_cache(
-    state_provider: StateProviderBox,
+fn maybe_wrap_with_execution_cache<'a>(
+    state_provider: impl EvmStateProvider + 'a,
     execution_cache: Option<SavedCache>,
-) -> StateProviderBox {
+) -> Box<dyn EvmStateProvider + 'a> {
     if let Some(cache) = execution_cache {
         // reth 2.2 removed `SavedCache::metrics()`, so we construct fresh builder-sourced
         // metrics per build, matching the default payload builder. Per-cache hit/miss
@@ -616,10 +630,12 @@ fn maybe_wrap_with_execution_cache(
         Box::new(CachedStateProvider::new(
             state_provider,
             cache.cache().clone(),
-            CachedStateMetrics::zeroed(CachedStateMetricsSource::Builder),
+            Some(CachedStateMetrics::zeroed(
+                CachedStateMetricsSource::Builder,
+            )),
         ))
     } else {
-        state_provider
+        Box::new(state_provider)
     }
 }
 
@@ -631,13 +647,17 @@ fn maybe_wrap_with_execution_cache(
 /// Caller must clear the builder's state hook before invoking — the helper
 /// stays non-generic by keeping the builder out of its signature.
 fn try_precomputed_state_root(
-    trie_handle: Option<StateRootHandle>,
+    trie_handle: Option<PayloadStateRootHandle>,
     payload_id: &impl std::fmt::Display,
 ) -> Option<(B256, TrieUpdates)> {
-    let mut handle = trie_handle?;
+    let Some(mut handle) = trie_handle else {
+        PayloadBuildMetrics::record_state_root_sync();
+        return None;
+    };
     match handle.state_root() {
         Ok(outcome) => {
             debug!(target: "payload_builder", id=%payload_id, state_root=?outcome.state_root, "(arc) received state root from sparse trie");
+            PayloadBuildMetrics::record_state_root_sparse_trie();
             Some((
                 outcome.state_root,
                 Arc::unwrap_or_clone(outcome.trie_updates),
@@ -645,6 +665,7 @@ fn try_precomputed_state_root(
         }
         Err(err) => {
             warn!(target: "payload_builder", id=%payload_id, %err, "(arc) sparse trie failed, falling back to sync state root");
+            PayloadBuildMetrics::record_state_root_sync();
             None
         }
     }
@@ -665,19 +686,49 @@ pub fn arc_ethereum_payload<EvmConfig, Client, Pool, F>(
     pool: Pool,
     builder_config: EthereumBuilderConfig,
     loop_time_limit: Option<Duration>,
-    args: BuildArguments<EthPayloadAttributes, EthBuiltPayload>,
+    args: BuildArguments<ArcPayloadAttributes, ArcBuiltPayload>,
     best_txs: F,
-) -> Result<BuildOutcome<EthBuiltPayload>, PayloadBuilderError>
+) -> Result<BuildOutcome<ArcBuiltPayload>, PayloadBuilderError>
 where
-    EvmConfig: ConfigureEvm<Primitives = EthPrimitives, NextBlockEnvCtx = NextBlockEnvAttributes>,
+    EvmConfig: ConfigureEvm<Primitives = ArcPrimitives, NextBlockEnvCtx = NextBlockEnvAttributes>,
+    EvmConfig::BlockExecutorFactory: FlushBeforeRootFinalize,
     Client: StateProviderFactory + ChainSpecProvider<ChainSpec: EthereumHardforks>,
-    Pool: TransactionPool<Transaction: PoolTransaction<Consensus = TransactionSigned>>,
+    Pool: TransactionPool<Transaction: PoolTransaction<Consensus = ArcTxEnvelope>>,
+    F: FnOnce(BestTransactionsAttributes) -> BestTransactionsIter<Pool>,
+{
+    record_failed_if_err(build_arc_ethereum_payload(
+        evm_config,
+        client,
+        pool,
+        builder_config,
+        loop_time_limit,
+        args,
+        best_txs,
+    ))
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn build_arc_ethereum_payload<EvmConfig, Client, Pool, F>(
+    evm_config: EvmConfig,
+    client: Client,
+    pool: Pool,
+    builder_config: EthereumBuilderConfig,
+    loop_time_limit: Option<Duration>,
+    args: BuildArguments<ArcPayloadAttributes, ArcBuiltPayload>,
+    best_txs: F,
+) -> Result<BuildOutcome<ArcBuiltPayload>, PayloadBuilderError>
+where
+    EvmConfig: ConfigureEvm<Primitives = ArcPrimitives, NextBlockEnvCtx = NextBlockEnvAttributes>,
+    EvmConfig::BlockExecutorFactory: FlushBeforeRootFinalize,
+    Client: StateProviderFactory + ChainSpecProvider<ChainSpec: EthereumHardforks>,
+    Pool: TransactionPool<Transaction: PoolTransaction<Consensus = ArcTxEnvelope>>,
     F: FnOnce(BestTransactionsAttributes) -> BestTransactionsIter<Pool>,
 {
     let BuildArguments {
         mut cached_reads,
         execution_cache,
-        trie_handle,
+        state_root_handle: mut trie_handle,
         config,
         cancel,
         best_payload,
@@ -686,33 +737,36 @@ where
         parent_header,
         attributes,
         payload_id,
+        parent_block_info: _,
     } = config;
 
     let total_start = Instant::now();
 
     let stage_start = Instant::now();
-    let state_provider = maybe_wrap_with_execution_cache(
-        client.state_by_block_hash(parent_header.hash())?,
+    let state_provider = client.state_by_block_hash(parent_header.hash())?;
+    let evm_state_provider = maybe_wrap_with_execution_cache(
+        state_provider.as_ref().into_evm_state_provider(),
         execution_cache,
     );
-    let state = StateProviderDatabase::new(state_provider.as_ref());
+    let state = StateProviderDatabase::new(&evm_state_provider);
     let mut db = State::builder()
         .with_database(cached_reads.as_db_mut(state))
         .with_bundle_update()
         .build();
     PayloadBuildMetrics::record_stage_state_setup(stage_start.elapsed());
 
+    let inner_attributes = attributes.inner();
     let mut builder = evm_config
         .builder_for_next_block(
             &mut db,
             &parent_header,
             NextBlockEnvAttributes {
-                timestamp: attributes.timestamp,
-                suggested_fee_recipient: attributes.suggested_fee_recipient,
-                prev_randao: attributes.prev_randao,
-                gas_limit: builder_config.gas_limit(parent_header.gas_limit),
-                parent_beacon_block_root: attributes.parent_beacon_block_root,
-                withdrawals: attributes.withdrawals.clone().map(Into::into),
+                timestamp: inner_attributes.timestamp,
+                suggested_fee_recipient: inner_attributes.suggested_fee_recipient,
+                prev_randao: inner_attributes.prev_randao,
+                gas_limit: builder_config.gas_limit(parent_header.gas_limit()),
+                parent_beacon_block_root: inner_attributes.parent_beacon_block_root,
+                withdrawals: inner_attributes.withdrawals.clone().map(Into::into),
                 extra_data: builder_config.extra_data,
                 slot_number: None,
             },
@@ -721,7 +775,7 @@ where
 
     let chain_spec = client.chain_spec();
 
-    info!(target: "payload_builder", id=%payload_id, parent_header = ?parent_header.hash(), parent_number = parent_header.number, "(arc) building new payload");
+    info!(target: "payload_builder", id=%payload_id, parent_header = ?parent_header.hash(), parent_number = parent_header.number(), "(arc) building new payload");
     let mut cumulative_gas_used = 0u64;
     let block_gas_limit: u64 = builder.evm_mut().block().gas_limit();
     let base_fee = builder.evm_mut().block().basefee();
@@ -732,11 +786,13 @@ where
     ));
     let mut total_fees = U256::ZERO;
 
-    trie_handle.as_ref().inspect(|handle| {
+    if let Some(handle) = trie_handle.as_mut() {
         builder
             .executor_mut()
-            .set_state_hook(Some(Box::new(handle.state_hook())));
-    });
+            .evm_mut()
+            .db_mut()
+            .set_state_hook(Some(Box::new(handle.take_state_hook())));
+    }
 
     let stage_start = Instant::now();
     builder.apply_pre_execution_changes().map_err(|err| {
@@ -746,9 +802,13 @@ where
     PayloadBuildMetrics::record_stage_pre_execution(stage_start.elapsed());
 
     let mut block_transactions_rlp_length = 0usize;
-    let is_osaka = chain_spec.is_osaka_active_at_timestamp(attributes.timestamp);
+    let is_osaka = chain_spec.is_osaka_active_at_timestamp(attributes.inner().timestamp);
 
-    let withdrawals_rlp_length = attributes.withdrawals.as_ref().map_or(0, |w| w.length());
+    let withdrawals_rlp_length = attributes
+        .inner()
+        .withdrawals
+        .as_ref()
+        .map_or(0, |w| w.length());
 
     let loop_started = Instant::now();
 
@@ -771,7 +831,7 @@ where
             // continue
             best_txs.mark_invalid(
                 &pool_tx,
-                &InvalidPoolTransactionError::ExceedsGasLimit(pool_tx.gas_limit(), block_gas_limit),
+                InvalidPoolTransactionError::ExceedsGasLimit(pool_tx.gas_limit(), block_gas_limit),
             );
             // A tx whose gas limit exceeds the block gas limit can never be included in any
             // block, so evict it from the pool instead of skipping it every build. This is a
@@ -806,7 +866,7 @@ where
         if osaka_size_exceeded(is_osaka, estimated_block_size_with_tx) {
             best_txs.mark_invalid(
                 &pool_tx,
-                &InvalidPoolTransactionError::OversizedData {
+                InvalidPoolTransactionError::OversizedData {
                     size: estimated_block_size_with_tx,
                     limit: MAX_RLP_BLOCK_SIZE,
                 },
@@ -825,7 +885,7 @@ where
             TxOutcome::SkipAndMarkInvalid => {
                 best_txs.mark_invalid(
                     &pool_tx,
-                    &InvalidPoolTransactionError::Consensus(
+                    InvalidPoolTransactionError::Consensus(
                         InvalidTransactionError::TxTypeNotSupported,
                     ),
                 );
@@ -834,7 +894,7 @@ where
             TxOutcome::SkipMarkInvalidAndEvictBlocked => {
                 best_txs.mark_invalid(
                     &pool_tx,
-                    &InvalidPoolTransactionError::Consensus(
+                    InvalidPoolTransactionError::Consensus(
                         InvalidTransactionError::TxTypeNotSupported,
                     ),
                 );
@@ -855,7 +915,7 @@ where
             } => {
                 best_txs.mark_invalid(
                     &pool_tx,
-                    &InvalidPoolTransactionError::ExceedsGasLimit(
+                    InvalidPoolTransactionError::ExceedsGasLimit(
                         transaction_gas_limit,
                         block_available_gas,
                     ),
@@ -892,9 +952,17 @@ where
     }
 
     let builder_finish = Instant::now();
+    // Flush any pending post-block writes while the hook is still installed, so the
+    // sparse trie sees them before it is asked to finalize its root.
+    EvmConfig::BlockExecutorFactory::flush_before_root_finalize(builder.executor_mut())
+        .map_err(|err| PayloadBuilderError::Internal(err.into()))?;
     // `set_state_hook(None)` is idempotent; call unconditionally so the
     // sparse-trie hook (if any) is always cleared before block finalization.
-    builder.executor_mut().set_state_hook(None);
+    builder
+        .executor_mut()
+        .evm_mut()
+        .db_mut()
+        .set_state_hook(None);
     let precomputed = try_precomputed_state_root(trie_handle, &payload_id);
     let BlockBuilderOutcome {
         execution_result,
@@ -905,8 +973,12 @@ where
 
     let stage_start = Instant::now();
     let requests = chain_spec
-        .is_prague_active_at_timestamp(attributes.timestamp)
+        .is_prague_active_at_timestamp(attributes.inner().timestamp)
         .then_some(execution_result.requests);
+
+    // Stamp the proposer the consensus layer supplied into the V1 header, then re-seal so the block
+    // hash commits to it.
+    let block = stamp_arc_header_fields(block, &attributes);
 
     let sealed_block = Arc::new(block.sealed_block().clone());
     debug!(target: "payload_builder", id=%payload_id, sealed_block_header = ?sealed_block.sealed_header(), "(arc) sealed built block");
@@ -920,9 +992,7 @@ where
         }));
     }
 
-    let payload = EthBuiltPayload::new(sealed_block, total_fees, requests, None)
-        // add blob sidecars from the executed txs; empty for now
-        .with_sidecars(BlobSidecars::Empty);
+    let payload = ArcBuiltPayload::new(sealed_block, total_fees, requests, None);
     PayloadBuildMetrics::record_stage_assembly_and_sealing(stage_start.elapsed());
 
     PayloadBuildMetrics::record_outcome_better();
@@ -934,12 +1004,44 @@ where
     })
 }
 
+/// Stamp the proposer the consensus layer supplied through [`ArcPayloadAttributes`] into the
+/// [`ArcHeader::V1`] `proposer`, then re-seal so the block hash commits to it.
+///
+/// The assembler chooses the header variant and fills the fields it can derive; the consensus layer
+/// owns the proposer and sends it here. Only V1 carries the field, so a Legacy build has nowhere
+/// to put it and is returned untouched, paying no re-seal.
+fn stamp_arc_header_fields(
+    block: RecoveredBlock<ArcBlock>,
+    attributes: &ArcPayloadAttributes,
+) -> RecoveredBlock<ArcBlock> {
+    if matches!(block.sealed_block().header(), ArcHeader::Legacy(_)) {
+        return block;
+    }
+
+    let (sealed, senders) = block.split_sealed();
+    let (mut header, body) = sealed.split_header_body();
+
+    match &mut header {
+        ArcHeader::V1(v1) => v1.fields.proposer = attributes.proposer(),
+        ArcHeader::Legacy(_) => {}
+    }
+
+    SealedBlock::seal_slow(ArcBlock { header, body }).with_senders(senders)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::metrics::{BUILD_OUTCOME, FAILED_OUTCOME, OUTCOME_LABEL};
     use alloy_primitives::TxHash;
+    use metrics::{
+        atomics::AtomicU64, with_local_recorder, Counter, Gauge, Histogram, Key, KeyName, Metadata,
+        Recorder, SharedString, Unit,
+    };
+    use reth_ethereum_engine_primitives::EthPayloadAttributes;
     use reth_transaction_pool::test_utils::testing_pool;
     use std::panic::AssertUnwindSafe;
+    use std::sync::atomic::Ordering;
 
     #[derive(Clone, Debug)]
     struct MockPendingPool {
@@ -963,6 +1065,26 @@ mod tests {
         fn pending_len(&self) -> usize {
             self.hashes.len()
         }
+    }
+
+    /// Sealing a built payload runs through [`ArcHeader::hash_slow`], which for a Legacy header
+    /// is the stock Ethereum block hash. A regression here moves every hash the chain has sealed.
+    #[test]
+    fn a_legacy_block_seals_to_the_stock_header_hash() {
+        let inner = alloy_consensus::Header {
+            number: 7,
+            gas_limit: 30_000_000,
+            timestamp: 1_800_000_000,
+            ..Default::default()
+        };
+        let block = ArcBlock {
+            header: ArcHeader::legacy(inner.clone()),
+            body: Default::default(),
+        };
+
+        let sealed = reth_ethereum::primitives::SealedBlock::from(block);
+
+        assert_eq!(sealed.hash(), inner.hash_slow());
     }
 
     #[test]
@@ -1076,6 +1198,63 @@ mod tests {
             extracted, None,
             "Should return None for non-EvmExecutionError"
         );
+    }
+
+    #[test]
+    fn record_failed_if_err_preserves_ok_and_err() {
+        struct FailedOutcomeRecorder {
+            failed: Arc<AtomicU64>,
+        }
+
+        impl Recorder for FailedOutcomeRecorder {
+            fn describe_counter(&self, _: KeyName, _: Option<Unit>, _: SharedString) {}
+            fn describe_gauge(&self, _: KeyName, _: Option<Unit>, _: SharedString) {}
+            fn describe_histogram(&self, _: KeyName, _: Option<Unit>, _: SharedString) {}
+
+            fn register_counter(&self, key: &Key, _: &Metadata<'_>) -> Counter {
+                let is_failed = key.name() == BUILD_OUTCOME
+                    && key.labels().any(|label| {
+                        label.key() == OUTCOME_LABEL && label.value() == FAILED_OUTCOME
+                    });
+                if is_failed {
+                    Counter::from_arc(Arc::clone(&self.failed))
+                } else {
+                    Counter::noop()
+                }
+            }
+
+            fn register_gauge(&self, _: &Key, _: &Metadata<'_>) -> Gauge {
+                Gauge::noop()
+            }
+
+            fn register_histogram(&self, _: &Key, _: &Metadata<'_>) -> Histogram {
+                Histogram::noop()
+            }
+        }
+
+        let recorder = FailedOutcomeRecorder {
+            failed: Arc::new(AtomicU64::new(0)),
+        };
+        with_local_recorder(&recorder, || {
+            assert!(matches!(
+                record_failed_if_err::<()>(Ok(BuildOutcome::Cancelled)),
+                Ok(BuildOutcome::Cancelled)
+            ));
+            assert_eq!(
+                recorder.failed.load(Ordering::Acquire),
+                0,
+                "success must not increment failed"
+            );
+
+            let err = record_failed_if_err::<()>(Err(PayloadBuilderError::MissingPayload))
+                .expect_err("error must propagate");
+            assert!(matches!(err, PayloadBuilderError::MissingPayload));
+            assert_eq!(
+                recorder.failed.load(Ordering::Acquire),
+                1,
+                "error must increment failed exactly once"
+            );
+        });
     }
 
     #[test]
@@ -1266,22 +1445,19 @@ mod tests {
     }
 
     impl MockInnerBuilder {
-        fn build_payload() -> EthBuiltPayload {
-            use reth_payload_builder::BlobSidecars;
-
-            let block = reth_ethereum::Block {
-                header: alloy_consensus::Header::default(),
+        fn build_payload() -> ArcBuiltPayload {
+            let block = ArcBlock {
+                header: ArcHeader::default(),
                 body: Default::default(),
             };
             let sealed = reth_ethereum::primitives::SealedBlock::from(block);
-            EthBuiltPayload::new(Arc::new(sealed), U256::ZERO, None, None)
-                .with_sidecars(BlobSidecars::Empty)
+            ArcBuiltPayload::new(Arc::new(sealed), U256::ZERO, None, None)
         }
     }
 
     impl RethPayloadBuilder for MockInnerBuilder {
-        type Attributes = EthPayloadAttributes;
-        type BuiltPayload = EthBuiltPayload;
+        type Attributes = ArcPayloadAttributes;
+        type BuiltPayload = ArcBuiltPayload;
 
         fn try_build(
             &self,
@@ -1307,17 +1483,19 @@ mod tests {
     }
 
     fn empty_payload_config(
-    ) -> PayloadConfig<EthPayloadAttributes, HeaderForPayload<EthBuiltPayload>> {
-        let attributes = EthPayloadAttributes {
+    ) -> PayloadConfig<ArcPayloadAttributes, HeaderForPayload<ArcBuiltPayload>> {
+        let attributes = ArcPayloadAttributes::with_placeholder_proposer(EthPayloadAttributes {
             timestamp: 1,
             prev_randao: Default::default(),
             suggested_fee_recipient: Default::default(),
             withdrawals: Some(vec![]),
             parent_beacon_block_root: Some(Default::default()),
             slot_number: None,
-        };
+            target_gas_limit: None,
+        });
         PayloadConfig {
             parent_header: Arc::new(reth_ethereum::primitives::SealedHeader::default()),
+            parent_block_info: None,
             attributes,
             payload_id: reth_payload_builder::PayloadId::new([0u8; 8]),
         }
@@ -1498,8 +1676,7 @@ mod tests {
             access_list: Default::default(),
             input: Default::default(),
         };
-        let signed: TransactionSigned =
-            Signed::new_unhashed(tx, Signature::test_signature()).into();
+        let signed: ArcTxEnvelope = Signed::new_unhashed(tx, Signature::test_signature()).into();
 
         let err = BlockExecutionError::Validation(
             BlockValidationError::TransactionGasLimitMoreThanAvailableBlockGas {
@@ -1524,7 +1701,7 @@ mod tests {
     //
     // Covers the three Arc additions over reth's upstream builder: the
     // loop-time-budget early seal, the in-loop Osaka `OversizedData` rejection,
-    // and the `is_better_payload` early abort. The harness pairs `EthEvmConfig`
+    // and the `is_better_payload` early abort. The harness pairs `ArcEvmConfig`
     // with an empty `MockEthProvider` and a recording `BestTransactions` iterator
     // (`RecordingBestTxs`) to observe which branch ran via `mark_invalid` calls.
     //
@@ -1534,18 +1711,26 @@ mod tests {
     // seam to shrink the constant.
     mod arc_ethereum_payload_branches {
         use super::*;
+        use alloy_consensus::Transaction;
+        use alloy_eips::eip2718::Encodable2718;
         use alloy_primitives::{Address, Bytes, B256};
+        use arc_evm::evm::{ArcEvmConfig, ArcEvmFactory};
+        use arc_execution_config::chainspec::ArcChainSpec;
+        use arc_execution_txpool::ArcPooledTransaction;
         use reth_basic_payload_builder::PayloadConfig;
-        use reth_chainspec::{ChainSpec, ChainSpecBuilder};
-        use reth_evm_ethereum::EthEvmConfig;
+        use reth_chainspec::ChainSpecBuilder;
         use reth_payload_builder::PayloadId;
         use reth_provider::test_utils::{ExtendedAccount, MockEthProvider};
-        use reth_transaction_pool::test_utils::{MockTransaction, MockTransactionFactory};
-        use reth_transaction_pool::ValidPoolTransaction;
-        use std::sync::Mutex;
+        use reth_transaction_pool::test_utils::MockTransaction;
+        use reth_transaction_pool::{
+            identifier::TransactionId, noop::NoopTransactionPool, PoolTransaction,
+            TransactionOrigin, ValidPoolTransaction,
+        };
+        use std::{sync::Mutex, time::Instant};
 
-        type TestPoolTx = MockTransaction;
+        type TestPoolTx = ArcPooledTransaction;
         type TestValidTx = ValidPoolTransaction<TestPoolTx>;
+        type TestPool = NoopTransactionPool<TestPoolTx>;
 
         /// The kind of invalidation recorded by `RecordingBestTxs`.
         ///
@@ -1595,11 +1780,11 @@ mod tests {
         }
 
         impl BestTransactions for RecordingBestTxs {
-            fn mark_invalid(&mut self, tx: &Self::Item, kind: &InvalidPoolTransactionError) {
+            fn mark_invalid(&mut self, tx: &Self::Item, kind: InvalidPoolTransactionError) {
                 self.marked
                     .lock()
                     .expect("marked lock poisoned")
-                    .push((*tx.hash(), MarkedKind::from_err(kind)));
+                    .push((*tx.hash(), MarkedKind::from_err(&kind)));
             }
             fn no_updates(&mut self) {}
             fn set_skip_blobs(&mut self, _skip_blobs: bool) {}
@@ -1611,33 +1796,54 @@ mod tests {
             polled: Arc<Mutex<usize>>,
         }
 
-        /// Builds an `EthEvmConfig` + `MockEthProvider` over a chain spec, plus a
+        /// A mock `ValidatorRegistry` account whose `getActiveValidatorSet` returns one active
+        /// validator. The V1 assembler reads it to stamp a real `next_block_validator_set_hash`;
+        /// without it these registry-less providers hit `RegistryAbsent` and stamp zero. These
+        /// tests assert on transaction handling, not the stamped hash.
+        fn mock_validator_registry() -> (Address, ExtendedAccount) {
+            use arc_consensus_types::validator_registry::test_utils::{
+                active, constant_return_code, encode_validators, VALID_PK_A,
+            };
+            use arc_consensus_types::validator_registry::VALIDATOR_REGISTRY_ADDRESS;
+
+            let blob = encode_validators(vec![active(VALID_PK_A, 10)]);
+            let account = ExtendedAccount::new(0, U256::ZERO)
+                .with_bytecode(constant_return_code(&blob).into());
+            (VALIDATOR_REGISTRY_ADDRESS, account)
+        }
+
+        /// Builds an `ArcEvmConfig` + `MockEthProvider` over a chain spec, plus a
         /// `best_txs` closure yielding `txs`, and runs `arc_ethereum_payload`.
         ///
         /// `parent_gas_limit` flows into the next-block gas limit; set it high enough
         /// that the per-tx gas-capacity check (L592) passes for txs that should reach
         /// the size check.
         fn run_payload(
-            chain_spec: Arc<ChainSpec>,
+            chain_spec: Arc<ArcChainSpec>,
             parent_gas_limit: u64,
             loop_time_limit: Option<Duration>,
-            best_payload: Option<EthBuiltPayload>,
+            best_payload: Option<ArcBuiltPayload>,
             txs: Vec<Arc<TestValidTx>>,
         ) -> (
-            Result<BuildOutcome<EthBuiltPayload>, PayloadBuilderError>,
+            Result<BuildOutcome<ArcBuiltPayload>, PayloadBuilderError>,
             Recorders,
         ) {
-            let evm_config = EthEvmConfig::ethereum(chain_spec.clone());
-            let provider = MockEthProvider::default().with_chain_spec((*chain_spec).clone());
+            let evm_config =
+                ArcEvmConfig::new(chain_spec.clone(), ArcEvmFactory::new(chain_spec.clone()));
+            let provider =
+                MockEthProvider::<ArcPrimitives>::new().with_chain_spec((*chain_spec).clone());
 
             // Parent header: timestamp 0 keeps Osaka/Prague active-at-timestamp(0)
-            // true, and the chosen gas limit drives next-block capacity.
-            let parent = alloy_consensus::Header {
+            // true, and the chosen gas limit drives next-block capacity. `extra_data`
+            // pins the next block's base fee to 0; Arc's own base fee would otherwise
+            // clamp to a non-zero minimum.
+            let parent = ArcHeader::legacy(alloy_consensus::Header {
                 gas_limit: parent_gas_limit,
                 number: 0,
                 timestamp: 0,
+                extra_data: arc_execution_config::gas_fee::encode_base_fee_to_bytes(0),
                 ..Default::default()
-            };
+            });
             let parent_header = reth_ethereum::primitives::SealedHeader::seal_slow(parent);
 
             // Fee recipient must be non-zero/funded enough for sealing to succeed on
@@ -1645,17 +1851,27 @@ mod tests {
             let fee_recipient = Address::repeat_byte(0xAA);
             provider.add_account(fee_recipient, ExtendedAccount::new(0, U256::ZERO));
 
-            let attributes = reth_ethereum_engine_primitives::EthPayloadAttributes {
-                timestamp: 0,
-                prev_randao: B256::ZERO,
-                suggested_fee_recipient: fee_recipient,
-                withdrawals: Some(vec![]),
-                parent_beacon_block_root: Some(B256::ZERO),
-                slot_number: None,
-            };
+            // The V1 assembler reads the validator registry on post-execution state to stamp a real
+            // `next_block_validator_set_hash`. Seed a mock registry so the build stamps a real hash
+            // instead of hitting `RegistryAbsent` and stamping zero (these providers carry no
+            // genesis registry).
+            let (registry_address, registry_account) = mock_validator_registry();
+            provider.add_account(registry_address, registry_account);
+
+            let attributes =
+                ArcPayloadAttributes::with_placeholder_proposer(EthPayloadAttributes {
+                    timestamp: 0,
+                    prev_randao: B256::ZERO,
+                    suggested_fee_recipient: fee_recipient,
+                    withdrawals: Some(vec![]),
+                    parent_beacon_block_root: Some(B256::ZERO),
+                    slot_number: None,
+                    target_gas_limit: None,
+                });
 
             let config = PayloadConfig {
                 parent_header: Arc::new(parent_header),
+                parent_block_info: None,
                 attributes,
                 payload_id: PayloadId::new([0u8; 8]),
             };
@@ -1663,7 +1879,7 @@ mod tests {
             let args = BuildArguments {
                 cached_reads: Default::default(),
                 execution_cache: None,
-                trie_handle: None,
+                state_root_handle: None,
                 config,
                 cancel: Default::default(),
                 best_payload,
@@ -1674,17 +1890,16 @@ mod tests {
             let marked_for_closure = marked.clone();
             let polled_for_closure = polled.clone();
 
-            let best_txs = move |_attrs: BestTransactionsAttributes| -> BestTransactionsIter<
-                reth_transaction_pool::test_utils::TestPool,
-            > {
-                Box::new(RecordingBestTxs {
-                    txs: txs.into_iter(),
-                    marked: marked_for_closure,
-                    polled: polled_for_closure,
-                })
-            };
+            let best_txs =
+                move |_attrs: BestTransactionsAttributes| -> BestTransactionsIter<TestPool> {
+                    Box::new(RecordingBestTxs {
+                        txs: txs.into_iter(),
+                        marked: marked_for_closure,
+                        polled: polled_for_closure,
+                    })
+                };
 
-            let pool = reth_transaction_pool::test_utils::testing_pool();
+            let pool = TestPool::new();
             let outcome = arc_ethereum_payload(
                 evm_config,
                 provider,
@@ -1698,18 +1913,37 @@ mod tests {
             (outcome, Recorders { marked, polled })
         }
 
-        fn prague_spec() -> Arc<ChainSpec> {
-            Arc::new(ChainSpecBuilder::mainnet().prague_activated().build())
+        fn prague_spec() -> Arc<ArcChainSpec> {
+            Arc::new(ArcChainSpec::new(
+                ChainSpecBuilder::mainnet().prague_activated().build(),
+            ))
         }
 
-        fn osaka_spec() -> Arc<ChainSpec> {
-            Arc::new(ChainSpecBuilder::mainnet().osaka_activated().build())
+        fn osaka_spec() -> Arc<ArcChainSpec> {
+            Arc::new(ArcChainSpec::new(
+                ChainSpecBuilder::mainnet().osaka_activated().build(),
+            ))
         }
 
-        /// Validates a `MockTransaction` into the `Arc<ValidPoolTransaction<..>>`
+        /// Converts a `MockTransaction` into the `Arc<ValidPoolTransaction<..>>`
         /// shape the iterator yields.
         fn validate(tx: MockTransaction) -> Arc<TestValidTx> {
-            MockTransactionFactory::default().validated_arc(tx)
+            let nonce = tx.nonce();
+            let (tx, signer) = tx.into_consensus().into_parts();
+            let tx = ArcTxEnvelope::from(tx);
+            let encoded_length = tx.encode_2718_len();
+            let transaction = ArcPooledTransaction::new(
+                reth_primitives_traits::Recovered::new_unchecked(tx, signer),
+                encoded_length,
+            );
+            Arc::new(ValidPoolTransaction {
+                propagate: false,
+                transaction_id: TransactionId::new(0u64.into(), nonce),
+                transaction,
+                timestamp: Instant::now(),
+                origin: TransactionOrigin::External,
+                authority_ids: None,
+            })
         }
 
         /// AC #3: with `loop_time_limit = Some(Duration::ZERO)` and a pending tx
@@ -1834,12 +2068,12 @@ mod tests {
             // A stand-in "best" payload with non-zero fees. The sealed block content
             // is irrelevant; only `fees()` is compared.
             let better_block = {
-                let block = reth_ethereum::Block {
-                    header: alloy_consensus::Header::default(),
+                let block = ArcBlock {
+                    header: ArcHeader::default(),
                     body: Default::default(),
                 };
                 let sealed = reth_ethereum::primitives::SealedBlock::from(block);
-                EthBuiltPayload::new(Arc::new(sealed), U256::from(1_000_000u64), None, None)
+                ArcBuiltPayload::new(Arc::new(sealed), U256::from(1_000_000u64), None, None)
             };
 
             // No txs -> total_fees stays 0 -> not better than 1_000_000.
@@ -1857,6 +2091,78 @@ mod tests {
                 }
                 other => panic!("expected BuildOutcome::Aborted, got {other:?}"),
             }
+        }
+    }
+
+    // Pins both header variants of `stamp_arc_header_fields`: V1 takes the proposer and re-seals,
+    // Legacy has no field for it and is returned untouched.
+    mod proposer_stamp {
+        use super::*;
+        use alloy_primitives::Address;
+        use arc_consensus_types::header::ArcHeaderFieldsV1;
+        use arc_consensus_types::payload::EncryptedApsStateRoot;
+
+        fn v1_block_with_zero_proposer() -> RecoveredBlock<ArcBlock> {
+            let header = ArcHeader::v1(
+                alloy_consensus::Header::default(),
+                ArcHeaderFieldsV1 {
+                    height: 1,
+                    fork_id: 0,
+                    timestamp_nanos: 0,
+                    proposer: Address::ZERO.into(),
+                    encrypted_aps_state_root: EncryptedApsStateRoot::ZERO,
+                    next_block_validator_set_hash: B256::ZERO,
+                },
+            );
+            RecoveredBlock::new_sealed(
+                SealedBlock::seal_slow(ArcBlock {
+                    header,
+                    body: Default::default(),
+                }),
+                vec![],
+            )
+        }
+
+        fn attributes_with_proposer(proposer: Address) -> ArcPayloadAttributes {
+            ArcPayloadAttributes::new(EthPayloadAttributes::default(), proposer.into())
+        }
+
+        #[test]
+        fn stamps_the_proposer_into_a_v1_header_and_reseals() {
+            let attributes = attributes_with_proposer(Address::repeat_byte(0x44));
+            let recovered = v1_block_with_zero_proposer();
+            let before = recovered.sealed_block().hash();
+
+            let stamped = stamp_arc_header_fields(recovered, &attributes);
+
+            let ArcHeader::V1(v1) = stamped.header().clone() else {
+                panic!("stamping must keep a V1 header");
+            };
+            assert_eq!(v1.fields.proposer, attributes.proposer());
+            // Re-sealed over the stamped header: the hash moved off the zero-proposer seal and
+            // matches a fresh seal of the new header.
+            assert_ne!(stamped.sealed_block().hash(), before);
+            assert_eq!(stamped.sealed_block().hash(), stamped.header().hash_slow());
+        }
+
+        #[test]
+        fn leaves_a_legacy_header_untouched() {
+            let recovered = RecoveredBlock::new_sealed(
+                SealedBlock::seal_slow(ArcBlock {
+                    header: ArcHeader::legacy(alloy_consensus::Header::default()),
+                    body: Default::default(),
+                }),
+                vec![],
+            );
+            let before = recovered.sealed_block().hash();
+
+            let stamped = stamp_arc_header_fields(
+                recovered,
+                &attributes_with_proposer(Address::repeat_byte(0x44)),
+            );
+
+            assert!(matches!(stamped.header(), ArcHeader::Legacy(_)));
+            assert_eq!(stamped.sealed_block().hash(), before);
         }
     }
 }

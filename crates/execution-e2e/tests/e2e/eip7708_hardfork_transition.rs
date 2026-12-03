@@ -19,10 +19,8 @@
 //! Verifies that EIP-7708 Transfer logs are emitted even when chain metadata
 //! schedules Zero5 later.
 
-use super::helpers::{
-    eip7708::{assert_transfer_log, call_tracer_options},
-    utils::send_and_mine,
-};
+use super::helpers::{eip7708::assert_transfer_log, utils::send_and_mine};
+use alloy_network::ReceiptResponse;
 use alloy_primitives::{address, U256};
 use alloy_rpc_types_eth::{BlockNumberOrTag, TransactionRequest};
 use arc_execution_config::hardforks::{is_arc_fork_active, ArcHardfork};
@@ -70,8 +68,6 @@ async fn test_baseline_emits_eip7708_before_zero5_metadata_activation() -> Resul
     assert!(receipt.status());
     assert_eq!(receipt.logs().len(), 1);
     assert_transfer_log(&receipt, 0, sender, recipient, value);
-    node.trace_transaction(receipt.transaction_hash, call_tracer_options())
-        .await?;
     Ok(())
 }
 
@@ -144,10 +140,6 @@ async fn test_zero5_activation_metadata_keeps_eip7708_baseline() -> Result<()> {
     assert!(post_zero5_receipt.status());
     assert_eq!(post_zero5_receipt.logs().len(), 1);
     assert_transfer_log(&post_zero5_receipt, 0, sender, recipient, value);
-    node.trace_transaction(pre_zero5_receipt.transaction_hash, call_tracer_options())
-        .await?;
-    node.trace_transaction(post_zero5_receipt.transaction_hash, call_tracer_options())
-        .await?;
     Ok(())
 }
 
@@ -184,8 +176,6 @@ async fn test_post_zero5_emits_eip7708_transfer() -> Result<()> {
     assert!(receipt.status());
     assert_eq!(receipt.logs().len(), 1);
     assert_transfer_log(&receipt, 0, sender, recipient, value);
-    node.trace_transaction(receipt.transaction_hash, call_tracer_options())
-        .await?;
     Ok(())
 }
 

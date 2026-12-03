@@ -1,2 +1,24 @@
 pkg:npm/uri-js@4.4.1
 pkg:cargo/aws-lc-sys
+
+# Permissive, but declared as a conjunctive ("AND") SPDX expression, which does
+# not match a single entry in the allow-list. brotli-decompressor additionally
+# publishes a malformed identifier (LicenseRef-bad-bsd-3-clausemit).
+pkg:cargo/brotli
+pkg:cargo/brotli-decompressor
+pkg:cargo/metrics-exporter-prometheus
+
+# Unicode-3.0; a valid SPDX identifier the scanner does not recognise.
+pkg:cargo/icu_locale_core
+pkg:cargo/icu_provider
+pkg:cargo/litemap
+pkg:cargo/potential_utf
+pkg:cargo/tinystr
+pkg:cargo/writeable
+pkg:cargo/yoke
+pkg:cargo/yoke-derive
+pkg:cargo/zerofrom
+pkg:cargo/zerofrom-derive
+pkg:cargo/zerotrie
+pkg:cargo/zerovec
+pkg:cargo/zerovec-derive

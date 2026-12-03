@@ -14,17 +14,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use alloy_eips::eip7685::Requests;
-use alloy_rpc_types_engine::{
-    CancunPayloadFields, ExecutionData, ExecutionPayload, ExecutionPayloadSidecar,
-    ExecutionPayloadV3, PayloadError, PraguePayloadFields,
-};
+use alloy_rpc_types_engine::PayloadError;
 use bytesize::ByteSize;
 use ssz::Encode;
 
 use malachitebft_app_channel::app::types::core::{CommitCertificate, Round, Validity};
 use malachitebft_app_channel::app::types::{LocallyProposedValue, ProposedValue};
 
+use crate::payload::ArcPayload;
 use crate::ssz::{SszBlock, SszSignature};
 use crate::{signing::Signature, Address, ArcContext, BlockHash, Height, Value};
 
@@ -39,10 +36,11 @@ use crate::{signing::Signature, Address, ArcContext, BlockHash, Height, Value};
 pub struct ConsensusBlock {
     pub height: Height,
     pub round: Round,
+    /// Deprecated: always [`Round::Nil`]. Retained for wire and on-disk compatibility.
     pub valid_round: Round,
     pub proposer: Address,
     pub validity: Validity,
-    pub execution_payload: ExecutionPayloadV3,
+    pub execution_payload: ArcPayload,
     pub signature: Option<Signature>,
 }
 
@@ -52,15 +50,12 @@ impl ConsensusBlock {
     /// Not recomputed from the payload, so it is untrusted; use
     /// [`Self::canonical_block_hash`] where a verified hash is required.
     pub fn self_reported_block_hash(&self) -> BlockHash {
-        self.execution_payload
-            .payload_inner
-            .payload_inner
-            .block_hash
+        self.execution_payload.block_hash()
     }
 
     /// Recomputes the canonical block hash from the execution payload contents.
     pub fn canonical_block_hash(&self) -> Result<BlockHash, PayloadError> {
-        canonical_block_hash(&self.execution_payload)
+        self.execution_payload.canonical_block_hash()
     }
 
     /// Returns whether the self-reported block hash matches the hash recomputed
@@ -83,9 +78,10 @@ impl ConsensusBlock {
         ByteSize::b(block_as_ssz_data(self).ssz_bytes_len() as u64)
     }
 
-    /// Returns the size of the execution payload in bytes when encoded using SSZ.
+    /// Returns the size of the inner execution payload in bytes when encoded using SSZ. For a V1
+    /// payload this leaves out the version byte and the Arc fields.
     pub fn payload_size(&self) -> ByteSize {
-        ByteSize::b(self.execution_payload.ssz_bytes_len() as u64)
+        ByteSize::b(self.execution_payload.payload_inner().ssz_bytes_len() as u64)
     }
 
     /// Builds the [`ProposedValue`] voted on for this block, using `validity` for
@@ -123,29 +119,10 @@ impl From<&ConsensusBlock> for LocallyProposedValue<ArcContext> {
     }
 }
 
-/// Recomputes the canonical block hash of an execution payload from its
-/// contents.
+/// Converts a ConsensusBlock into a tuple suitable for SSZ encoding.
 ///
-/// Arc has no beacon chain and no execution-layer requests: the
-/// `parent_beacon_block_root` is the parent block hash, and the Prague requests
-/// list is always empty. The block is reconstructed through the same
-/// sidecar-aware path the execution layer uses, so the hash always matches the
-/// one the engine validates in `engine_newPayloadV3`.
-///
-/// Clones the payload to reconstruct the block; keep it off the hot path.
-pub fn canonical_block_hash(payload: &ExecutionPayloadV3) -> Result<BlockHash, PayloadError> {
-    let parent_beacon_block_root = payload.payload_inner.payload_inner.parent_hash;
-    let sidecar = ExecutionPayloadSidecar::v4(
-        CancunPayloadFields::new(parent_beacon_block_root, vec![]),
-        PraguePayloadFields::new(Requests::default()),
-    );
-    let block =
-        ExecutionData::new(ExecutionPayload::V3(payload.clone()), sidecar).into_block_raw()?;
-    Ok(block.header.hash_slow())
-}
-
-/// Converts a ConsensusBlock into a tuple suitable for SSZ encoding
-pub fn block_as_ssz_data(block: &ConsensusBlock) -> SszBlock<&'_ ExecutionPayloadV3> {
+/// The payload slot leads with the payload's own version byte, whatever the variant.
+pub fn block_as_ssz_data(block: &ConsensusBlock) -> SszBlock<&'_ ArcPayload> {
     (
         block.height.as_u64(),
         block.round.as_u32(),
@@ -162,29 +139,41 @@ pub fn block_as_ssz_data(block: &ConsensusBlock) -> SszBlock<&'_ ExecutionPayloa
 /// it can't be removed from the chain.
 #[derive(Clone, Debug)]
 pub struct DecidedBlock {
-    pub execution_payload: ExecutionPayloadV3,
+    pub execution_payload: ArcPayload,
     pub certificate: CommitCertificate<ArcContext>,
+}
+
+#[derive(Clone, Copy, Debug, thiserror::Error)]
+#[error(
+    "block hash mismatch: the execution payload reports {payload}, \
+     the commit certificate reports {certificate}"
+)]
+pub struct BlockHashMismatch {
+    payload: BlockHash,
+    certificate: BlockHash,
 }
 
 impl DecidedBlock {
     /// Creates a new decided block from an execution payload and a commit certificate.
     /// The block hash in the execution payload must match the hash in the commit certificate.
     pub fn new(
-        execution_payload: ExecutionPayloadV3,
+        execution_payload: ArcPayload,
         certificate: CommitCertificate<ArcContext>,
-    ) -> Self {
-        let payload_block_hash = execution_payload.payload_inner.payload_inner.block_hash;
+    ) -> Result<Self, BlockHashMismatch> {
+        let payload = execution_payload.block_hash();
         let certificate_block_hash = certificate.value_id.block_hash();
 
-        assert_eq!(
-            payload_block_hash, certificate_block_hash,
-            "Block hash in the execution payload does not match the hash in the commit certificate"
-        );
+        if payload != certificate_block_hash {
+            return Err(BlockHashMismatch {
+                payload,
+                certificate: certificate_block_hash,
+            });
+        }
 
-        Self {
+        Ok(Self {
             execution_payload,
             certificate,
-        }
+        })
     }
 
     /// Returns the height at which the block was decided.
@@ -195,7 +184,13 @@ impl DecidedBlock {
 
 #[cfg(test)]
 mod tests {
+    use alloy_rpc_types_engine::ExecutionPayloadV3;
+    use arc_shared::assertions::{assert_err, assert_ok};
+    use rstest::rstest;
+
     use super::*;
+    use crate::header::ArcHeaderFieldsV1;
+    use crate::payload::{ArcPayloadV1, EncryptedApsStateRoot};
     use crate::{Block, B256};
 
     fn block_with_self_reported_hash(self_reported: BlockHash) -> ConsensusBlock {
@@ -209,7 +204,7 @@ mod tests {
             valid_round: Round::Nil,
             proposer: Address::new([0u8; 20]),
             validity: Validity::Valid,
-            execution_payload: payload,
+            execution_payload: ArcPayload::Legacy(payload),
             signature: None,
         }
     }
@@ -266,6 +261,52 @@ mod tests {
         assert!(!invalid_non_canonical.may_be_stored_as_undecided());
     }
 
+    /// An execution payload with every fixed field nonzero and distinct, and both
+    /// variable-length regions populated.
+    fn populated_inner_payload() -> ExecutionPayloadV3 {
+        let mut payload =
+            ExecutionPayloadV3::from_block_unchecked(B256::repeat_byte(0x7c), &Block::default());
+
+        payload.blob_gas_used = 131_072;
+        payload.excess_blob_gas = 262_144;
+        payload.payload_inner.withdrawals = vec![alloy_eips::eip4895::Withdrawal {
+            index: 3,
+            validator_index: 7,
+            address: alloy_primitives::Address::repeat_byte(0x5a),
+            amount: 11,
+        }];
+
+        let v1 = &mut payload.payload_inner.payload_inner;
+        v1.parent_hash = B256::repeat_byte(0x11);
+        v1.fee_recipient = alloy_primitives::Address::repeat_byte(0x22);
+        v1.state_root = B256::repeat_byte(0x33);
+        v1.receipts_root = B256::repeat_byte(0x44);
+        v1.logs_bloom = alloy_primitives::Bloom::repeat_byte(0x55);
+        v1.prev_randao = B256::repeat_byte(0x66);
+        v1.base_fee_per_gas = alloy_primitives::U256::from(7_000_000_000u64);
+        v1.block_number = 99;
+        v1.gas_limit = 30_000_000;
+        v1.gas_used = 21_000;
+        v1.timestamp = 1_700_000_123;
+        v1.block_hash = B256::repeat_byte(0x7c);
+        v1.extra_data = alloy_primitives::Bytes::from_static(b"arc-node-extra");
+        v1.transactions = vec![
+            alloy_primitives::Bytes::from_static(&[0x02, 0x01, 0x02, 0x03]),
+            alloy_primitives::Bytes::from_static(&[0x02, 0x0a, 0x0b, 0x0c, 0x0d]),
+        ];
+
+        payload
+    }
+
+    fn certificate_for(block_hash: BlockHash) -> CommitCertificate<ArcContext> {
+        CommitCertificate::new(
+            Height::new(1),
+            Round::new(0),
+            Value::new(block_hash).id(),
+            vec![],
+        )
+    }
+
     #[test]
     fn to_proposed_value_with_validity_overrides_only_the_vote_validity() {
         let mut block = block_with_self_reported_hash(B256::repeat_byte(0x7));
@@ -288,21 +329,152 @@ mod tests {
     }
 
     #[test]
-    fn canonical_block_hash_includes_prague_requests_hash() {
-        // Arc runs Prague with no execution requests, so the execution layer
-        // seals headers with the empty-requests hash and the parent hash as the
-        // beacon root. The canonical hash must match that reconstruction, not
-        // the requests_hash = None one that `into_block_raw` produces on its own.
-        let payload = block_with_self_reported_hash(B256::ZERO).execution_payload;
+    fn decided_block_is_constructible_when_payload_and_certificate_agree() {
+        let payload = ArcPayload::Legacy(populated_inner_payload());
+        let certificate = certificate_for(payload.block_hash());
 
-        let mut expected = payload.clone().into_block_raw().expect("into_block_raw");
-        expected.header.parent_beacon_block_root =
-            Some(payload.payload_inner.payload_inner.parent_hash);
-        expected.header.requests_hash = Some(alloy_eips::eip7685::EMPTY_REQUESTS_HASH);
+        let decided = assert_ok!(DecidedBlock::new(payload.clone(), certificate));
+        assert_eq!(decided.execution_payload, payload);
+        assert_eq!(decided.height(), Height::new(1));
+    }
 
+    #[test]
+    fn decided_block_reports_a_hash_mismatch_instead_of_panicking() {
+        let payload = ArcPayload::Legacy(populated_inner_payload());
+        let disagreeing = BlockHash::repeat_byte(0x99);
+        assert_ne!(payload.block_hash(), disagreeing);
+
+        let error = assert_err!(DecidedBlock::new(
+            payload.clone(),
+            certificate_for(disagreeing)
+        ));
+
+        assert_eq!(error.payload, payload.block_hash());
+        assert_eq!(error.certificate, disagreeing);
+    }
+
+    /// Both variable-length regions empty, so every offset points at the end of the fixed
+    /// section.
+    fn empty_inner_payload() -> ExecutionPayloadV3 {
+        ExecutionPayloadV3::from_block_unchecked(B256::ZERO, &Block::default())
+    }
+
+    /// The golden catches a field swap only while no two same-typed fields hold the same
+    /// bytes.
+    #[test]
+    fn populated_inner_payload_leaves_no_field_zero_or_duplicated() {
+        let payload = populated_inner_payload();
+        let v1 = &payload.payload_inner.payload_inner;
+
+        let hashes = [
+            v1.parent_hash,
+            v1.state_root,
+            v1.receipts_root,
+            v1.prev_randao,
+            v1.block_hash,
+        ];
+        assert!(hashes.iter().all(|h| !h.is_zero()), "a hash field is zero");
         assert_eq!(
-            canonical_block_hash(&payload).expect("canonical hash"),
-            expected.header.hash_slow(),
+            hashes
+                .iter()
+                .collect::<std::collections::HashSet<_>>()
+                .len(),
+            hashes.len(),
+            "two hash fields share a value, so a swap between them is invisible"
         );
+
+        let numbers = [
+            v1.block_number,
+            v1.gas_limit,
+            v1.gas_used,
+            v1.timestamp,
+            payload.blob_gas_used,
+            payload.excess_blob_gas,
+        ];
+        assert!(numbers.iter().all(|n| *n != 0), "a u64 field is zero");
+        assert_eq!(
+            numbers
+                .iter()
+                .collect::<std::collections::HashSet<_>>()
+                .len(),
+            numbers.len(),
+            "two u64 fields share a value, so a swap between them is invisible"
+        );
+
+        assert!(!v1.fee_recipient.is_zero());
+        assert!(!v1.logs_bloom.is_zero());
+        assert!(!v1.base_fee_per_gas.is_zero());
+        assert!(!v1.extra_data.is_empty());
+        assert!(!v1.transactions.is_empty());
+        assert!(!payload.payload_inner.withdrawals.is_empty());
+    }
+
+    fn block_holding(inner: ExecutionPayloadV3, signature: Option<Signature>) -> ConsensusBlock {
+        ConsensusBlock {
+            height: Height::new(7),
+            round: Round::new(2),
+            valid_round: Round::new(1),
+            proposer: Address::new([0x3c; 20]),
+            validity: Validity::Valid,
+            execution_payload: ArcPayload::Legacy(inner),
+            signature,
+        }
+    }
+
+    fn v1_block_holding(inner: ExecutionPayloadV3) -> ConsensusBlock {
+        let payload = ArcPayloadV1::new(
+            inner,
+            ArcHeaderFieldsV1 {
+                height: 7,
+                fork_id: 5,
+                timestamp_nanos: 1_700_000_123_000_000_000,
+                proposer: Address::new([0x3c; 20]),
+                encrypted_aps_state_root: EncryptedApsStateRoot::ZERO,
+                next_block_validator_set_hash: B256::repeat_byte(0x99),
+            },
+        );
+
+        ConsensusBlock {
+            execution_payload: ArcPayload::V1(payload),
+            ..block_holding(empty_inner_payload(), None)
+        }
+    }
+
+    /// A `None` signature collapses the last slot from 65 bytes to a lone union selector.
+    /// The empty and populated payloads exercise different offset arithmetic.
+    #[rstest]
+    #[case::legacy_populated_signed(block_holding(
+        populated_inner_payload(),
+        Some(Signature::from_bytes([0xa5; 64]))
+    ))]
+    #[case::legacy_populated_unsigned(block_holding(populated_inner_payload(), None))]
+    #[case::legacy_empty_signed(block_holding(
+        empty_inner_payload(),
+        Some(Signature::from_bytes([0xa5; 64]))
+    ))]
+    #[case::legacy_empty_unsigned(block_holding(empty_inner_payload(), None))]
+    #[case::v1(v1_block_holding(populated_inner_payload()))]
+    fn consensus_block_ssz_round_trips_through_the_versioned_slot(#[case] block: ConsensusBlock) {
+        use ssz::Decode as _;
+
+        let encoded = block_as_ssz_data(&block).as_ssz_bytes();
+
+        let (_, _, _, _, _, payload, _) =
+            assert_ok!(SszBlock::<ArcPayload>::from_ssz_bytes(&encoded));
+        assert_eq!(payload, block.execution_payload);
+        assert_eq!(block.size_bytes(), ByteSize::b(encoded.len() as u64));
+    }
+
+    #[test]
+    fn consensus_block_ssz_is_stable() {
+        let inner = populated_inner_payload();
+        let block = block_holding(inner, Some(Signature::from_bytes([0xa5; 64])));
+        let encoded = block_as_ssz_data(&block).as_ssz_bytes();
+
+        goldie::assert_json!(serde_json::json!({
+            "block_ssz": alloy_primitives::hex::encode(&encoded),
+            "size_bytes": block.size_bytes().as_u64(),
+            "payload_size": block.payload_size().as_u64(),
+        }));
     }
 }

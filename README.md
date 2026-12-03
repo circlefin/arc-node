@@ -13,9 +13,6 @@
   <a href="https://www.arc.io/"><img src="https://img.shields.io/badge/Website-arc.io-blue" alt="Website"></a>
 </p>
 
-> [!IMPORTANT]
-> Arc is currently in testnet, and this is alpha software currently undergoing audits.
-
 Arc is an open EVM-compatible layer 1 built on [Malachite](https://github.com/circlefin/malachite) consensus, delivering the performance and reliability needed to meet the new demands of the global internet economy. 
 
 ## Features
@@ -37,6 +34,13 @@ Arc is an open EVM-compatible layer 1 built on [Malachite](https://github.com/ci
 
 See [Installation](docs/installation.md) for how to obtain the Arc node
 binaries or Docker images (pre-built, from source, or via Docker).
+
+### Releases
+
+`main` may not include the newest patch release: patch releases (`vX.Y.Z`,
+`Z` > 0) are published on the `release/X.Y` branch. Build from a release tag,
+not from `main`. See [Versions](docs/installation.md#versions) for the version
+to run on each network.
 
 ### Run
 
@@ -176,15 +180,14 @@ For an in-depth look at system design and individual components, check out the [
 
 ## Contributing
 
-If you would like to contribute to the Arc Node open-source codebase, please see [CONTRIBUTING.md](./CONTRIBUTING.md).
-We invite all contributors.
-
-Once you are working on a change, validate locally with:
+We welcome contributions! Please follow these steps:
 
 1. **Format and lint**: `make lint`
 2. **Build**: `make build`
 3. **Test**: `make test-unit`
 4. **Check coverage**: `make cov-show`
+
+For more details, see our [Contributing Guide](CONTRIBUTING.md).
 
 ## Resources
 

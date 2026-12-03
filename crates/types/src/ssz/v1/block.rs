@@ -18,6 +18,16 @@ use crate::ssz::SszSignature;
 use crate::AlloyAddress;
 
 /// SSZ encoding of a block.
+///
+/// [`block_as_ssz_data`][crate::block::block_as_ssz_data] fills the payload slot with an
+/// [`ArcPayload`][crate::payload::ArcPayload], whose SSZ leads with its own version byte. Rows
+/// that earlier releases stored hold a bare [`ExecutionPayloadV3`][payload] there, which names no
+/// layout.
+///
+/// Never decode the slot as `Vec<u8>`, which copies one byte at a time, roughly 1 ms per MiB per
+/// row.
+///
+/// [payload]: alloy_rpc_types_engine::ExecutionPayloadV3
 pub type SszBlock<Payload> = (
     u64,                  // height
     Option<u32>,          // round

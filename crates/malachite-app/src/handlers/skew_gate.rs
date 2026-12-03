@@ -104,7 +104,7 @@ pub(crate) fn validity_for(
         return block.validity;
     };
 
-    let header_timestamp = block.execution_payload.timestamp();
+    let header_timestamp = block.execution_payload.execution_timestamp();
     let validity = apply(block.validity, header_timestamp, now);
 
     // A downgrade (execution-Valid -> vote-Invalid) is the skew nil-vote: count it
@@ -134,6 +134,7 @@ mod tests {
 
     use alloy_rpc_types_engine::ExecutionPayloadV3;
     use arbitrary::{Arbitrary, Unstructured};
+    use arc_consensus_types::payload::ArcPayload;
     use arc_consensus_types::{Address, Height, Round};
 
     fn block_with_timestamp(timestamp: u64, validity: Validity) -> ConsensusBlock {
@@ -146,7 +147,7 @@ mod tests {
             valid_round: Round::Nil,
             proposer: Address::new([0u8; 20]),
             validity,
-            execution_payload: payload,
+            execution_payload: ArcPayload::Legacy(payload),
             signature: None,
         }
     }

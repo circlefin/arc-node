@@ -33,8 +33,8 @@
 //! ## Engine API connection
 //!
 //! The consensus layer connects to the execution layer via IPC (Unix domain
-//! sockets: `reth.ipc` and `auth.ipc`). No JWT authentication is needed for
-//! IPC mode.
+//! sockets: `consensus.ipc`, the execution layer's consensus-only RPC server,
+//! and `auth.ipc`). No JWT authentication is needed for IPC mode.
 //!
 //! ## Spawn sequence (per node)
 //!
@@ -56,7 +56,7 @@
 //! - Consensus P2P: `26000 + T * 100 + N * 10`
 //! - Consensus RPC: `31000 + T * 100 + N * 10`
 //! - Reth ports: default + `T * 100 + N * 10` offset
-//! - Execution IPC: `<temp_dir>/reth.ipc` and `<temp_dir>/auth.ipc`
+//! - Execution IPC: `<temp_dir>/reth.ipc`, `<temp_dir>/consensus.ipc`, and `<temp_dir>/auth.ipc`
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -73,7 +73,7 @@ use tracing::{error, info};
 
 use arc_consensus_types::{ArcContext, Config as ConsensusConfig};
 use arc_evm_node::node::{ArcNode, ArcRpcConfig};
-use arc_evm_node::{ARC_RPC_MAX_BATCH_ENTRIES_DEFAULT, DEFAULT_TX_RELAY_TIMEOUT};
+use arc_evm_node::{ArcRpcLimits, DEFAULT_TX_RELAY_TIMEOUT};
 use arc_execution_config::addresses_denylist::{
     AddressesDenylistConfig, DEFAULT_DENYLIST_ERC7201_BASE_SLOT, DENYLIST_ADDRESS_LOCALDEV,
 };
@@ -82,7 +82,7 @@ use arc_execution_txpool::InvalidTxListConfig;
 use arc_node_consensus::hardcoded_config::{
     build_consensus_config, build_value_sync_config, GossipSubOverrides,
 };
-use arc_node_consensus::node::{App, Handle as ConsensusHandle, StartConfig};
+use arc_node_consensus::node::{App, Handle as ConsensusHandle, P2pIdentity, StartConfig};
 use arc_node_consensus::store::Store as ConsensusStore;
 use arc_node_consensus_cli::file::save_priv_validator_key;
 use arc_node_consensus_cli::new::generate_private_keys;
@@ -124,6 +124,8 @@ struct NodeKeyMaterial {
 #[derive(Clone)]
 struct IpcPaths {
     reth: PathBuf,
+    /// Consensus-only RPC server, which the consensus layer uses as its `--eth-socket`.
+    consensus: PathBuf,
     auth: PathBuf,
 }
 
@@ -131,6 +133,7 @@ impl IpcPaths {
     fn new(base_dir: &std::path::Path) -> Self {
         Self {
             reth: base_dir.join("reth.ipc"),
+            consensus: base_dir.join("consensus.ipc"),
             auth: base_dir.join("auth.ipc"),
         }
     }
@@ -196,6 +199,40 @@ impl Drop for ArcNodeHandle {
         if let Ok(mut guard) = self.el.try_lock() {
             if let Some(el) = guard.take() {
                 el.task.abort();
+            }
+        }
+    }
+}
+
+impl ArcNodeHandle {
+    /// Makes the engine enter its safety-hang state and waits for the application
+    /// task to finish, returning its result.
+    pub async fn inject_safety_failure(&self, reason: &str) -> eyre::Result<eyre::Result<()>> {
+        use malachitebft_app_channel::app::engine::node::NodeMsg;
+
+        // The lock is released before waiting, so a concurrent shutdown is not blocked.
+        let mut app_task = {
+            let mut guard = self.cl.lock().await;
+            let cl = guard
+                .as_mut()
+                .ok_or_else(|| eyre::eyre!("consensus layer is not running"))?;
+
+            cl.engine
+                .actor
+                .cast(NodeMsg::SafetyFailure(reason.to_string()))
+                .map_err(|e| eyre::eyre!("failed to cast SafetyFailure: {e}"))?;
+
+            // Leave a finished handle behind so a later shutdown does not poll it twice.
+            std::mem::replace(&mut cl.app_task, tokio::spawn(async { Ok(()) }))
+        };
+
+        match tokio::time::timeout(Duration::from_secs(30), &mut app_task).await {
+            Ok(joined) => Ok(joined?),
+            Err(_) => {
+                app_task.abort();
+                Err(eyre::eyre!(
+                    "application task did not finish after a safety failure"
+                ))
             }
         }
     }
@@ -409,7 +446,18 @@ impl NodeRunner for ArcNodeRunner {
             })
             .collect();
 
-        let peer_addrs: Vec<Multiaddr> = keys.iter().map(|k| k.listen_addr.clone()).collect();
+        let peer_addrs: Vec<Multiaddr> = keys
+            .iter()
+            .map(|k| {
+                let peer_id = P2pIdentity::new(&k.private_key)
+                    .keypair
+                    .public()
+                    .to_peer_id();
+                format!("{}/p2p/{peer_id}", k.listen_addr)
+                    .parse()
+                    .expect("invalid persistent peer multiaddr")
+            })
+            .collect();
 
         Self {
             test_id,
@@ -536,6 +584,7 @@ impl ArcNodeRunner {
     async fn spawn_el(&self, handle: &mut ArcNodeHandle) -> eyre::Result<()> {
         // Remove stale IPC sockets from a previous run, or Reth will fail to bind on restart.
         let _ = std::fs::remove_file(&handle.ipc.reth);
+        let _ = std::fs::remove_file(&handle.ipc.consensus);
         let _ = std::fs::remove_file(&handle.ipc.auth);
 
         let node_id = handle.node_id;
@@ -546,7 +595,7 @@ impl ArcNodeRunner {
         let node_config =
             build_node_execution_config(self.test_id, node_id, &handle.ipc, chain_spec)?;
         let (reth_executor, reth_task) =
-            spawn_execution_layer(node_config, handle.tx.clone()).await?;
+            spawn_execution_layer(node_config, &handle.ipc, handle.tx.clone()).await?;
 
         *handle.el.lock().await = Some(ElState {
             executor: reth_executor,
@@ -643,13 +692,10 @@ async fn spawn_consensus_layer(
     validator: bool,
 ) -> eyre::Result<ConsensusHandle> {
     let start_config = StartConfig {
-        eth_socket: Some(ipc.reth.to_string_lossy().to_string()),
+        eth_socket: Some(ipc.consensus.to_string_lossy().to_string()),
         execution_socket: Some(ipc.auth.to_string_lossy().to_string()),
         persistent_peers: Vec::new(),
         persistent_peers_only: false,
-        eth_rpc_endpoint: None,
-        execution_endpoint: None,
-        execution_jwt: None,
         pprof_bind_address: None,
         pprof_heap_prof: false,
         suggested_fee_recipient: validator.then(|| LOCALDEV_FEE_RECIPIENT.into()),
@@ -657,8 +703,8 @@ async fn spawn_consensus_layer(
         validator,
         rpc_sync_enabled: false,
         rpc_sync_endpoints: Vec::new(),
+        rpc_sync_stale_timeout: StartConfig::DEFAULT_RPC_SYNC_STALE_TIMEOUT,
         gossipsub_overrides: GossipSubOverrides::default(),
-        execution_ws_endpoint: None,
     };
 
     let home_dir: PathBuf = base_dir.to_path_buf();
@@ -678,9 +724,7 @@ fn build_node_execution_config(
     // The in-process test harness runs several Reth nodes in one runtime.
     // Use the synchronous state-root path to avoid debug-only panics from
     // Reth proof worker pools that are unrelated to lifecycle behavior.
-    config.engine.legacy_state_root_task_enabled = true;
-    // These scenarios do not exercise precompile caching, whose memory is multiplied per node.
-    config.engine.precompile_cache_disabled = true;
+    config.engine.state_root_fallback = true;
 
     let reth_port_offset = u16::try_from(test_id * 100 + node_id.as_usize() * 10)
         .wrap_err("Reth port offset overflow")?;
@@ -691,12 +735,18 @@ fn build_node_execution_config(
 
     config.network.port = add_port(config.network.port, "reth p2p")?;
     config.network.discovery.port = add_port(config.network.discovery.port, "reth discovery v4")?;
-    config.network.discovery.discv5_port =
-        add_port(config.network.discovery.discv5_port, "reth discovery v5")?;
-    config.network.discovery.discv5_port_ipv6 = add_port(
-        config.network.discovery.discv5_port_ipv6,
-        "reth discovery v5 ipv6",
-    )?;
+    config.network.discovery.discv5_port = config
+        .network
+        .discovery
+        .discv5_port
+        .map(|port| add_port(port, "reth discovery v5"))
+        .transpose()?;
+    config.network.discovery.discv5_port_ipv6 = config
+        .network
+        .discovery
+        .discv5_port_ipv6
+        .map(|port| add_port(port, "reth discovery v5 ipv6"))
+        .transpose()?;
     config.rpc.auth_port = add_port(config.rpc.auth_port, "reth auth rpc")?;
     config.rpc.ipcpath = ipc.reth.to_string_lossy().to_string();
     config.rpc.auth_ipc = true;
@@ -713,6 +763,7 @@ fn build_node_execution_config(
 /// step sequencer observes a channel-closed error instead of hanging.
 async fn spawn_execution_layer(
     node_config: NodeConfig<ArcChainSpec>,
+    ipc: &IpcPaths,
     tx: broadcast::Sender<ArcEvent>,
 ) -> eyre::Result<(TaskExecutor, JoinHandle<()>)> {
     let executor = TaskExecutor::test();
@@ -728,12 +779,12 @@ async fn spawn_execution_layer(
         true,
         false,
         false,
-        160 * 1024 * 1024,
-        ARC_RPC_MAX_BATCH_ENTRIES_DEFAULT,
+        ArcRpcLimits::default(),
         std::time::Duration::from_secs(0),
         Vec::new(),
         DEFAULT_TX_RELAY_TIMEOUT,
-    );
+    )
+    .with_consensus_ipcpath(Some(ipc.consensus.to_string_lossy().to_string()));
 
     let reth_handle = NodeBuilder::new(node_config)
         .testing_node(executor.clone())
@@ -778,16 +829,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn execution_config_disables_precompile_cache() {
-        let temp_dir = TempDir::new().expect("temp dir");
-        let ipc = IpcPaths::new(temp_dir.path());
-        let config = build_node_execution_config(0, NodeId::new(0), &ipc, LOCAL_DEV.clone())
-            .expect("node config");
-
-        assert!(config.engine.precompile_cache_disabled);
-    }
-
     #[tokio::test]
     async fn consensus_bridge_uses_existing_handle_event_bus() {
         let handle = test_handle();
@@ -796,7 +837,7 @@ mod tests {
 
         let bridge_task = spawn_consensus_event_bridge(&handle, tx_event.clone());
         tokio::task::yield_now().await;
-        tx_event.send(|| Event::StartedHeight(Height::new(7), false));
+        tx_event.send(|| Event::StartedHeight(Height::new(7)));
 
         let event = tokio::time::timeout(Duration::from_secs(1), rx.recv())
             .await

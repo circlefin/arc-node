@@ -74,11 +74,9 @@ pub(crate) async fn load(
         .ok_or_else(|| eyre::eyre!("cannot derive testnet name from dir"))?;
     let csv_dir = Path::new(QUAKE_DIR).join("results").join(testnet_name);
 
-    let config = spammer::Config {
-        max_num_accounts: std::cmp::min(num_extra_accounts, config.max_num_accounts),
-        csv_dir: Some(csv_dir),
-        ..*config
-    };
+    let mut config = config.clone();
+    config.max_num_accounts = std::cmp::min(num_extra_accounts, config.max_num_accounts);
+    config.csv_dir = Some(csv_dir);
 
     let spammer = Spammer::new(target_ws_urls, &config).await?;
     spammer.run().await
@@ -111,7 +109,7 @@ pub(crate) fn load_remote(
         cli_args.push(target_nodes.join(","));
     }
     let cmd = build_remote_spammer_cmd(&testnet.manifest, &cli_args, fire_and_forget)?;
-    infra.ssh_cc(&cmd.join(" "), false)
+    infra.ssh_cc(&shell_join(&cmd), false)
 }
 
 /// Resolve local `quake load` and `quake spam` targets to concrete node names.
@@ -240,6 +238,22 @@ pub(crate) fn build_remote_spammer_cmd(
     }
 
     Ok(cmd)
+}
+
+/// Join argv words into one shell command, quoting each word.
+///
+/// Remote dispatch sends this string through `bash -c` and an SSH command
+/// argument. A mnemonic is several words, and a derivation path contains
+/// `'`, so joining with a bare space splits them.
+pub(crate) fn shell_join(args: &[String]) -> String {
+    args.iter()
+        .map(|arg| shell_quote(arg))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn shell_quote(arg: &str) -> String {
+    format!("'{}'", arg.replace('\'', "'\\''"))
 }
 
 #[cfg(test)]
@@ -486,5 +500,77 @@ mod tests {
                 .contains("load/spam targets resolved to no nodes"),
             "unexpected error: {err}",
         );
+    }
+
+    #[test]
+    fn shell_join_keeps_mnemonic_and_derivation_path_intact() {
+        let mnemonic = "test test test test test test test test test test test junk";
+        let path = "m/44'/60'/{index}'/1/0";
+        let args = vec![
+            "./spammer.sh".to_string(),
+            "--mnemonic".to_string(),
+            mnemonic.to_string(),
+            "--derivation-path".to_string(),
+            path.to_string(),
+        ];
+        let parsed = split_posix_words(&shell_join(&args));
+        assert_eq!(
+            parsed,
+            vec![
+                "./spammer.sh",
+                "--mnemonic",
+                mnemonic,
+                "--derivation-path",
+                path,
+            ]
+        );
+        let logged = crate::shell::redact_mnemonic_for_log(&shell_join(&args));
+        assert!(logged.contains("<redacted>"));
+        assert!(!logged.contains(mnemonic));
+        assert!(logged.contains("{index}"));
+        assert!(logged.contains("--derivation-path"));
+    }
+
+    /// Split a POSIX command that uses single quotes and `'\''` escapes.
+    fn split_posix_words(input: &str) -> Vec<String> {
+        let mut words = Vec::new();
+        let mut current = String::new();
+        let mut chars = input.chars().peekable();
+        let mut in_word = false;
+        let mut in_single = false;
+        while let Some(ch) = chars.next() {
+            if in_single {
+                if ch == '\'' {
+                    in_single = false;
+                } else {
+                    current.push(ch);
+                    in_word = true;
+                }
+                continue;
+            }
+            match ch {
+                '\'' => in_single = true,
+                '\\' => {
+                    if let Some(escaped) = chars.next() {
+                        current.push(escaped);
+                        in_word = true;
+                    }
+                }
+                ' ' => {
+                    if in_word {
+                        words.push(std::mem::take(&mut current));
+                        in_word = false;
+                    }
+                }
+                _ => {
+                    current.push(ch);
+                    in_word = true;
+                }
+            }
+        }
+        if in_word {
+            words.push(current);
+        }
+        words
     }
 }

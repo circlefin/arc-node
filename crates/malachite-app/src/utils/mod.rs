@@ -18,5 +18,10 @@ pub mod pretty;
 
 pub mod sync_state;
 
+pub(crate) mod body_cap;
+
 mod coord_upgrade;
 pub use coord_upgrade::{check_halt_height, HaltAndWait};
+
+#[cfg(test)]
+pub(crate) use coord_upgrade::await_halt;

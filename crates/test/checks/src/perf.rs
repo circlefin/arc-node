@@ -21,7 +21,7 @@ use color_eyre::eyre::Result;
 use prometheus_parse::{Sample, Scrape, Value};
 use url::Url;
 
-use crate::fetch::fetch_all_metrics;
+use crate::fetch::fetch_all_text;
 use crate::types::{
     CheckResult, HistogramStats, NodePerfData, PerfDisplayOptions, PerfReportKind, Report,
 };
@@ -75,7 +75,7 @@ fn extract_moniker(samples: &[Sample]) -> Option<String> {
 }
 
 /// Stable node id for perf: Prometheus `moniker` when present, else the
-/// connection name from [`fetch_all_metrics`]. Must match everywhere we pair
+/// connection name from [`fetch_all_text`]. Must match everywhere we pair
 /// scrapes (see [`parse_perf_metrics`], [`samples_by_moniker`]) and aligns
 /// with manifest keys used by Quake's `assign_node_groups` when moniker
 /// equals the manifest node name.
@@ -775,7 +775,7 @@ pub async fn check_block_time(
     p50_threshold_ms: u64,
     p99_threshold_ms: u64,
 ) -> Result<Report> {
-    let raw = fetch_all_metrics(metrics_urls).await;
+    let raw = fetch_all_text(metrics_urls).await;
     let nodes = parse_perf_metrics(&raw);
     let p50_threshold_s = p50_threshold_ms as f64 / 1000.0;
     let p99_threshold_s = p99_threshold_ms as f64 / 1000.0;

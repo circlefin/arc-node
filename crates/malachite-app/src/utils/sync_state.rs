@@ -18,6 +18,8 @@ use std::time::Duration;
 
 use arc_consensus_types::BlockTimestamp;
 
+use crate::schedule::BlockSchedule;
+
 /// Represents the synchronization state of the node with the network.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub enum SyncState {
@@ -36,29 +38,44 @@ impl SyncState {
 
 /// Represents the synchronization state of the node with the network.
 ///
-/// Determined by comparing the timestamp of the latest block with the current time.
-/// If the difference is more than or equal to the catch-up threshold, we consider ourselves to be catching up.
+/// Ages the latest block from its scheduled slot when a [`BlockSchedule`] is present, otherwise
+/// from the header second. If the age is at or above the catch-up threshold, the node is
+/// catching up.
 pub fn sync_state(
     latest_block_timestamp: BlockTimestamp,
+    latest_block_number: u64,
+    schedule: Option<BlockSchedule>,
     catch_up_threshold: Duration,
 ) -> SyncState {
-    if is_catching_up(latest_block_timestamp, catch_up_threshold) {
+    if is_catching_up(
+        latest_block_timestamp,
+        latest_block_number,
+        schedule,
+        catch_up_threshold,
+    ) {
         SyncState::CatchingUp
     } else {
         SyncState::InSync
     }
 }
 
-/// Check if we are still catching up with the network
-/// by comparing the timestamp of the latest block with the current time.
-/// If the difference is more than or equal to CATCH_UP_THRESHOLD, we consider ourselves to be catching up.
-fn is_catching_up(latest_block_timestamp: BlockTimestamp, catch_up_threshold: Duration) -> bool {
-    // Time elapsed since the new latest block's timestamp
-    let elapsed = timestamp_now().saturating_sub(Duration::from_secs(latest_block_timestamp));
+/// Check if we are still catching up with the network by comparing the age of the latest block
+/// with the catch-up threshold.
+fn is_catching_up(
+    latest_block_timestamp: BlockTimestamp,
+    latest_block_number: u64,
+    schedule: Option<BlockSchedule>,
+    catch_up_threshold: Duration,
+) -> bool {
+    // Time elapsed since the latest block was due (slot) or since its header second.
+    let due = match schedule {
+        Some(schedule) => Duration::from_millis(
+            schedule.instant_millis(latest_block_timestamp, latest_block_number),
+        ),
+        None => Duration::from_secs(latest_block_timestamp),
+    };
+    let elapsed = timestamp_now().saturating_sub(due);
 
-    // Check if we are still catching up with the network
-    // by comparing the timestamp of the latest block with the current time.
-    // If the difference is more than a few seconds, we consider ourselves to be catching up.
     let is_catching_up = elapsed >= catch_up_threshold;
 
     tracing::debug!(
@@ -72,9 +89,92 @@ fn is_catching_up(latest_block_timestamp: BlockTimestamp, catch_up_threshold: Du
 
 /// Returns the duration since the unix epoch.
 fn timestamp_now() -> Duration {
+    #[cfg(test)]
+    if let Some(now) = NOW_OVERRIDE.with(|cell| cell.get()) {
+        return now;
+    }
+
     use std::time::{SystemTime, UNIX_EPOCH};
 
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .expect("Clock is before UNIX epoch!")
+}
+
+#[cfg(test)]
+thread_local! {
+    static NOW_OVERRIDE: std::cell::Cell<Option<Duration>> = const { std::cell::Cell::new(None) };
+}
+
+/// Pins [`timestamp_now`] on this thread until dropped.
+#[cfg(test)]
+#[must_use]
+pub struct TimestampNowGuard {
+    previous: Option<Duration>,
+}
+
+#[cfg(test)]
+impl TimestampNowGuard {
+    pub fn set(now: Duration) -> Self {
+        let previous = NOW_OVERRIDE.with(|cell| cell.replace(Some(now)));
+        Self { previous }
+    }
+}
+
+#[cfg(test)]
+impl Drop for TimestampNowGuard {
+    fn drop(&mut self) {
+        NOW_OVERRIDE.with(|cell| cell.set(self.previous));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const BLOCK_TS: u64 = 1_000;
+    const THRESHOLD: Duration = Duration::from_millis(1_500);
+
+    fn schedule_500ms() -> BlockSchedule {
+        BlockSchedule::new(Duration::from_millis(500)).expect("500 ms is a valid schedule")
+    }
+
+    #[test]
+    fn odd_height_at_header_threshold_is_in_sync_with_schedule() {
+        // Height 1 is due at T + 500 ms. At T + 1.5 s the age from the slot is 1.0 s.
+        let _clock = TimestampNowGuard::set(Duration::from_secs(BLOCK_TS) + THRESHOLD);
+        assert_eq!(
+            sync_state(BLOCK_TS, 1, Some(schedule_500ms()), THRESHOLD),
+            SyncState::InSync
+        );
+    }
+
+    #[test]
+    fn odd_height_past_slot_threshold_is_catching_up() {
+        // At T + 2.0 s the age from the slot is 1.5 s.
+        let _clock = TimestampNowGuard::set(Duration::from_secs(BLOCK_TS) + Duration::from_secs(2));
+        assert_eq!(
+            sync_state(BLOCK_TS, 1, Some(schedule_500ms()), THRESHOLD),
+            SyncState::CatchingUp
+        );
+    }
+
+    #[test]
+    fn even_height_at_header_threshold_is_catching_up_with_schedule() {
+        // Height 2 is due at T + 0 ms. At T + 1.5 s the age from the slot is 1.5 s.
+        let _clock = TimestampNowGuard::set(Duration::from_secs(BLOCK_TS) + THRESHOLD);
+        assert_eq!(
+            sync_state(BLOCK_TS, 2, Some(schedule_500ms()), THRESHOLD),
+            SyncState::CatchingUp
+        );
+    }
+
+    #[test]
+    fn no_schedule_ages_from_the_header_second() {
+        let _clock = TimestampNowGuard::set(Duration::from_secs(BLOCK_TS) + THRESHOLD);
+        assert_eq!(
+            sync_state(BLOCK_TS, 1, None, THRESHOLD),
+            SyncState::CatchingUp
+        );
+    }
 }

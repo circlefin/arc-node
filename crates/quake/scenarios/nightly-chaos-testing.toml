@@ -4,23 +4,27 @@ name = "nightly-chaos-testing"
 cl.config.log_level = "debug"
 
 latency_emulation = true
-engine_api_connection = "ipc"
 
 # Topology:
 # 10 validators across 4 geographic regions
 # 2 first-party full nodes across 2 geographic regions
 
 # us-east-1 validators
+# Only 3 predefined remote-signer keys are currently available, so at most 3
+# validators can use the remote signer.
 [nodes.validator-1]
 region = "us-east-1"
+remote_signer = 1
 cl_persistent_peers = ["validator-2", "validator-3", "validator-4", "validator-5", "validator-6", "validator-7", "validator-8", "validator-9", "validator-10"]
 
 [nodes.validator-2]
 region = "us-east-1"
+remote_signer = 2
 cl_persistent_peers = ["validator-1", "validator-3", "validator-4", "validator-5", "validator-6", "validator-7", "validator-8", "validator-9", "validator-10"]
 
 [nodes.validator-3]
 region = "us-east-1"
+remote_signer = 3
 cl_persistent_peers = ["validator-1", "validator-2", "validator-4", "validator-5", "validator-6", "validator-7", "validator-8", "validator-9", "validator-10"]
 
 # eu-west-2 validator

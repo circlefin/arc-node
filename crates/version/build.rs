@@ -179,14 +179,21 @@ fn emit_short_version() {
     let version = extract_version_from_describe(&git_describe);
     let git_sha = get_git_sha();
 
+    // With no git metadata (a source tarball) `git_sha` is the "unknown" sentinel, 7 non-hex chars.
+    // The Engine API `ClientVersionV1.commit` field is sized at 8 hex chars, so emit zeros to keep
+    // that wire shape valid and hold the `GIT_SHORT_HASH.len() == 8` invariant.
     let short_sha = if git_sha.len() >= 8 {
-        &git_sha[..8]
+        git_sha[..8].to_string()
     } else {
-        &git_sha
+        "00000000".to_string()
     };
 
     // Emit the short SHA as its own env var
     println!("cargo:rustc-env=VERGEN_GIT_SHA_SHORT={}", short_sha);
+
+    // Bare tag, no hash (e.g. "v0.2.0-rc1"). Used where a field wants the version alone, such as the
+    // Engine API `ClientVersionV1.version`, whose `commit` carries the hash separately.
+    println!("cargo:rustc-env=ARC_VERSION={}", version);
 
     // Short version: just tag and short hash (e.g., "v0.2.0-rc1 (3ecc9383)")
     let short_version = format!("{} ({})", version, short_sha);

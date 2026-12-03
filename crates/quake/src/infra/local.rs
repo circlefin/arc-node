@@ -202,6 +202,13 @@ impl InfraProvider for LocalInfra {
         self.docker_compose_exec(&self.compose_path, args!("up", "-d", names))
     }
 
+    fn start_without_deps(&self, containers: &[ContainerName]) -> Result<()> {
+        self.docker_compose_exec(
+            &self.compose_path,
+            args!("up", "-d", "--no-deps", containers),
+        )
+    }
+
     fn stop(&self, names: &[NodeOrContainerName]) -> Result<()> {
         self.docker_compose_exec(&self.compose_path, args!("stop", names))
     }
@@ -229,34 +236,64 @@ impl InfraProvider for LocalInfra {
     }
 
     fn disconnect(&self, containers_subnets: &[(&Container, &[&SubnetName])]) -> Result<()> {
+        let mut failures = Vec::new();
         for (container, subnets) in containers_subnets.iter() {
             for subnet in subnets.iter() {
                 let network = format!("{COMPOSE_PROJECT_NAME}_{subnet}");
-                self.docker_exec(args!("network", "disconnect", &network, container.name()))?;
+                if let Err(err) =
+                    self.docker_exec(args!("network", "disconnect", &network, container.name()))
+                {
+                    failures.push(format!("{}/{subnet}: {err}", container.name()));
+                }
             }
         }
-        Ok(())
+        if failures.is_empty() {
+            Ok(())
+        } else {
+            Err(eyre!("{}", failures.join("; ")))
+        }
     }
 
     fn connect(&self, containers_subnets: &[(&Container, &[&SubnetName])]) -> Result<()> {
+        let mut failures = Vec::new();
         for (container, subnets) in containers_subnets.iter() {
             for subnet in subnets.iter() {
                 let container_name = container.name();
-                let ip = container
-                    .private_ip_address_for(subnet)
-                    .ok_or_else(|| eyre!("Failed to get private IP address for container {container_name} on subnet {subnet}"))?;
                 let network = format!("{COMPOSE_PROJECT_NAME}_{subnet}");
-                self.docker_exec(args!(
+                let Some(ip) = container.private_ip_address_for(subnet) else {
+                    failures.push(format!(
+                        "{container_name}/{subnet}: no private IP address on this subnet"
+                    ));
+                    continue;
+                };
+                let err = match self.docker_exec(args!(
                     "network",
                     "connect",
                     "--ip",
                     &ip,
                     &network,
                     container_name
-                ))?;
+                )) {
+                    Ok(()) => continue,
+                    Err(err) => err,
+                };
+                match docker::is_attached(&self.root_dir, &network, container_name) {
+                    Ok(true) => debug!(
+                        container = %container_name, %network,
+                        "Reconnect reported an error but the attachment is already satisfied"
+                    ),
+                    Ok(false) => failures.push(format!("{container_name}/{subnet}: {err}")),
+                    Err(check_err) => failures.push(format!(
+                        "{container_name}/{subnet}: {err} (attachment check failed: {check_err})"
+                    )),
+                }
             }
         }
-        Ok(())
+        if failures.is_empty() {
+            Ok(())
+        } else {
+            Err(eyre!("{}", failures.join("; ")))
+        }
     }
 
     fn kill(&self, containers: &[ContainerName]) -> Result<()> {
@@ -282,9 +319,11 @@ impl InfraProvider for LocalInfra {
     }
 
     fn stop_monitoring(&self) -> Result<()> {
-        self.down(&blockscout_container_names())?;
-        self.monitoring.stop()?;
-        Ok(())
+        // Blockscout lives in the testnet's compose file, which may already be gone.
+        if let Err(err) = self.down(&blockscout_container_names()) {
+            warn!(%err, "⚠️ Failed to stop Blockscout; stopping the other monitoring services anyway");
+        }
+        self.monitoring.stop()
     }
 
     fn clean_monitoring_data(&self) -> Result<()> {
@@ -309,9 +348,20 @@ impl MonitoringManager {
         })
     }
 
-    // Create monitoring directory
+    // Create monitoring directory and data subdirectories.
     pub fn setup(&self) -> Result<()> {
         fs::create_dir_all(&self.dir)?;
+        // Pre-create data directories so Docker doesn't create them as root:root 755,
+        // which would prevent Prometheus (running with 'nobody' user) and Grafana from writing to them on Linux.
+        for subdir in &["data/prometheus", "data/grafana"] {
+            let path = self.dir.join(subdir);
+            fs::create_dir_all(&path)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o777))?;
+            }
+        }
         Ok(())
     }
 

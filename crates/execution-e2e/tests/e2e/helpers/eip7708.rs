@@ -15,44 +15,26 @@
 // limitations under the License.
 
 //! Shared EIP-7708 test constants and helpers.
+//!
+//! The constants and the Transfer log decoding live in [`arc_execution_e2e::eip7708`], which the
+//! per-block balance check also uses; this module re-exports them for the tests.
 
-use alloy_primitives::{address, Address, B256, U256};
+use alloy_primitives::{Address, U256};
 use alloy_rpc_types_eth::TransactionReceipt;
-use alloy_rpc_types_trace::geth::{
-    GethDebugBuiltInTracerType, GethDebugTracerConfig, GethDebugTracerType, GethDebugTracingOptions,
-};
-use alloy_sol_types::{sol, SolEvent};
+use alloy_rpc_types_trace::geth::GethDebugTracingOptions;
+use arc_evm_node::rpc_types::ArcRpcReceipt;
 
-sol! {
-    event Transfer(address indexed from, address indexed to, uint256 value);
-    event NativeCoinTransferred(address indexed from, address indexed to, uint256 amount);
-}
+pub use arc_execution_e2e::eip7708::{TransferEntry, SYSTEM_ADDRESS, TRANSFER_EVENT_SIGNATURE};
+pub use arc_precompiles::NATIVE_COIN_AUTHORITY_ADDRESS;
 
-/// ERC-20 Transfer event signature.
-pub const TRANSFER_EVENT_SIGNATURE: B256 = Transfer::SIGNATURE_HASH;
-
-/// EIP-7708 system address — emitter of Transfer logs under Zero5.
-pub const SYSTEM_ADDRESS: Address = address!("0xfffffffffffffffffffffffffffffffffffffffe");
-
-/// NativeCoinAuthority precompile — emitter of NativeCoinTransferred logs before Zero5.
-pub const NATIVE_COIN_AUTHORITY_ADDRESS: Address =
-    address!("0x1800000000000000000000000000000000000000");
-
+/// `callTracer` options with logs, over the whole call tree.
 pub fn call_tracer_options() -> GethDebugTracingOptions {
-    GethDebugTracingOptions {
-        tracer: Some(GethDebugTracerType::BuiltInTracer(
-            GethDebugBuiltInTracerType::CallTracer,
-        )),
-        tracer_config: GethDebugTracerConfig(
-            serde_json::json!({ "withLog": true, "onlyTopCall": false }),
-        ),
-        ..Default::default()
-    }
+    arc_execution_e2e::eip7708::call_tracer_options(true)
 }
 
 /// Asserts `receipt` carries an EIP-7708 Transfer log at `index` from `from` to `to` for `value`.
 pub fn assert_transfer_log(
-    receipt: &TransactionReceipt,
+    receipt: &TransactionReceipt<ArcRpcReceipt>,
     index: usize,
     from: Address,
     to: Address,
@@ -69,4 +51,10 @@ pub fn assert_transfer_log(
         log.data().data.as_ref(),
         value.to_be_bytes::<32>().as_slice()
     );
+}
+
+/// The EIP-7708 Transfer logs a receipt carries, as `(from, to, value)`, in log order.
+pub fn receipt_transfer_logs(receipt: &TransactionReceipt<ArcRpcReceipt>) -> Vec<TransferEntry> {
+    arc_execution_e2e::eip7708::receipt_transfers(receipt)
+        .expect("receipt EIP-7708 Transfer logs are well formed")
 }

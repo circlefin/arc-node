@@ -1,8 +1,6 @@
 name = "nightly-upgrade"
 description = "Nightly upgrade testing scenario with 5 validators. Tests rolling upgrade with configurable delay between stop and restart. Use 'quake wait rounds' after upgrades to verify consensus health."
 
-engine_api_connection = "ipc"
-
 # Starting versions (what the testnet begins with)
 # IMAGE_REGISTRY_URL should be defined as an environment variable or in the .env file.
 image_cl="${IMAGE_REGISTRY_URL}/arc-consensus:latest"

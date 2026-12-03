@@ -75,17 +75,26 @@
 //! Tests are executed via the `quake test` command with glob pattern support:
 //!
 //! ## Basic Usage
-//! - `quake test` - Run all tests except excluded groups (`validation`, `health`, `validator_set`, `perf`, `infra`)
+//! - `quake test` - Run all tests except the default-excluded ones (see below)
 //! - `quake test probe` - Run all tests in the probe group
 //! - `quake test probe:connectivity` - Run a single test
 //! - `quake test probe:connectivity,sync` - Run multiple specific tests
-//! - `quake test validation:basic` - Run excluded groups explicitly
-//! - `quake test health:stability` - Run excluded groups explicitly
-//! - `quake test validator_set:malformed_key_skipped` - Run excluded groups explicitly
-//! - `quake test perf:block_time` - Run excluded groups explicitly
-//! - `quake test infra:latency_emulation` - Run excluded groups explicitly (pre-experiment readiness gate)
-//! - `quake test --dry-run` - List all available test groups and tests
+//! - `quake test perf:block_time` - Run a default-excluded test explicitly
+//! - `quake test --dry-run` - List the tests a bare `quake test` would run
+//! - `quake test '*:*' --dry-run` - List every registered test, excluded ones included
 //! - `quake test probe --dry-run` - List tests in a specific group
+//!
+//! ## Default Exclusions
+//!
+//! A bare `quake test` skips tests that are flaky, strict, state-mutating,
+//! expensive, or tied to one manifest's topology. Tests opt out at their
+//! definition site with `#[quake_test(..., default_exclude = true)]`.
+//!
+//! An excluded test stays in the registry and runs when named explicitly
+//! or matched by a group/glob pattern. `quake test --dry-run` lists the
+//! default-run set only; `quake test '*:*' --dry-run` lists the full registry,
+//! so the difference between the two is the excluded set.
+//! `#[quake_test(..., disabled = true)]` removes a test entirely.
 //!
 //! ## Glob Pattern Matching
 //! Patterns support `*` (any characters) and `?` (single character). Quote to prevent shell expansion.
@@ -93,11 +102,13 @@
 //! - `quake test '*:sync'` - Run all tests named 'sync' in any group
 //! - `quake test 'probe:conn*'` - Run probe tests starting with 'conn'
 //! - `quake test 'n*:*peer*'` - Run tests containing 'peer' in groups starting with 'n'
-//! - `quake test '*:*'` - Run all tests including excluded groups
+//! - `quake test '*:*'` - Run all tests including default-excluded ones
 //!
 //! ## Options
 //! - `quake test --rpc-timeout 10s` - Run with custom RPC timeout
-//! - `quake test --dry-run` - List tests without running them
+//! - `quake test --dry-run` - List the matched tests without running them
+
+use std::collections::HashMap;
 
 use color_eyre::eyre::{bail, Result};
 
@@ -125,6 +136,8 @@ pub(crate) mod snapshot;
 
 // Test modules - must come after type definitions so they can use them
 pub(crate) mod arc_node;
+#[cfg(feature = "payload-v1")]
+mod header;
 mod health;
 mod infra;
 mod malformed_validator;
@@ -134,13 +147,14 @@ mod mev;
 mod net;
 mod perf;
 mod probe;
+mod prune;
 pub(crate) mod sanity;
 mod sync;
 mod tx;
 mod tx_relay;
 
 /// List matched tests in a formatted way
-fn list_matched_tests(matched_tests: &std::collections::HashMap<String, Vec<String>>) {
+fn list_matched_tests(matched_tests: &HashMap<String, Vec<String>>) {
     if matched_tests.len() == 1 && matched_tests.values().next().unwrap().len() == 1 {
         // Single test - just list it directly
         let (group_name, test_names) = matched_tests.iter().next().unwrap();
@@ -199,27 +213,17 @@ async fn run_test_group(
     (passed, failed)
 }
 
-/// Execute or list tests from a specific group or specific tests.
-/// Supports glob patterns for matching groups and tests.
-///
-/// If dry_run is true, just lists the tests that would be run.
+/// Resolves a test spec to the matched tests, keyed by group.
+/// An empty spec selects every test not marked `default_exclude`.
 ///
 /// Examples:
-/// - "" - Run all tests
+/// - "" - All tests except default-excluded ones
 /// - "probe" - Run all tests in probe group
 /// - "n*" - Run all tests in groups starting with 'n'
 /// - "probe:sync" - Run specific test
 /// - "probe:*peer*" - Run all tests containing 'peer' in probe group
 /// - "n*:*peer*" - Run all tests containing 'peer' in groups starting with 'n'
-pub(crate) async fn run_tests(
-    testnet: &Testnet,
-    spec: &str,
-    dry_run: bool,
-    rpc_timeout: tokio::time::Duration,
-    params: &TestParams,
-) -> Result<()> {
-    let registry = TestRegistry::new();
-
+fn select_tests(registry: &TestRegistry, spec: &str) -> Result<HashMap<String, Vec<String>>> {
     // Parse the test specification
     let (group_pattern, test_patterns) = if spec.is_empty() {
         // Empty spec means all tests
@@ -245,26 +249,26 @@ pub(crate) async fn run_tests(
     };
 
     // Match test specifications using glob patterns
-    let mut matched_tests = match_test_specs(&registry, &group_pattern, test_patterns)?;
+    let mut matched_tests = match_test_specs(registry, &group_pattern, test_patterns)?;
 
-    // Exclude flaky / strict / state-mutating / substrate groups from the default (empty spec) run.
-    // - `validation`: generates load that leaves pending txs, elevated metrics
-    // - `health`: assertions (e.g. sync_fell_behind == 0) are too strict for CI
-    // - `validator_set`: mutates persistent on-chain state (registers extra validators)
-    // - `perf`: thresholds are too tight for shared CI runners; run via nightly-perf workflow
-    // - `infra`: shell-exec into every container; cost scales with node count, intended
-    //   as an operator pre-experiment readiness gate rather than a CI signal
-    // Run explicitly: `quake test validation:basic`, `quake test health:stability`,
-    // `quake test validator_set:malformed_key_skipped`, `quake test perf:block_time`,
-    // `quake test infra:latency_emulation`.
-    // NOTE: update module-level doc comments (Basic Usage / Glob Pattern) if changing exclusions.
     if spec.is_empty() {
-        matched_tests.remove("validation");
-        matched_tests.remove("health");
-        matched_tests.remove("validator_set");
-        matched_tests.remove("perf");
-        matched_tests.remove("infra");
+        registry.retain_default_run(&mut matched_tests);
     }
+    Ok(matched_tests)
+}
+
+/// Execute or list the tests selected by `spec` (see `select_tests`).
+///
+/// If dry_run is true, just lists the tests that would be run.
+pub(crate) async fn run_tests(
+    testnet: &Testnet,
+    spec: &str,
+    dry_run: bool,
+    rpc_timeout: tokio::time::Duration,
+    params: &TestParams,
+) -> Result<()> {
+    let registry = TestRegistry::new();
+    let matched_tests = select_tests(&registry, spec)?;
 
     // If dry-run, just list the tests
     if dry_run {
@@ -298,6 +302,45 @@ pub(crate) async fn run_tests(
     if total_failed > 0 {
         bail!("{} test(s) failed", total_failed)
     } else {
+        println!("✅ All tests passed");
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod select_tests_spec {
+    use super::*;
+
+    fn selects(spec: &str, group: &str, test: &str) -> bool {
+        let registry = TestRegistry::new();
+        let selected = select_tests(&registry, spec).expect("valid spec");
+        selected
+            .get(group)
+            .is_some_and(|tests| tests.iter().any(|t| t == test))
+    }
+
+    #[test]
+    fn empty_spec_skips_default_excluded_tests() {
+        assert!(!selects("", "tx", "relay_failover"));
+        assert!(!selects("", "perf", "block_time"));
+        assert!(selects("", "tx", "transfer"));
+    }
+
+    #[test]
+    fn named_spec_selects_default_excluded_test() {
+        assert!(selects("tx:relay_failover", "tx", "relay_failover"));
+    }
+
+    #[test]
+    fn group_spec_selects_default_excluded_tests() {
+        assert!(selects("perf", "perf", "block_time"));
+        assert!(selects("tx", "tx", "relay_failover"));
+    }
+
+    #[test]
+    fn glob_spec_selects_default_excluded_tests() {
+        assert!(selects("*:*", "tx", "relay_failover"));
+        assert!(selects("*:*", "perf", "block_time"));
+        assert!(selects("tx:relay_*", "tx", "relay_failover"));
     }
 }

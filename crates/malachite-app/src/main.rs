@@ -16,7 +16,7 @@
 
 //! Arc Malachite application.
 
-/// Number of certificate heights retained by the pruning presets.
+/// Certificate pruning distance used by the pruning presets (`PruningConfig::certificates_distance`).
 /// Approximately 33 hours at 0.5 s/block (237600 × 0.5 s ≈ 33 h).
 const PRESETS_PRUNE_CERTIFICATES_DISTANCE: u64 = 237_600;
 
@@ -33,7 +33,7 @@ use arc_consensus_types::{
 use arc_node_consensus::hardcoded_config;
 use arc_node_consensus::node::{App, StartConfig};
 use arc_node_consensus::store::migrations::MigrationCoordinator;
-use arc_node_consensus::store::{rollback_to_height, CERTIFICATES_TABLE, ROLLBACK_BATCH_SIZE};
+use arc_node_consensus::store::{highest_stored_height, rollback_to_height};
 use arc_node_consensus_cli::{
     args::{Args, Commands},
     cmd::{
@@ -47,7 +47,6 @@ use arc_node_consensus_cli::{
     },
     config, logging, runtime,
 };
-use redb::ReadableTable;
 
 #[cfg(not(target_env = "msvc"))]
 #[global_allocator]
@@ -115,7 +114,11 @@ fn build_signing_config(cmd: &StartCmd) -> Result<SigningConfig> {
         Ok(SigningConfig::Remote(
             hardcoded_config::build_remote_signing_config(
                 endpoint.clone(),
+                cmd.signing_expected_public_key,
                 cmd.signing_tls_cert_path.clone(),
+                cmd.signing_allow_insecure_http,
+                cmd.signing_protocol_version,
+                cmd.signing_replica_name.clone(),
             ),
         ))
     } else {
@@ -198,9 +201,13 @@ fn build_config_from_cli(cmd: &StartCmd, logging: config::LoggingConfig) -> Resu
     };
 
     let execution = ExecutionConfig {
-        persistence_backpressure: cmd.execution_persistence_backpressure,
-        persistence_backpressure_threshold: cmd.execution_persistence_backpressure_threshold,
+        pipeline_sync: cmd.pipeline_sync,
+        pipeline_sync_min_gap: cmd.pipeline_sync_min_gap,
+        pipeline_sync_peer_probe_timeout: cmd.pipeline_sync_peer_probe_timeout,
+        pipeline_sync_max_passes: cmd.pipeline_sync_max_passes,
     };
+
+    let telemetry = cmd.telemetry.to_config();
 
     #[cfg(feature = "byzantine")]
     let byzantine = cmd.byzantine.clone();
@@ -216,6 +223,7 @@ fn build_config_from_cli(cmd: &StartCmd, logging: config::LoggingConfig) -> Resu
         rpc,
         execution,
         signing: build_signing_config(cmd)?,
+        telemetry,
         #[cfg(feature = "byzantine")]
         byzantine,
     })
@@ -282,10 +290,6 @@ fn start(args: &Args, cmd: &StartCmd, logging: config::LoggingConfig) -> Result<
         },
         eth_socket: cmd.eth_socket.clone(),
         execution_socket: cmd.execution_socket.clone(),
-        eth_rpc_endpoint: cmd.eth_rpc_endpoint.clone(),
-        execution_endpoint: cmd.execution_endpoint.clone(),
-        execution_ws_endpoint: cmd.execution_ws_endpoint.clone(),
-        execution_jwt: cmd.execution_jwt.clone(),
         pprof_bind_address: Some(cmd.pprof_addr.parse()?),
         pprof_heap_prof: cmd.pprof_heap_prof,
         suggested_fee_recipient: cmd.suggested_fee_recipient,
@@ -293,6 +297,7 @@ fn start(args: &Args, cmd: &StartCmd, logging: config::LoggingConfig) -> Result<
         validator: cmd.validator,
         rpc_sync_enabled: cmd.follow,
         rpc_sync_endpoints: cmd.follow_endpoints.clone(),
+        rpc_sync_stale_timeout: cmd.follow_stale_timeout,
     };
 
     // Setup the application
@@ -352,6 +357,7 @@ fn db_migrate(args: &Args, cmd: &MigrateCmd) -> Result<()> {
             scanned = stats.records_scanned,
             would_upgrade = stats.records_upgraded,
             skipped = stats.records_skipped,
+            errored = stats.records_errored,
             duration = ?stats.duration,
             "Dry-run mode: migration scan complete (no changes committed)"
         );
@@ -370,6 +376,7 @@ fn db_migrate(args: &Args, cmd: &MigrateCmd) -> Result<()> {
         scanned = stats.records_scanned,
         upgraded = stats.records_upgraded,
         skipped = stats.records_skipped,
+        errored = stats.records_errored,
         duration = ?stats.duration,
         "Database migration completed successfully"
     );
@@ -434,19 +441,9 @@ fn rollback(args: &Args, cmd: &RollbackCmd) -> Result<()> {
         .open(&db_path)
         .map_err(|e| eyre!("Failed to open database: {e}"))?;
 
-    let current_height = {
-        let tx = db
-            .begin_read()
-            .map_err(|e| eyre!("Failed to start read transaction: {e}"))?;
-        let table = tx
-            .open_table(CERTIFICATES_TABLE)
-            .map_err(|e| eyre!("Failed to open certificates table: {e}"))?;
-        table
-            .last()
-            .map_err(|e| eyre!("Failed to read certificates tip: {e}"))?
-            .map(|(k, _)| k.value())
-            .ok_or_else(|| eyre!("Consensus database is empty; nothing to roll back"))?
-    };
+    let current_height = highest_stored_height(&db)
+        .map_err(|e| eyre!("Failed to read the stored height: {e}"))?
+        .ok_or_else(|| eyre!("Consensus database is empty; nothing to roll back"))?;
 
     let target_height = match (cmd.num_heights, cmd.to_height) {
         (Some(n), None) => {
@@ -493,7 +490,7 @@ fn rollback(args: &Args, cmd: &RollbackCmd) -> Result<()> {
     );
 
     let dry_run = !cmd.execute;
-    let report = rollback_to_height(&db, target_height, ROLLBACK_BATCH_SIZE, dry_run)
+    let report = rollback_to_height(&db, target_height, dry_run)
         .map_err(|e| eyre!("Rollback failed: {e}"))?;
 
     info!(
@@ -521,8 +518,9 @@ fn rollback(args: &Args, cmd: &RollbackCmd) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arc_consensus_types::{LogFormat, LogLevel};
-    use arc_node_consensus_cli::cmd::start::StartCmd;
+    use arc_consensus_types::signing::PublicKey;
+    use arc_consensus_types::{LogFormat, LogLevel, RemoteSigningConfig, SignerProtocolVersion};
+    use arc_node_consensus_cli::cmd::start::{parse_remote_signer_public_key, StartCmd};
 
     fn test_logging_config() -> config::LoggingConfig {
         config::LoggingConfig {
@@ -537,6 +535,13 @@ mod tests {
             p2p_addr: "/ip4/127.0.0.1/tcp/27000".parse().unwrap(),
             ..Default::default()
         }
+    }
+
+    fn expected_remote_signer_public_key() -> PublicKey {
+        parse_remote_signer_public_key(
+            "0x22faef225605e08abb380a5da398b609b6641cd7d1e4d718cc0fe6ecd8a2a094",
+        )
+        .expect("valid test public key")
     }
 
     #[test]
@@ -570,17 +575,39 @@ mod tests {
     #[test]
     fn build_signing_config_with_remote_endpoint_only() {
         let mut cmd = minimal_start_cmd();
-        cmd.signing_remote = Some("http://signer:10340".to_string());
+        cmd.signing_remote = Some("http://localhost:10340".to_string());
 
         let config = build_signing_config(&cmd).unwrap();
 
         match config {
             SigningConfig::Remote(remote) => {
-                assert_eq!(remote.endpoint, "http://signer:10340");
-                assert_eq!(remote.timeout, std::time::Duration::from_secs(30));
+                assert_eq!(remote.endpoint, "http://localhost:10340");
+                assert_eq!(remote.expected_public_key, None);
+                assert_eq!(
+                    remote.timeout,
+                    arc_consensus_types::config::DEFAULT_REMOTE_SIGNING_TIMEOUT
+                );
                 assert!(!remote.enable_tls);
                 assert_eq!(remote.tls_cert_path, None);
+                assert!(!remote.allow_insecure_http);
             }
+            _ => panic!("Expected remote signing config"),
+        }
+    }
+
+    #[test]
+    fn build_signing_config_carries_expected_public_key() {
+        let mut cmd = minimal_start_cmd();
+        cmd.signing_remote = Some("http://signer:10340".to_string());
+        cmd.signing_expected_public_key = Some(expected_remote_signer_public_key());
+
+        let config = build_signing_config(&cmd).unwrap();
+
+        match config {
+            SigningConfig::Remote(remote) => assert_eq!(
+                remote.expected_public_key,
+                Some(expected_remote_signer_public_key())
+            ),
             _ => panic!("Expected remote signing config"),
         }
     }
@@ -595,13 +622,33 @@ mod tests {
 
         match config {
             SigningConfig::Remote(remote) => {
-                assert_eq!(remote.endpoint, "http://signer:10340");
-                assert_eq!(remote.timeout, std::time::Duration::from_secs(30));
+                assert_eq!(remote.endpoint, "https://signer:10340");
+                assert_eq!(
+                    remote.timeout,
+                    arc_consensus_types::config::DEFAULT_REMOTE_SIGNING_TIMEOUT
+                );
                 assert!(remote.enable_tls); // Auto-enabled when cert path provided
                 assert_eq!(remote.tls_cert_path, Some("/path/to/cert.pem".to_string()));
             }
             _ => panic!("Expected remote signing config"),
         }
+    }
+
+    #[test]
+    fn build_signing_config_carries_insecure_http_override() {
+        let mut cmd = minimal_start_cmd();
+        cmd.signing_remote = Some("http://signer:10340".to_string());
+        cmd.signing_allow_insecure_http = true;
+
+        let config = build_signing_config(&cmd).unwrap();
+
+        assert!(matches!(
+            config,
+            SigningConfig::Remote(RemoteSigningConfig {
+                allow_insecure_http: true,
+                ..
+            })
+        ));
     }
 
     #[test]
@@ -644,6 +691,7 @@ mod tests {
         cmd.prune_certificates_distance = 1000;
         cmd.prune_certificates_before = 100;
         cmd.signing_remote = Some("http://signer:10340".to_string());
+        cmd.signing_allow_insecure_http = true;
 
         let logging = test_logging_config();
         let config = build_config_from_cli(&cmd, logging).unwrap();
@@ -661,6 +709,45 @@ mod tests {
         assert_eq!(config.prune.certificates_distance, 1000);
         assert_eq!(config.prune.certificates_before.as_u64(), 100);
         assert!(matches!(config.signing, SigningConfig::Remote(_)));
+    }
+
+    /// The CLI is the only route to `protocol_version`: nothing deserializes
+    /// `Config`, so a knob that is not threaded from `StartCmd` is unreachable in
+    /// production however well the struct itself is tested.
+    #[test]
+    fn build_config_from_cli_carries_the_signing_protocol_version() {
+        let mut cmd = minimal_start_cmd();
+        cmd.signing_remote = Some("http://localhost:10340".to_string());
+        cmd.signing_protocol_version = SignerProtocolVersion::V2;
+        cmd.signing_replica_name = Some("validator-0-a".parse().unwrap());
+
+        let config = build_config_from_cli(&cmd, test_logging_config()).unwrap();
+
+        assert!(matches!(
+            config.signing,
+            SigningConfig::Remote(RemoteSigningConfig {
+                protocol_version: SignerProtocolVersion::V2,
+                replica_name: Some(ref name),
+                ..
+            }) if name.as_str() == "validator-0-a"
+        ));
+    }
+
+    #[test]
+    fn build_config_from_cli_defaults_the_signing_protocol_version_to_v1() {
+        // Defaulting is what an existing deployment relies on.
+        let mut cmd = minimal_start_cmd();
+        cmd.signing_remote = Some("http://localhost:10340".to_string());
+
+        let config = build_config_from_cli(&cmd, test_logging_config()).unwrap();
+
+        assert!(matches!(
+            config.signing,
+            SigningConfig::Remote(RemoteSigningConfig {
+                protocol_version: SignerProtocolVersion::V1,
+                ..
+            })
+        ));
     }
 
     #[test]
@@ -839,5 +926,14 @@ mod tests {
         assert!(result.is_err());
         let error_message = format!("{}", result.unwrap_err());
         assert!(error_message.contains("Invalid runtime flavor"));
+    }
+
+    #[test]
+    fn follow_stale_timeout_cli_default_matches_start_config_const() {
+        assert_eq!(
+            StartCmd::default().follow_stale_timeout,
+            StartConfig::DEFAULT_RPC_SYNC_STALE_TIMEOUT,
+            "StartCmd default and StartConfig constant must agree"
+        );
     }
 }

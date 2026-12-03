@@ -21,9 +21,9 @@ use reth_ethereum::evm::revm::precompile::{PrecompileError, PrecompileOutput};
 
 pub(crate) fn run_pq(
     input: reth_evm::precompiles::PrecompileInput,
-    _hardfork_flags: ArcHardforkFlags,
+    hardfork_flags: ArcHardforkFlags,
 ) -> Result<PrecompileOutput, PrecompileError> {
-    arc_pq_precompile::run_pq_precompile(input.gas, input.data, input.reservoir)
+    arc_pq_precompile::run_pq_precompile(input.gas, input.data, input.reservoir, hardfork_flags)
 }
 
 // arc-pq-precompile cannot depend on arc-precompiles (cycle), so this cross-crate equality check
@@ -288,6 +288,138 @@ mod tests {
                 vec![0u8; sig_len],
             );
             assert_failure(&result, desc);
+        }
+    }
+
+    mod zero9_length_check {
+        use super::PQ_ADDRESS;
+        use crate::helpers::{revert_message_to_bytes, PRECOMPILE_EARLY_REVERT_GAS_PENALTY};
+        use crate::pq_test_vectors::{self, MSG_HELLO_WORLD};
+        use crate::precompile_provider::ArcPrecompileProvider;
+        use alloy_primitives::{Bytes, B256, U256};
+        use alloy_sol_types::{SolCall, SolValue};
+        use arc_execution_config::hardforks::{ArcHardfork, ArcHardforkFlags};
+        use arc_pq_precompile::{GAS_PER_MSG_WORD, IPQ, VERIFY_BASE_GAS};
+        use revm::{
+            bytecode::Bytecode,
+            context::Context,
+            handler::PrecompileProvider,
+            interpreter::{
+                CallInput, CallInputs, CallScheme, CallValue, InstructionResult, InterpreterResult,
+            },
+            MainContext,
+        };
+
+        const GAS_LIMIT: u64 = 1_000_000;
+
+        /// Base plus message gas for [`MSG_HELLO_WORLD`], which fits in one 32-byte word.
+        const HELLO_WORLD_CALL_GAS: u64 = VERIFY_BASE_GAS + GAS_PER_MSG_WORD;
+
+        fn flags(zero9: bool) -> ArcHardforkFlags {
+            if zero9 {
+                ArcHardforkFlags::with(&[ArcHardfork::Zero6, ArcHardfork::Zero9])
+            } else {
+                ArcHardforkFlags::with(&[ArcHardfork::Zero6])
+            }
+        }
+
+        /// Calls PQ through the Arc precompile map, so the hardfork gate in `run_pq` is the one
+        /// under test. Returns the precompile frame's own result: the gas used excludes the
+        /// intrinsic and calldata-floor gas that a transaction-level check would add.
+        fn call_pq(vk: &[u8], sig: &[u8], hardfork_flags: ArcHardforkFlags) -> InterpreterResult {
+            let calldata = IPQ::verifySlhDsaSha2128sCall {
+                vk: vk.to_vec().into(),
+                message: MSG_HELLO_WORLD.to_vec().into(),
+                sig: sig.to_vec().into(),
+            }
+            .abi_encode();
+            let inputs = CallInputs {
+                scheme: CallScheme::Call,
+                target_address: PQ_ADDRESS,
+                bytecode_address: PQ_ADDRESS,
+                known_bytecode: (B256::ZERO, Bytecode::default()),
+                value: CallValue::Transfer(U256::ZERO),
+                input: CallInput::Bytes(calldata.into()),
+                gas_limit: GAS_LIMIT,
+                is_static: false,
+                caller: super::TEST_USER_ADDRESS,
+                return_memory_offset: 0..0,
+                reservoir: 0,
+                charged_new_account_state_gas: false,
+            };
+
+            let mut ctx = Context::mainnet();
+            let mut precompiles =
+                ArcPrecompileProvider::create_precompiles_map(&ctx, hardfork_flags);
+            precompiles
+                .run(&mut ctx, &inputs)
+                .expect("PQ precompile never fails fatally")
+                .expect("PQ precompile is registered")
+        }
+
+        fn assert_reverted(result: &InterpreterResult, gas_used: u64, msg: &str) {
+            assert_eq!(result.result, InstructionResult::Revert);
+            assert_eq!(result.gas.used(), gas_used);
+            assert_eq!(result.output, revert_message_to_bytes(msg));
+        }
+
+        #[test]
+        fn wrong_vk_length_pays_base_and_message_gas_before_zero9() {
+            let sig = &pq_test_vectors::cached_vectors().sig_hello_world;
+            let result = call_pq(&[0u8; 16], sig, flags(false));
+            assert_reverted(
+                &result,
+                HELLO_WORLD_CALL_GAS,
+                "Invalid verifying key length",
+            );
+        }
+
+        #[test]
+        fn wrong_sig_length_pays_base_and_message_gas_before_zero9() {
+            let vk = &pq_test_vectors::cached_vectors().verifying_key;
+            let result = call_pq(vk, &[0u8; 100], flags(false));
+            assert_reverted(&result, HELLO_WORLD_CALL_GAS, "Invalid signature length");
+        }
+
+        #[test]
+        fn wrong_vk_length_pays_early_penalty_from_zero9() {
+            let sig = &pq_test_vectors::cached_vectors().sig_hello_world;
+            let result = call_pq(&[0u8; 16], sig, flags(true));
+            assert_reverted(
+                &result,
+                PRECOMPILE_EARLY_REVERT_GAS_PENALTY,
+                "Invalid verifying key length",
+            );
+        }
+
+        #[test]
+        fn wrong_sig_length_pays_early_penalty_from_zero9() {
+            let vk = &pq_test_vectors::cached_vectors().verifying_key;
+            let result = call_pq(vk, &[0u8; 100], flags(true));
+            assert_reverted(
+                &result,
+                PRECOMPILE_EARLY_REVERT_GAS_PENALTY,
+                "Invalid signature length",
+            );
+        }
+
+        #[test]
+        fn valid_call_result_and_gas_unchanged_by_zero9() {
+            let vectors = pq_test_vectors::cached_vectors();
+            for zero9 in [false, true] {
+                let result = call_pq(
+                    &vectors.verifying_key,
+                    &vectors.sig_hello_world,
+                    flags(zero9),
+                );
+                assert_eq!(result.result, InstructionResult::Return, "zero9={zero9}");
+                assert_eq!(result.gas.used(), HELLO_WORLD_CALL_GAS, "zero9={zero9}");
+                assert_eq!(
+                    result.output,
+                    Bytes::from(true.abi_encode()),
+                    "zero9={zero9}"
+                );
+            }
         }
     }
 }

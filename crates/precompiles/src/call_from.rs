@@ -38,6 +38,7 @@ use crate::subcall::{
 };
 use alloy_primitives::{address, Address, B256, U256};
 use alloy_sol_types::{sol, SolCall};
+use arc_shared::precompile::abi_decode_borrowed;
 use revm::bytecode::Bytecode;
 use revm::handler::FrameResult;
 use revm::interpreter::interpreter_action::{CallInput, CallInputs, CallScheme, CallValue};
@@ -100,12 +101,8 @@ fn decode_child_call(inputs: &CallInputs) -> Result<(CallInputs, u64), SubcallEr
             ));
         }
     };
-    let decoded = ICallFrom::callFromCall::abi_decode_validate(input_bytes)
+    let (sender, target, calldata) = abi_decode_borrowed::<ICallFrom::callFromCall>(input_bytes)
         .map_err(|e| SubcallError::AbiDecodeError(format!("callFrom: {e}")))?;
-
-    let sender = decoded.sender;
-    let target = decoded.target;
-    let calldata = decoded.data;
 
     // init_subcall overhead: fixed base + per-word charge for the dynamic `bytes data`.
     let overhead = abi_decode_gas(calldata.len());
@@ -125,19 +122,23 @@ fn decode_child_call(inputs: &CallInputs) -> Result<(CallInputs, u64), SubcallEr
     // revm 38 requires `known_bytecode` to be populated by the caller. The precompile
     // trait has no journal access, so `ArcEvm::init_subcall` overwrites this placeholder
     // with the target's bytecode (following EIP-7702 delegation) before handing the
-    // frame to revm. `reservoir` is forwarded from the parent frame (EIP-8037).
+    // frame to revm. `reservoir` is forwarded from the parent frame (EIP-8037);
+    // `charged_new_account_state_gas` is false because the child transfers zero value,
+    // so no new-account state gas was charged upfront for it.
     let child_inputs = CallInputs {
         scheme: CallScheme::Call,
         target_address: target,
         bytecode_address: target,
         known_bytecode: (B256::ZERO, Bytecode::default()),
         value: CallValue::Transfer(U256::ZERO),
-        input: CallInput::Bytes(calldata),
+        // `calldata` borrows from `input_bytes`, so this shares its buffer instead of copying.
+        input: CallInput::Bytes(input_bytes.slice_ref(calldata)),
         gas_limit: child_gas_limit,
         is_static: false,
         caller: sender,
         return_memory_offset: 0..0,
         reservoir: inputs.reservoir,
+        charged_new_account_state_gas: false,
     };
 
     Ok((child_inputs, overhead))
@@ -230,8 +231,9 @@ mod tests {
     /// Both methods share `decode_child_call`, but if someone bypasses it in one
     /// path, the trace identity would silently drift from the executed identity.
     /// This test asserts that caller, target, scheme, value, and calldata match.
-    /// Gas limit is intentionally excluded — `init_subcall` applies EIP-150
-    /// 63/64ths forwarding while `trace_child_call` passes through the raw limit.
+    /// Gas limit is intentionally excluded — `ArcEvm::init_subcall` recomputes the
+    /// child's limit after account access costs, and the trace node reports the gas
+    /// forwarded to the precompile instead.
     #[test]
     fn trace_child_call_matches_init_subcall() {
         use alloy_primitives::address;
@@ -263,6 +265,7 @@ mod tests {
             caller: address!("c000000000000000000000000000000000000001"),
             return_memory_offset: 0..0,
             reservoir: 0,
+            charged_new_account_state_gas: false,
         };
 
         let init_result = precompile
@@ -298,6 +301,7 @@ mod tests {
             memory_offset: 0..0,
             was_precompile_called: false,
             precompile_call_logs: Default::default(),
+            charged_new_account_state_gas: false,
         })
     }
 
@@ -350,10 +354,10 @@ mod tests {
         use revm_interpreter::CreateOutcome;
 
         let precompile = CallFromPrecompile;
-        let create_result = FrameResult::Create(CreateOutcome {
-            result: InterpreterResult::new(InstructionResult::Return, Bytes::new(), Gas::new(0)),
-            address: None,
-        });
+        let create_result = FrameResult::Create(CreateOutcome::new(
+            InterpreterResult::new(InstructionResult::Return, Bytes::new(), Gas::new(0)),
+            None,
+        ));
 
         let result = precompile.complete_subcall(empty_continuation(), &create_result);
         assert!(
@@ -386,6 +390,7 @@ mod tests {
             caller: address!("c000000000000000000000000000000000000001"),
             return_memory_offset: 0..0,
             reservoir: 0,
+            charged_new_account_state_gas: false,
         }
     }
 
@@ -441,6 +446,29 @@ mod tests {
                 Err(SubcallError::InsufficientGas(_))
             ),
             "nonempty data: gas below base+per-word overhead must return InsufficientGas"
+        );
+    }
+
+    #[test]
+    fn init_subcall_child_input_shares_parent_buffer() {
+        let precompile = CallFromPrecompile;
+        let data = vec![0x42; 100];
+        let inputs = call_from_inputs(data.clone(), 100_000);
+        let result = precompile
+            .init_subcall(&inputs)
+            .expect("valid callFrom input should succeed");
+
+        let (CallInput::Bytes(parent), CallInput::Bytes(child)) =
+            (&inputs.input, &result.child_inputs.input)
+        else {
+            panic!("callFrom inputs are bytes");
+        };
+        assert_eq!(child.as_ref(), data.as_slice());
+        let parent = parent.as_ptr_range();
+        let child = child.as_ptr_range();
+        assert!(
+            parent.start <= child.start && child.end <= parent.end,
+            "child calldata was copied out of the parent input"
         );
     }
 }

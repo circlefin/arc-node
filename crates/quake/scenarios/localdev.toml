@@ -1,7 +1,3 @@
-# Enable persistence backpressure in CI to exercise the feature until it is
-# enabled by default.
-cl.config.execution_persistence_backpressure = true
-
 # Each validator uses a distinct, visually-distinctive fee recipient so tests
 # can tell which validator proposed a given block. Paired with genesis where
 # `ProtocolConfig.rewardBeneficiary = 0x0`, this causes the EL to honour each

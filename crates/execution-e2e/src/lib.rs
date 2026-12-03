@@ -21,10 +21,13 @@
 //! New tests should use `ArcTestNode`, which exposes the live node and small
 //! helpers for common Engine API and transaction operations.
 
+mod balance_changes;
 pub mod chainspec;
+pub mod eip7708;
 mod node;
 mod setup;
 
 pub use alloy_primitives::TxKind;
+pub use balance_changes::BalanceSource;
 pub use node::{ArcTestNode, DEFAULT_FEE_RECIPIENT};
 pub use setup::ArcSetup;

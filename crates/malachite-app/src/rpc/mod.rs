@@ -21,7 +21,7 @@
 mod handlers;
 mod middleware;
 #[macro_use]
-mod types;
+pub(crate) mod types;
 mod routes;
 mod version;
 

@@ -21,6 +21,7 @@ use alloy_genesis::Genesis;
 #[cfg(any(feature = "test-utils", test))]
 use alloy_primitives::b256;
 use alloy_primitives::{address, Address, U256};
+use arc_consensus_types::header::{ArcHeader, ArcHeaderVersion};
 use eyre::Result;
 use once_cell::sync::Lazy as LazyLock;
 use reth_chainspec::{
@@ -30,7 +31,8 @@ use reth_chainspec::{
 use reth_cli::chainspec::{parse_genesis, ChainSpecParser};
 use reth_ethereum_primitives::EthPrimitives;
 use reth_network_peers::NodeRecord;
-use reth_primitives_traits::NodePrimitives;
+use reth_primitives_traits::{AlloyBlockHeader, NodePrimitives};
+use revm::context_interface::Block;
 use revm_primitives::B256;
 use std::sync::Arc;
 
@@ -268,6 +270,42 @@ impl<T: BaseFeeConfigProvider + ?Sized> BaseFeeConfigProvider for &T {
     }
 }
 
+/// Provides the [`ArcHeader`][arc_consensus_types::header::ArcHeader] layout a block must use.
+///
+/// The layout belongs to the chain, not to the payload a caller sends. The same execution payload
+/// seals as Legacy or as V1 under two different hashes, so a validator that reads the layout off the
+/// payload lets the caller pick which of the two hashes it extends the chain with.
+///
+/// The block assembler and the payload validator both read the layout here, so a producer cannot
+/// stamp a layout its own validator rejects.
+pub trait HeaderVersionProvider {
+    /// The header layout legal on this chain, or `None` for [`ArcHeader::Legacy`].
+    ///
+    /// Takes no block coordinates because the layout is currently the same at every height. It
+    /// needs a `(block_height, block_timestamp)` pair once a hardfork activates the versioned
+    /// header, since blocks before the fork keep the layout they were sealed under.
+    ///
+    /// [`ArcHeader::Legacy`]: arc_consensus_types::header::ArcHeader::Legacy
+    fn expected_header_version(&self) -> Option<ArcHeaderVersion>;
+}
+
+impl HeaderVersionProvider for ArcChainSpec {
+    // TODO: a hardfork should decide the layout, as it does for every other Arc behaviour. Read the
+    // fork flags at the block once one activates the versioned header, and drop
+    // `forced_header_version`.
+    fn expected_header_version(&self) -> Option<ArcHeaderVersion> {
+        self.forced_header_version
+    }
+}
+
+/// A stock chain spec has no Arc header knob, so every block is Legacy. The payload validator is
+/// generic over its chain spec, and unit tests instantiate it over this one.
+impl HeaderVersionProvider for ChainSpec {
+    fn expected_header_version(&self) -> Option<ArcHeaderVersion> {
+        None
+    }
+}
+
 /// Denylist proxy address on devnet. Deployed post-genesis, so it is absent from
 /// `assets/devnet/genesis.json`. Mirrors `denylistAddressByNetwork.devnet` in
 /// `scripts/genesis/addresses.ts`.
@@ -285,11 +323,30 @@ const DENYLIST_ADDRESS_MAINNET: Address = address!("0x36000000000000000000000000
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ArcChainSpec {
     pub inner: ChainSpec,
+    /// Genesis as an [`ArcHeader`], owned because [`EthChainSpec::genesis_header`] returns a
+    /// reference. Computed from `inner` in [`Self::new`], so replacing the genesis of the
+    /// public `inner` afterwards leaves this stale.
+    genesis_header: ArcHeader,
+    /// The header layout block producers stamp, or `None` for [`ArcHeader::Legacy`].
+    ///
+    /// `None` (Legacy) by default, and [`ArcHeaderVersion::V1`] on every network with the
+    /// `payload-v1` feature. Tests pick either layout through [`set_forced_header_version`].
+    ///
+    // TODO: a hardfork should decide the layout, as it does for every other Arc behaviour.
+    // Replace this with a fork flag once one activates the versioned header.
+    forced_header_version: Option<ArcHeaderVersion>,
 }
 
 impl ArcChainSpec {
     pub fn new(inner: ChainSpec) -> Self {
-        Self { inner }
+        // Genesis predates every Arc header field, so it is Legacy on every network. This is
+        // what keeps `genesis_header().hash_slow()` equal to `inner.genesis_hash()`.
+        let genesis_header = ArcHeader::Legacy(inner.genesis_header().clone());
+        Self {
+            inner,
+            genesis_header,
+            forced_header_version: cfg!(feature = "payload-v1").then_some(ArcHeaderVersion::V1),
+        }
     }
 
     /// Denylist contract address for this chain, or `None` if the chain has no Arc denylist.
@@ -312,6 +369,24 @@ impl ArcChainSpec {
         }
     }
 
+    /// Refuses a non-Legacy header layout on a chain not designated for development.
+    ///
+    /// No production chain schedules V1 yet, so a node stamping it there forks itself off the
+    /// network.
+    pub fn ensure_header_version_permitted(&self) -> Result<()> {
+        let Some(version) = self.expected_header_version() else {
+            return Ok(());
+        };
+        match self.chain().id() {
+            LOCALDEV_CHAIN_ID | DEVNET_CHAIN_ID => Ok(()),
+            chain_id => eyre::bail!(
+                "header version {version:?} (the payload-v1 build feature) is not permitted on \
+                 chain id {chain_id}; it is restricted to localdev ({LOCALDEV_CHAIN_ID}) and \
+                 devnet ({DEVNET_CHAIN_ID})"
+            ),
+        }
+    }
+
     /// Get the hardfork flags for a given (block height, timestamp).
     ///
     /// Returns feature flags indicating which Arc hardforks are active at the given
@@ -319,6 +394,47 @@ impl ArcChainSpec {
     /// network-specific and may use either block heights or timestamps.
     pub fn get_hardfork_flags(&self, height: u64, timestamp: u64) -> ArcHardforkFlags {
         ArcHardforkFlags::from_chain_hardforks(&self.inner.hardforks, height, timestamp)
+    }
+
+    /// Arc's base fee for the block following `parent`.
+    ///
+    /// Generic over the header so [`EthChainSpec::next_block_base_fee`] and
+    /// [`StockHeaderChainSpec`] share one implementation of the rule.
+    ///
+    /// From Zero4 on, the base fee the executor computed is carried in the parent's
+    /// `extra_data`. The fallback recomputes it from the parent's gas usage with
+    /// [`BaseFeeConfig`] defaults, having no `ProtocolConfig` to read.
+    pub fn next_base_fee(&self, parent: &impl AlloyBlockHeader) -> Option<u64> {
+        let child_number = parent.number().saturating_add(1);
+        let base_fee_config = self.base_fee_config(child_number);
+        if let Some(base_fee) = decode_base_fee_from_bytes(parent.extra_data()) {
+            return Some(base_fee);
+        }
+
+        let calc = base_fee_config.resolve_calc_params(None);
+        let raw = crate::gas_fee::arc_calc_next_block_base_fee(
+            parent.gas_used(),
+            parent.gas_limit(),
+            parent.base_fee_per_gas().unwrap_or_default(),
+            calc.k_rate,
+            calc.inverse_elasticity_multiplier,
+        );
+        Some(base_fee_config.clamp_absolute(raw))
+    }
+
+    /// Get the hardfork flags for a given execution block context.
+    pub fn get_hardfork_flags_from_block(&self, block: &impl Block) -> ArcHardforkFlags {
+        // The block context carries `number`/`timestamp` as U256, but Arc consensus pins both
+        // to u64 ranges, so these conversions can only fail on malformed inputs.
+        let number: u64 = block
+            .number()
+            .try_into()
+            .expect("Failed to convert block number to u64");
+        let timestamp: u64 = block
+            .timestamp()
+            .try_into()
+            .expect("Failed to convert block timestamp to u64");
+        self.get_hardfork_flags(number, timestamp)
     }
 }
 
@@ -415,30 +531,24 @@ pub fn localdev_with_hardforks(hardforks: &[(ArcHardfork, ForkCondition)]) -> Ar
     inner.hardforks = BASE_FORKS.clone();
 
     for &(hardfork, condition) in hardforks {
-        // Match to access the constant value for .boxed() — needed for the 'static lifetime.
-        match hardfork {
-            ArcHardfork::Zero3 => inner
-                .hardforks
-                .insert(ArcHardfork::Zero3.boxed(), condition),
-            ArcHardfork::Zero4 => inner
-                .hardforks
-                .insert(ArcHardfork::Zero4.boxed(), condition),
-            ArcHardfork::Zero5 => inner
-                .hardforks
-                .insert(ArcHardfork::Zero5.boxed(), condition),
-            ArcHardfork::Zero6 => inner
-                .hardforks
-                .insert(ArcHardfork::Zero6.boxed(), condition),
-            ArcHardfork::Zero7 => inner
-                .hardforks
-                .insert(ArcHardfork::Zero7.boxed(), condition),
-            ArcHardfork::Zero8 => inner
-                .hardforks
-                .insert(ArcHardfork::Zero8.boxed(), condition),
-        };
+        inner.hardforks.insert(hardfork, condition);
     }
 
     Arc::new(ArcChainSpec::new(inner))
+}
+
+/// Returns `spec` with its block producers stamping `version` on every header, or the default
+/// Legacy header when `None`.
+///
+/// For tests that need the layout the build's features do not pick.
+#[cfg(any(feature = "test-utils", test))]
+pub fn set_forced_header_version(
+    spec: &ArcChainSpec,
+    version: Option<ArcHeaderVersion>,
+) -> Arc<ArcChainSpec> {
+    let mut spec = spec.clone();
+    spec.forced_header_version = version;
+    Arc::new(spec)
 }
 
 /// Creates a localdev chain spec with an address pre-blocklisted in NativeCoinControl.
@@ -639,7 +749,7 @@ impl From<Genesis> for ArcChainSpec {
 }
 
 impl EthChainSpec for ArcChainSpec {
-    type Header = <EthPrimitives as NodePrimitives>::BlockHeader;
+    type Header = ArcHeader;
 
     fn chain(&self) -> Chain {
         self.inner.chain()
@@ -674,7 +784,7 @@ impl EthChainSpec for ArcChainSpec {
     }
 
     fn genesis_header(&self) -> &Self::Header {
-        self.inner.genesis_header()
+        &self.genesis_header
     }
 
     fn genesis(&self) -> &Genesis {
@@ -702,23 +812,124 @@ impl EthChainSpec for ArcChainSpec {
     }
 
     fn next_block_base_fee(&self, parent: &Self::Header, _target_timestamp: u64) -> Option<u64> {
-        let child_number = parent.number.saturating_add(1);
-        let base_fee_config = self.base_fee_config(child_number);
-        if let Some(base_fee) = decode_base_fee_from_bytes(&parent.extra_data) {
-            Some(base_fee)
-        } else {
-            // Fallback that should never be hit once Zero5 is activated: use field defaults
-            // from BaseFeeConfig since no ProtocolConfig data is available.
-            let calc = base_fee_config.resolve_calc_params(None);
-            let raw = crate::gas_fee::arc_calc_next_block_base_fee(
-                parent.gas_used,
-                parent.gas_limit,
-                parent.base_fee_per_gas.unwrap_or_default(),
-                calc.k_rate,
-                calc.inverse_elasticity_multiplier,
-            );
-            Some(base_fee_config.clamp_absolute(raw))
-        }
+        self.next_base_fee(parent)
+    }
+}
+
+/// An [`ArcChainSpec`] presented with the stock [`alloy_consensus::Header`] as its header type.
+///
+/// Several reth components, `EthEvmConfig` above all, are implemented only for chainspecs whose
+/// header is the stock header, while Arc's is an [`ArcHeader`]. Those components are handed this
+/// view and the Arc header type is reapplied at the `arc-evm` boundary. Every method delegates.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StockHeaderChainSpec(Arc<ArcChainSpec>);
+
+impl StockHeaderChainSpec {
+    pub fn new(spec: Arc<ArcChainSpec>) -> Self {
+        Self(spec)
+    }
+
+    /// The Arc chainspec this is a view of.
+    pub fn arc(&self) -> &Arc<ArcChainSpec> {
+        &self.0
+    }
+}
+
+impl EthChainSpec for StockHeaderChainSpec {
+    type Header = <EthPrimitives as NodePrimitives>::BlockHeader;
+
+    fn chain(&self) -> Chain {
+        self.0.chain()
+    }
+
+    fn chain_id(&self) -> u64 {
+        self.0.chain_id()
+    }
+
+    fn base_fee_params_at_timestamp(&self, timestamp: u64) -> BaseFeeParams {
+        self.0.base_fee_params_at_timestamp(timestamp)
+    }
+
+    fn blob_params_at_timestamp(&self, timestamp: u64) -> Option<BlobParams> {
+        self.0.blob_params_at_timestamp(timestamp)
+    }
+
+    fn deposit_contract(&self) -> Option<&DepositContract> {
+        self.0.deposit_contract()
+    }
+
+    fn genesis_hash(&self) -> B256 {
+        self.0.genesis_hash()
+    }
+
+    fn prune_delete_limit(&self) -> usize {
+        self.0.prune_delete_limit()
+    }
+
+    fn display_hardforks(&self) -> Box<dyn core::fmt::Display> {
+        self.0.display_hardforks()
+    }
+
+    fn genesis_header(&self) -> &Self::Header {
+        self.0.genesis_header().inner()
+    }
+
+    fn genesis(&self) -> &Genesis {
+        self.0.genesis()
+    }
+
+    fn bootnodes(&self) -> Option<Vec<NodeRecord>> {
+        self.0.bootnodes()
+    }
+
+    fn is_optimism(&self) -> bool {
+        self.0.is_optimism()
+    }
+
+    fn is_ethereum(&self) -> bool {
+        self.0.is_ethereum()
+    }
+
+    fn final_paris_total_difficulty(&self) -> Option<U256> {
+        self.0.final_paris_total_difficulty()
+    }
+
+    fn next_block_base_fee(&self, parent: &Self::Header, _target_timestamp: u64) -> Option<u64> {
+        self.0.next_base_fee(parent)
+    }
+}
+
+impl EthereumHardforks for StockHeaderChainSpec {
+    fn ethereum_fork_activation(&self, fork: EthereumHardfork) -> ForkCondition {
+        self.0.ethereum_fork_activation(fork)
+    }
+}
+
+impl Hardforks for StockHeaderChainSpec {
+    fn fork<H: Hardfork>(&self, fork: H) -> ForkCondition {
+        self.0.fork(fork)
+    }
+
+    fn forks_iter(&self) -> impl Iterator<Item = (&dyn Hardfork, ForkCondition)> {
+        self.0.forks_iter()
+    }
+
+    fn fork_id(&self, head: &Head) -> ForkId {
+        self.0.fork_id(head)
+    }
+
+    fn latest_fork_id(&self) -> ForkId {
+        self.0.latest_fork_id()
+    }
+
+    fn fork_filter(&self, head: Head) -> ForkFilter {
+        self.0.fork_filter(head)
+    }
+}
+
+impl EthExecutorSpec for StockHeaderChainSpec {
+    fn deposit_contract_address(&self) -> Option<Address> {
+        self.0.deposit_contract_address()
     }
 }
 
@@ -942,9 +1153,14 @@ mod denylist_address_tests {
 mod tests {
     use super::*;
 
+    use arc_shared::assertions::{assert_matches, assert_ok};
+
+    use alloy_primitives::Bytes;
+
     use crate::chain_ids::{
         DEVNET_CHAIN_ID, LOCALDEV_CHAIN_ID, MAINNET_CHAIN_ID, TESTNET_CHAIN_ID,
     };
+    use crate::gas_fee::encode_base_fee_to_bytes;
     use crate::hardforks::{
         ARC_OSAKA_HARDFORK_TIMESTAMP_ACTIVATION_DEVNET,
         ARC_OSAKA_HARDFORK_TIMESTAMP_ACTIVATION_TESTNET,
@@ -957,7 +1173,10 @@ mod tests {
         ARC_ZERO7_HARDFORK_TIMESTAMP_ACTIVATION_MAINNET,
         ARC_ZERO8_HARDFORK_TIMESTAMP_ACTIVATION_DEVNET,
         ARC_ZERO8_HARDFORK_TIMESTAMP_ACTIVATION_MAINNET,
-        ARC_ZERO8_HARDFORK_TIMESTAMP_ACTIVATION_TESTNET, BASE_FORKS,
+        ARC_ZERO8_HARDFORK_TIMESTAMP_ACTIVATION_TESTNET,
+        ARC_ZERO9_HARDFORK_TIMESTAMP_ACTIVATION_DEVNET,
+        ARC_ZERO9_HARDFORK_TIMESTAMP_ACTIVATION_MAINNET,
+        ARC_ZERO9_HARDFORK_TIMESTAMP_ACTIVATION_TESTNET, BASE_FORKS,
     };
 
     #[test]
@@ -1093,7 +1312,10 @@ mod tests {
             .expect("Failed to parse arc-localdev");
         assert_eq!(spec.chain().id(), LOCALDEV_CHAIN_ID);
         assert_arc_chainspec_evm_hardforks(&spec);
-        assert_eq!(spec.forks_iter().count(), 24);
+        // Base forks, Osaka, and every Arc hardfork; a few dozen forks cannot overflow usize.
+        #[allow(clippy::arithmetic_side_effects)]
+        let expected_len = BASE_FORKS.len() + 1 + ArcHardfork::VARIANTS.len();
+        assert_eq!(spec.forks_iter().count(), expected_len);
         assert!(spec.is_osaka_active_at_timestamp(0));
 
         // verify zero3 hardfork block
@@ -1127,6 +1349,11 @@ mod tests {
             spec.is_fork_active_at_timestamp(ArcHardfork::Zero8, 0),
             "Zero8 should be active at timestamp 0 in hardfork.rs, and load by chainspec"
         );
+        // Zero9 activates by timestamp (Arc convention from Zero7 onward).
+        assert!(
+            spec.is_fork_active_at_timestamp(ArcHardfork::Zero9, 0),
+            "Zero9 should be active at timestamp 0 in hardfork.rs, and load by chainspec"
+        );
         let flags = spec.get_hardfork_flags(0, 0);
         assert!(flags.is_active(ArcHardfork::Zero3));
         assert!(flags.is_active(ArcHardfork::Zero4));
@@ -1134,6 +1361,7 @@ mod tests {
         assert!(flags.is_active(ArcHardfork::Zero6));
         assert!(flags.is_active(ArcHardfork::Zero7));
         assert!(flags.is_active(ArcHardfork::Zero8));
+        assert!(flags.is_active(ArcHardfork::Zero9));
     }
 
     #[test]
@@ -1142,7 +1370,10 @@ mod tests {
         assert_eq!(spec.chain().id(), LOCALDEV_CHAIN_ID);
         assert_arc_chainspec_evm_hardforks(&spec);
         assert!(spec.is_osaka_active_at_timestamp(0));
-        assert_eq!(spec.forks_iter().count(), 24);
+        // Base forks, Osaka, and every Arc hardfork; a few dozen forks cannot overflow usize.
+        #[allow(clippy::arithmetic_side_effects)]
+        let expected_len = BASE_FORKS.len() + 1 + ArcHardfork::VARIANTS.len();
+        assert_eq!(spec.forks_iter().count(), expected_len);
 
         // verify zero3 hardfork block
         assert!(!spec.is_fork_active_at_timestamp(ArcHardfork::Zero3, 1762732800));
@@ -1162,6 +1393,9 @@ mod tests {
         // Zero8 activates by timestamp (Arc convention from Zero7 onward).
         assert!(spec.is_fork_active_at_timestamp(ArcHardfork::Zero8, 0));
         assert!(!spec.is_fork_active_at_block(ArcHardfork::Zero8, 0));
+        // Zero9 activates by timestamp (Arc convention from Zero7 onward).
+        assert!(spec.is_fork_active_at_timestamp(ArcHardfork::Zero9, 0));
+        assert!(!spec.is_fork_active_at_block(ArcHardfork::Zero9, 0));
         let flags = spec.get_hardfork_flags(0, 0);
         assert!(flags.is_active(ArcHardfork::Zero3));
         assert!(flags.is_active(ArcHardfork::Zero4));
@@ -1169,6 +1403,7 @@ mod tests {
         assert!(flags.is_active(ArcHardfork::Zero6));
         assert!(flags.is_active(ArcHardfork::Zero7));
         assert!(flags.is_active(ArcHardfork::Zero8));
+        assert!(flags.is_active(ArcHardfork::Zero9));
         assert_eq!(
             spec.display_hardforks().to_string(),
             r#"Pre-merge hard forks (block based):
@@ -1197,7 +1432,8 @@ Post-merge hard forks (timestamp based):
 - Prague                           @0          blob: (target: 6, max: 9, fraction: 5007716)
 - Osaka                            @0          blob: (target: 6, max: 9, fraction: 5007716)
 - Zero7                            @0          blob: (target: 6, max: 9, fraction: 5007716)
-- Zero8                            @0          blob: (target: 6, max: 9, fraction: 5007716)"#
+- Zero8                            @0          blob: (target: 6, max: 9, fraction: 5007716)
+- Zero9                            @0          blob: (target: 6, max: 9, fraction: 5007716)"#
         );
     }
 
@@ -1217,7 +1453,7 @@ Post-merge hard forks (timestamp based):
 
         assert_arc_chainspec_evm_hardforks(&spec);
         assert!(spec.is_osaka_active_at_timestamp(0));
-        assert_eq!(spec.forks_iter().count(), 24);
+        assert_eq!(spec.forks_iter().count(), 25);
 
         // Mainnet launches at Zero6: Zero3..Zero6 active at block 0; Zero7/Zero8 activate
         // later by timestamp.
@@ -1228,6 +1464,7 @@ Post-merge hard forks (timestamp based):
         assert!(flags.is_active(ArcHardfork::Zero6));
         assert!(!flags.is_active(ArcHardfork::Zero7));
         assert!(!flags.is_active(ArcHardfork::Zero8));
+        assert!(!flags.is_active(ArcHardfork::Zero9));
 
         let flags_before_zero7 =
             spec.get_hardfork_flags(0, ARC_ZERO7_HARDFORK_TIMESTAMP_ACTIVATION_MAINNET - 1);
@@ -1251,6 +1488,18 @@ Post-merge hard forks (timestamp based):
         assert_eq!(
             spec.fork(ArcHardfork::Zero8),
             ForkCondition::Timestamp(ARC_ZERO8_HARDFORK_TIMESTAMP_ACTIVATION_MAINNET)
+        );
+
+        let flags_before_zero9 =
+            spec.get_hardfork_flags(0, ARC_ZERO9_HARDFORK_TIMESTAMP_ACTIVATION_MAINNET - 1);
+        assert!(!flags_before_zero9.is_active(ArcHardfork::Zero9));
+
+        let flags_at_zero9 =
+            spec.get_hardfork_flags(0, ARC_ZERO9_HARDFORK_TIMESTAMP_ACTIVATION_MAINNET);
+        assert!(flags_at_zero9.is_active(ArcHardfork::Zero9));
+        assert_eq!(
+            spec.fork(ArcHardfork::Zero9),
+            ForkCondition::Timestamp(ARC_ZERO9_HARDFORK_TIMESTAMP_ACTIVATION_MAINNET)
         );
 
         assert_eq!(
@@ -1281,7 +1530,8 @@ Post-merge hard forks (timestamp based):
 - Prague                           @0          blob: (target: 6, max: 9, fraction: 5007716)
 - Osaka                            @0          blob: (target: 6, max: 9, fraction: 5007716)
 - Zero7                            @1789052400          blob: (target: 6, max: 9, fraction: 5007716)
-- Zero8                            @1789052400          blob: (target: 6, max: 9, fraction: 5007716)"#
+- Zero8                            @1789052400          blob: (target: 6, max: 9, fraction: 5007716)
+- Zero9                            @1797346800          blob: (target: 6, max: 9, fraction: 5007716)"#
         );
     }
 
@@ -1324,6 +1574,17 @@ Post-merge hard forks (timestamp based):
 
     /// Expected activations are pinned here.
     #[test]
+    fn test_amsterdam_never_activates_on_bundled_chainspecs() {
+        for spec in [&*LOCAL_DEV, &*DEVNET, &*TESTNET, &*MAINNET] {
+            assert!(
+                !spec.is_amsterdam_active_at_timestamp(u64::MAX),
+                "Amsterdam is scheduled on chain {}",
+                spec.chain_id()
+            );
+        }
+    }
+
+    #[test]
     fn test_mainnet_chainspec_paths_agree() {
         use alloy_genesis::Genesis;
 
@@ -1349,6 +1610,7 @@ Post-merge hard forks (timestamp based):
             (ArcHardfork::Zero6, true),
             (ArcHardfork::Zero7, false), // deferred — not active at launch
             (ArcHardfork::Zero8, false), // deferred — not active at launch
+            (ArcHardfork::Zero9, false), // deferred — not active at launch
         ];
         let paths: [(&str, &ArcChainSpec); 3] = [
             ("parser", &from_parser),
@@ -1382,7 +1644,7 @@ Post-merge hard forks (timestamp based):
             "0x41c417868fee948f58602b01a84ce0ddb5ffe2184f7e9ab43b9c8d7e5eb47067",
             "the genesis hash of assets/devnet/genesis.json changed unexpectedly"
         );
-        assert_eq!(spec.forks_iter().count(), 24);
+        assert_eq!(spec.forks_iter().count(), 25);
         assert_arc_chainspec_evm_hardforks(&spec);
         assert!(!spec.is_osaka_active_at_timestamp(0));
         assert!(spec.is_osaka_active_at_timestamp(ARC_OSAKA_HARDFORK_TIMESTAMP_ACTIVATION_DEVNET));
@@ -1443,6 +1705,19 @@ Post-merge hard forks (timestamp based):
             ARC_ZERO8_HARDFORK_TIMESTAMP_ACTIVATION_DEVNET,
         );
         assert!(flags_at_zero8.is_active(ArcHardfork::Zero8));
+        assert!(!flags_at_zero8.is_active(ArcHardfork::Zero9));
+
+        let flags_before_zero9 = spec.get_hardfork_flags(
+            ARC_ZERO6_HARDFORK_BLOCK_ACTIVATION_DEVNET,
+            ARC_ZERO9_HARDFORK_TIMESTAMP_ACTIVATION_DEVNET - 1,
+        );
+        assert!(!flags_before_zero9.is_active(ArcHardfork::Zero9));
+
+        let flags_at_zero9 = spec.get_hardfork_flags(
+            ARC_ZERO6_HARDFORK_BLOCK_ACTIVATION_DEVNET,
+            ARC_ZERO9_HARDFORK_TIMESTAMP_ACTIVATION_DEVNET,
+        );
+        assert!(flags_at_zero9.is_active(ArcHardfork::Zero9));
 
         assert_eq!(
             spec.display_hardforks().to_string(),
@@ -1472,7 +1747,8 @@ Post-merge hard forks (timestamp based):
 - Prague                           @0          blob: (target: 6, max: 9, fraction: 5007716)
 - Osaka                            @1775483400          blob: (target: 6, max: 9, fraction: 5007716)
 - Zero7                            @1780495200          blob: (target: 6, max: 9, fraction: 5007716)
-- Zero8                            @1787756400          blob: (target: 6, max: 9, fraction: 5007716)"#
+- Zero8                            @1787756400          blob: (target: 6, max: 9, fraction: 5007716)
+- Zero9                            @1795618800          blob: (target: 6, max: 9, fraction: 5007716)"#
         );
         assert_eq!(
             spec.fork(ArcHardfork::Zero3),
@@ -1494,6 +1770,10 @@ Post-merge hard forks (timestamp based):
             spec.fork(ArcHardfork::Zero8),
             ForkCondition::Timestamp(ARC_ZERO8_HARDFORK_TIMESTAMP_ACTIVATION_DEVNET)
         );
+        assert_eq!(
+            spec.fork(ArcHardfork::Zero9),
+            ForkCondition::Timestamp(ARC_ZERO9_HARDFORK_TIMESTAMP_ACTIVATION_DEVNET)
+        );
     }
 
     #[test]
@@ -1510,7 +1790,7 @@ Post-merge hard forks (timestamp based):
         assert_arc_chainspec_evm_hardforks(&spec);
         assert!(!spec.is_osaka_active_at_timestamp(0));
         assert!(spec.is_osaka_active_at_timestamp(ARC_OSAKA_HARDFORK_TIMESTAMP_ACTIVATION_TESTNET));
-        assert_eq!(spec.forks_iter().count(), 24);
+        assert_eq!(spec.forks_iter().count(), 25);
 
         // Zero3
         let flags_before_zero3 =
@@ -1596,6 +1876,23 @@ Post-merge hard forks (timestamp based):
             ForkCondition::Timestamp(ARC_ZERO8_HARDFORK_TIMESTAMP_ACTIVATION_TESTNET)
         );
 
+        // Zero9 — activates by timestamp on testnet.
+        let flags_before_zero9 = spec.get_hardfork_flags(
+            post_zero4_block,
+            ARC_ZERO9_HARDFORK_TIMESTAMP_ACTIVATION_TESTNET - 1,
+        );
+        assert!(!flags_before_zero9.is_active(ArcHardfork::Zero9));
+
+        let flags_at_zero9 = spec.get_hardfork_flags(
+            post_zero4_block,
+            ARC_ZERO9_HARDFORK_TIMESTAMP_ACTIVATION_TESTNET,
+        );
+        assert!(flags_at_zero9.is_active(ArcHardfork::Zero9));
+        assert_eq!(
+            spec.fork(ArcHardfork::Zero9),
+            ForkCondition::Timestamp(ARC_ZERO9_HARDFORK_TIMESTAMP_ACTIVATION_TESTNET)
+        );
+
         assert_eq!(
             spec.fork(EthereumHardfork::Osaka),
             ForkCondition::Timestamp(ARC_OSAKA_HARDFORK_TIMESTAMP_ACTIVATION_TESTNET)
@@ -1629,8 +1926,178 @@ Post-merge hard forks (timestamp based):
 - Zero5                            @1779894517          blob: (target: 6, max: 9, fraction: 5007716)
 - Zero6                            @1779894517          blob: (target: 6, max: 9, fraction: 5007716)
 - Zero7                            @1781791200          blob: (target: 6, max: 9, fraction: 5007716)
-- Zero8                            @1788447600          blob: (target: 6, max: 9, fraction: 5007716)"#
+- Zero8                            @1788447600          blob: (target: 6, max: 9, fraction: 5007716)
+- Zero9                            @1796655600          blob: (target: 6, max: 9, fraction: 5007716)"#
         );
+    }
+
+    /// On every network the genesis header is Legacy and hashes to the hash reth computes for the
+    /// stock header it wraps. A regression here shifts every block hash on that chain.
+    #[test]
+    fn genesis_header_is_legacy_and_hashes_to_the_genesis_hash() {
+        for chain in ARC_SUPPORTED {
+            let spec = assert_ok!(ArcChainSpecParser::parse(chain));
+            let header = spec.genesis_header();
+
+            assert_matches!(
+                header,
+                ArcHeader::Legacy(_),
+                "{chain} genesis is not Legacy"
+            );
+            assert_eq!(
+                header.inner(),
+                spec.inner.genesis_header(),
+                "{chain} genesis header diverged from reth's"
+            );
+            assert_eq!(
+                header.hash_slow(),
+                spec.genesis_hash(),
+                "{chain} genesis hash moved"
+            );
+        }
+    }
+
+    /// With `payload-v1`, every network stamps the V1 header.
+    #[cfg(feature = "payload-v1")]
+    #[test]
+    fn every_network_forces_v1() {
+        for chain in ARC_SUPPORTED {
+            let spec = assert_ok!(ArcChainSpecParser::parse(chain));
+            assert_eq!(
+                spec.expected_header_version(),
+                Some(ArcHeaderVersion::V1),
+                "{chain} does not force V1"
+            );
+        }
+    }
+
+    /// Without `payload-v1`, every network stamps the Legacy header.
+    #[cfg(not(feature = "payload-v1"))]
+    #[test]
+    fn every_network_stays_legacy() {
+        for chain in ARC_SUPPORTED {
+            let spec = assert_ok!(ArcChainSpecParser::parse(chain));
+            assert_eq!(
+                spec.expected_header_version(),
+                None,
+                "{chain} is not Legacy"
+            );
+        }
+    }
+
+    #[test]
+    fn v1_is_refused_on_production_chains() {
+        for (spec, chain_id) in [(&*MAINNET, MAINNET_CHAIN_ID), (&*TESTNET, TESTNET_CHAIN_ID)] {
+            let spec = set_forced_header_version(spec, Some(ArcHeaderVersion::V1));
+            let msg = spec
+                .ensure_header_version_permitted()
+                .expect_err("V1 must be refused on a production chain")
+                .to_string();
+            assert!(msg.contains("not permitted"), "unexpected error: {msg}");
+            assert!(
+                msg.contains(&chain_id.to_string()),
+                "error must name the refused chain: {msg}"
+            );
+        }
+    }
+
+    #[test]
+    fn v1_is_permitted_on_development_chains() {
+        for spec in [&*LOCAL_DEV, &*DEVNET] {
+            let spec = set_forced_header_version(spec, Some(ArcHeaderVersion::V1));
+            assert_ok!(spec.ensure_header_version_permitted());
+        }
+    }
+
+    #[test]
+    fn legacy_is_permitted_on_every_chain() {
+        for spec in [&*LOCAL_DEV, &*DEVNET, &*TESTNET, &*MAINNET] {
+            let spec = set_forced_header_version(spec, None);
+            assert_ok!(spec.ensure_header_version_permitted());
+        }
+    }
+
+    #[cfg(feature = "payload-v1")]
+    #[test]
+    fn payload_v1_build_refuses_production_chains() {
+        for spec in [&*MAINNET, &*TESTNET] {
+            assert!(spec.ensure_header_version_permitted().is_err());
+        }
+    }
+
+    #[test]
+    fn set_forced_header_version_sets_the_knob_on_an_existing_spec() {
+        let base = set_forced_header_version(&LOCAL_DEV, Some(ArcHeaderVersion::V1));
+        assert_eq!(base.expected_header_version(), Some(ArcHeaderVersion::V1));
+
+        // `None` clears the knob rather than leaving whatever the spec already carried.
+        let cleared = set_forced_header_version(&base, None);
+        assert_eq!(cleared.expected_header_version(), None);
+        assert_eq!(base.expected_header_version(), Some(ArcHeaderVersion::V1));
+
+        let forced = set_forced_header_version(&cleared, Some(ArcHeaderVersion::V1));
+        assert_eq!(forced.expected_header_version(), Some(ArcHeaderVersion::V1));
+        // Genesis is stamped by the genesis file, not by the producer, so it stays Legacy.
+        assert_eq!(forced.genesis_hash(), base.genesis_hash());
+        assert_matches!(forced.genesis_header(), ArcHeader::Legacy(_));
+    }
+
+    #[test]
+    fn stock_header_view_agrees_with_the_arc_chainspec() {
+        const TIMESTAMP: u64 = 1_800_000_000;
+        type StockHeader = <StockHeaderChainSpec as EthChainSpec>::Header;
+
+        let arc = LOCAL_DEV.clone();
+        let stock = StockHeaderChainSpec::new(arc.clone());
+
+        assert_eq!(stock.chain(), arc.chain());
+        assert_eq!(stock.chain_id(), arc.chain_id());
+        assert_eq!(
+            stock.base_fee_params_at_timestamp(TIMESTAMP),
+            arc.base_fee_params_at_timestamp(TIMESTAMP)
+        );
+        assert_eq!(
+            stock.blob_params_at_timestamp(TIMESTAMP),
+            arc.blob_params_at_timestamp(TIMESTAMP)
+        );
+        assert_eq!(stock.deposit_contract(), arc.deposit_contract());
+        assert_eq!(
+            stock.deposit_contract_address(),
+            arc.deposit_contract_address()
+        );
+        assert_eq!(stock.genesis_hash(), arc.genesis_hash());
+        assert_eq!(stock.prune_delete_limit(), arc.prune_delete_limit());
+        assert_eq!(
+            stock.display_hardforks().to_string(),
+            arc.display_hardforks().to_string()
+        );
+        assert_eq!(stock.genesis_header(), arc.genesis_header().inner());
+        assert_eq!(stock.genesis(), arc.genesis());
+        assert_eq!(stock.bootnodes(), arc.bootnodes());
+        assert_eq!(stock.is_optimism(), arc.is_optimism());
+        assert_eq!(stock.is_ethereum(), arc.is_ethereum());
+        assert_eq!(
+            stock.final_paris_total_difficulty(),
+            arc.final_paris_total_difficulty()
+        );
+        assert_eq!(stock.latest_fork_id(), arc.latest_fork_id());
+
+        // Both branches of `next_base_fee`: the fee encoded by the parent, then the fallback.
+        for extra_data in [encode_base_fee_to_bytes(77_999_931), Bytes::new()] {
+            let parent = StockHeader {
+                number: 100,
+                gas_used: 15_000_000,
+                gas_limit: 30_000_000,
+                base_fee_per_gas: Some(1_000_000_000),
+                extra_data,
+                ..Default::default()
+            };
+
+            assert_eq!(
+                stock.next_block_base_fee(&parent, TIMESTAMP),
+                arc.next_block_base_fee(&ArcHeader::Legacy(parent.clone()), TIMESTAMP)
+            );
+        }
     }
 
     #[test]

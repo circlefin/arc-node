@@ -37,10 +37,10 @@ pub(crate) fn print_nodes_info(nodes: &NodesMetadata) {
 
     #[rustfmt::skip]
     println!(
-        "  {:<max_name_len$} | CL {:>10} {:>8} {:>7} | EL {:>5} {:>5} {:>8} {:>8} | {:>9} {:>6} {:>6}",
+        "  {:<max_name_len$} | CL {:>10} {:>8} {:>7} | EL {:>5} {:>5} {:>8} | {:>9} {:>6} {:>6}",
         "",
         "Consensus", "RPC", "Metrics",
-        "HTTP", "WS", "AuthRPC", "Metrics",
+        "HTTP", "WS", "Metrics",
         "consensus", "follow", "endpoints"
     );
     for node in nodes {
@@ -50,11 +50,8 @@ pub(crate) fn print_nodes_info(nodes: &NodesMetadata) {
             node.consensus.consensus_port, node.consensus.rpc_port, node.consensus.metrics_port
         );
         print!(
-            "    {:>5} {:>5} {:>8} {:>8} |",
-            node.execution.http_port,
-            node.execution.ws_port,
-            node.execution.authrpc_port,
-            node.execution.metrics_port
+            "    {:>5} {:>5} {:>8} |",
+            node.execution.http_port, node.execution.ws_port, node.execution.metrics_port
         );
         println!(
             " {:>9} {:>6} {:>6}",
@@ -242,32 +239,6 @@ pub(crate) async fn loop_print_latest_heights(
     Ok(())
 }
 
-pub(crate) async fn loop_print_mempool(node_urls: &[(String, Url)]) -> Result<()> {
-    for (name, _) in node_urls.iter() {
-        print!("{name:>11} | ");
-    }
-    println!();
-
-    loop {
-        for (_, mempool_result) in rpc::fetch_mempool_status(node_urls).await {
-            if mempool_result.0 <= 0 {
-                print!("{:>5}", mempool_result.0);
-            } else {
-                print!("{}", blue(&mempool_result.0.to_string(), 5));
-            }
-            print!(",");
-            if mempool_result.1 <= 0 {
-                print!("{:>5}", mempool_result.1);
-            } else {
-                print!("{}", red(&mempool_result.1.to_string(), 5));
-            }
-            print!(" | ");
-        }
-        println!();
-        tokio::time::sleep(Duration::from_secs(1)).await;
-    }
-}
-
 /// Fetch and print detailed peer information for all nodes
 pub(crate) async fn print_peers_info(nodes: &NodesMetadata, all: bool) -> Result<()> {
     let node_urls = nodes.all_execution_urls();
@@ -353,11 +324,11 @@ fn format_result_cell(result: Result<String, Report>, width: usize, right_align:
     }
 }
 
-fn red(s: &str, width: usize) -> String {
+pub(crate) fn red(s: &str, width: usize) -> String {
     format!("\x1b[31m{s:>width$}\x1b[0m")
 }
 
-fn blue(s: &str, width: usize) -> String {
+pub(crate) fn blue(s: &str, width: usize) -> String {
     format!("\x1b[34m{s:>width$}\x1b[0m")
 }
 

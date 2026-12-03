@@ -8,8 +8,8 @@ Key points that hold for every method below:
 - Only raw transaction submission is forwarded, `eth_sendRawTransaction` and
   `eth_sendRawTransactionSync`. Every other method is served from the follow
   node's local state.
-- Each accepted transaction is retained in the local pool, so local RPC reads
-  see it before it is mined and the block is imported.
+- The follow node also submits accepted transactions to its local pool on a
+  best-effort basis so local RPC reads can see them while they are pending.
 - A single upstream is a single point of failure: submission breaks whenever
   that endpoint is down.
 
@@ -105,18 +105,23 @@ Behavior:
   upstream, sticky to the last good one.
 - Advances to the next upstream, wrapping past the end of the list, on a
   transport failure (connection refused, DNS or TLS error, timeout) or an HTTP
-  5xx or 429 response. One full pass is attempted before giving up.
+  status that describes the upstream rather than the transaction: 401, 403, 404,
+  405, 407, 408, 429, or any 5xx. One full pass is attempted before giving up.
 - Returns a JSON-RPC error from a reachable upstream verbatim, without failover.
   A rejected transaction is a decision, not an outage.
-- Retains each accepted transaction in the local pool so local RPC reads see it
-  before it is mined.
-- Returns a relay error when every upstream fails a full pass, and does not add
+- Ends the pass with error `-32011` on any other HTTP status, since another
+  upstream would reach the same verdict. The sticky cursor stays on the last
+  upstream that delivered.
+- Also submits accepted transactions to the local pool on a best-effort basis.
+  Local RPC reads can then see transactions that are still pending.
+- Returns error `-32010` when every upstream fails a full pass, and does not add
   the transaction locally.
 
 Conflicts with `--rpc.forwarder`; set one or the other, not both.
 
 Metrics:
 
-- `arc_tx_relay_failovers_total` increments on each advance to the next upstream.
-- `arc_tx_relay_exhausted_total` increments when a full pass finds no reachable
-  upstream.
+- `reth_arc_tx_relay_failovers_total` counts upstream attempts that fail and
+  trigger failover, including the last upstream in a pass.
+- `reth_arc_tx_relay_exhausted_total` increments when no upstream answers in a
+  full pass.

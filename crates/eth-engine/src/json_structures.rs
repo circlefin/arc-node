@@ -15,6 +15,7 @@
 // limitations under the License.
 
 use alloy_primitives::BlockTimestamp;
+use arc_consensus_types::payload::ArcPayload;
 use arc_consensus_types::{BlockHash, BlockNumber};
 use serde::{Deserialize, Serialize};
 
@@ -29,4 +30,14 @@ pub struct ExecutionBlock {
     pub parent_hash: BlockHash,
     #[serde(with = "serde_utils::u64_hex_be")]
     pub timestamp: BlockTimestamp,
+}
+
+/// The part of an `engine_getPayloadV4`/`V5` response the consensus layer consumes.
+///
+/// One shape covers both versions: the remaining envelope fields (block value, blobs bundle,
+/// execution requests, builder override) are never read, and unknown keys are ignored.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GetPayloadResponse {
+    pub execution_payload: ArcPayload,
 }

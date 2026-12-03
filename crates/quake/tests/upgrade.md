@@ -23,7 +23,11 @@ image_el="${IMAGE_REGISTRY_URL}/arc-execution:latest"
 image_cl_upgrade="arc_consensus:latest"
 image_el_upgrade="arc_execution:latest"
 
+# validator1 overrides its upgrade images per-node (here, the base images);
+# validator2 and validator3 use the global image_cl_upgrade/image_el_upgrade.
 [nodes.validator1]
+image_cl_upgrade = "${IMAGE_REGISTRY_URL}/arc-consensus:latest"
+image_el_upgrade = "${IMAGE_REGISTRY_URL}/arc-execution:latest"
 [nodes.validator2]
 [nodes.validator3]
 EOF
@@ -100,6 +104,14 @@ validator1_cl_u
 validator1_el_u
 ```
 
+#### Verify validator1's upgraded containers use its per-node override images
+```sh {strip}
+$ docker inspect --format '{{.Config.Image}}' validator1_cl_u
+...arc-consensus:latest
+$ docker inspect --format '{{.Config.Image}}' validator1_el_u
+...arc-execution:latest
+```
+
 <details>
 <summary>Verify the testnet continues producing blocks</summary>
 
@@ -128,6 +140,12 @@ validator3_cl_u
 validator3_el_u
 ```
 
+#### Verify validator2 uses the global upgrade image, not validator1's override
+```sh
+$ docker inspect --format '{{.Config.Image}}' validator2_cl_u
+arc_consensus:latest
+```
+
 <details>
 <summary>Verify the testnet continues producing blocks</summary>
 
@@ -146,9 +164,9 @@ $ ./target/debug/quake wait sync
 
 ```sh {timeout=60}
 $ ./target/debug/quake -v clean --all
-...✅ Testnet is down...
-...✅ Testnet data removed...
-...✅ Monitoring data removed...
+...Testnet is down...
+...Monitoring data removed...
+...Testnet data removed...
 ...✅ Testnet cleaned
 ```
 </details>

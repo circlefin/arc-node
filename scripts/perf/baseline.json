@@ -1,0 +1,36 @@
+{
+  "_comment": [
+    "Pinned thresholds for the nightly saturation sweep. A rolling window that",
+    "only absorbs its own output cannot hold a bar: fed a bimodal signal it",
+    "converges on the fast mode and then freezes, because a failing night is",
+    "excluded from the window it would have relaxed. These are constants, so",
+    "accepting a change in performance is a reviewable diff instead of drift.",
+    "",
+    "Latency thresholds are steady-regime median +15%, raised to clear the worst",
+    "3-sample rolling median observed over 2026-08-02..2026-09-02. Throughput is",
+    "gated only at 1500 tx/s, the one stage where the network cannot sustain the",
+    "offered rate and actual_tps is therefore free to move.",
+    "",
+    "The 1500 floor sits ~14% below the 2026-08-19..09-02 median of 1163 tps.",
+    "Before 2026-08-19 that median was 1308 tps; the gap is an unresolved",
+    "throughput regression, tracked separately, not an accepted target.",
+    "ponytail: one 4-minute phase per night has sd 133 tps, so no floor tighter",
+    "than this is stable. Tighten it by taking more samples of the top stage,",
+    "not by narrowing the band.",
+    "",
+    "The 1000 tx/s latency limits are re-pinned by the same rule over",
+    "2026-09-02..09-28. Steady nights there split into two disjoint modes by",
+    "block build time: 70-79 ms with p95 ~920 ms, and 91-116 ms with p95",
+    "1110-1483 ms. One commit landed in both, so the mode is environmental, not",
+    "code. The slow mode held 1 of 5 steady nights in 08-02..09-02 and 7 of 9",
+    "since; the old limits sat between the modes and failed every slow night.",
+    "These limits accept the slow mode until its cause is known."
+  ],
+  "stages": {
+    "250": { "latency_p50_ms": 620, "latency_p95_ms": 950 },
+    "500": { "latency_p50_ms": 670, "latency_p95_ms": 1000 },
+    "750": { "latency_p50_ms": 720, "latency_p95_ms": 1150 },
+    "1000": { "latency_p50_ms": 860, "latency_p95_ms": 1400 },
+    "1500": { "actual_tps": 1000 }
+  }
+}

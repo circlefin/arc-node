@@ -30,8 +30,10 @@ alloy-rpc-types-engine.workspace = true
 alloy-sol-types.workspace = true
 
 # arc
+arc-consensus-types.workspace = true
 arc-execution-config.workspace = true
 arc-precompiles.workspace = true
+arc-primitives.workspace = true
 
 # reth
 reth-chainspec.workspace = true
@@ -40,6 +42,8 @@ reth-ethereum-primitives.workspace = true
 reth-evm.workspace = true
 reth-node-api.workspace = true
 reth-primitives-traits.workspace = true
+reth-revm.workspace = true
+reth-storage-errors.workspace = true
 
 # revm
 revm.workspace = true
@@ -55,8 +59,10 @@ tracing.workspace = true
 [dev-dependencies]
 alloy-genesis.workspace = true
 alloy-rpc-types-trace.workspace = true
+arc-consensus-types = { workspace = true, features = ["test-utils"] }
 arc-execution-config = { workspace = true, features = ["test-utils"] }
 arc-precompiles.workspace = true
+arc-shared = { workspace = true, features = ["test-utils"] }
 revm-inspectors.workspace = true
 rstest.workspace = true
 

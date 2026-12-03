@@ -18,12 +18,13 @@ use async_trait::async_trait;
 use bytes::Bytes;
 
 pub use arc_consensus_types::signing::{
-    PublicKey, Signature, Signer, SigningError, SigningProvider, VerificationResult, Verifier,
+    PublicKey, Signature, Signer, SigningError, SigningMetadata, SigningProvider,
+    VerificationResult, Verifier,
 };
 pub use arc_consensus_types::signing::{SignedExtension, SignedProposal, SignedVote};
 
-use arc_consensus_types::{ArcContext, Proposal, Vote};
-use malachitebft_core_types::{ValidatorProof, VoteExtensionScope};
+use arc_consensus_types::{ArcContext, Height, Proposal, Vote};
+use malachitebft_core_types::{Round, ValidatorProof, VoteExtensionScope};
 
 #[cfg(not(any(feature = "local", feature = "remote")))]
 compile_error!("At least one signing provider feature must be enabled");
@@ -44,6 +45,9 @@ pub mod remote;
 /// This enum abstracts over different signing backends, allowing the consensus
 /// layer to work with local keys, remote signers, or HSMs without code changes.
 ///
+/// Telemetry uses [`Self::sign_bytes_best_effort`] (no remote retries); consensus
+/// paths use the normal signing APIs.
+///
 /// # Variants
 ///
 /// - `Local`: Signs using an in-memory Ed25519 private key. Suitable for testing
@@ -59,9 +63,29 @@ pub enum ArcSigningProvider {
     Remote(remote::RemoteSigningProvider),
 }
 
+impl ArcSigningProvider {
+    /// Best-effort byte signing for telemetry: no remote retries.
+    ///
+    /// Tags the request as [`SigningMetadata::Telemetry`], which the contract puts
+    /// outside the watermark, so the caller does not have to know the wire shape.
+    pub async fn sign_bytes_best_effort(&self, bytes: &[u8]) -> Result<Signature, SigningError> {
+        match self {
+            #[cfg(feature = "local")]
+            Self::Local(provider) => Ok(provider.sign(bytes)),
+
+            #[cfg(feature = "remote")]
+            Self::Remote(provider) => {
+                provider
+                    .sign_bytes_once(bytes, SigningMetadata::Telemetry)
+                    .await
+            }
+        }
+    }
+}
+
 #[async_trait]
 impl Signer<ArcContext> for ArcSigningProvider {
-    async fn sign_vote(&self, vote: Vote) -> Result<SignedVote<ArcContext>, SigningError> {
+    async fn sign_vote(&self, vote: Vote) -> Result<Option<SignedVote<ArcContext>>, SigningError> {
         match self {
             #[cfg(feature = "local")]
             Self::Local(provider) => provider.sign_vote(vote).await,
@@ -74,7 +98,7 @@ impl Signer<ArcContext> for ArcSigningProvider {
     async fn sign_proposal(
         &self,
         proposal: Proposal,
-    ) -> Result<SignedProposal<ArcContext>, SigningError> {
+    ) -> Result<Option<SignedProposal<ArcContext>>, SigningError> {
         match self {
             #[cfg(feature = "local")]
             Self::Local(provider) => provider.sign_proposal(proposal).await,
@@ -181,13 +205,18 @@ impl Verifier<ArcContext> for ArcSigningProvider {
 
 #[async_trait]
 impl SigningProvider<ArcContext> for ArcSigningProvider {
-    async fn sign_bytes(&self, bytes: &[u8]) -> Result<Signature, SigningError> {
+    async fn sign_proposal_parts(
+        &self,
+        hash: &[u8],
+        height: Height,
+        round: Round,
+    ) -> Result<Option<Signature>, SigningError> {
         match self {
             #[cfg(feature = "local")]
-            Self::Local(provider) => provider.sign_bytes(bytes).await,
+            Self::Local(provider) => provider.sign_proposal_parts(hash, height, round).await,
 
             #[cfg(feature = "remote")]
-            Self::Remote(provider) => provider.sign_bytes(bytes).await,
+            Self::Remote(provider) => provider.sign_proposal_parts(hash, height, round).await,
         }
     }
 

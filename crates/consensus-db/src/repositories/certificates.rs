@@ -27,6 +27,9 @@ pub trait CertificatesRepository {
 
     /// Get the commit certificate at the given height.
     async fn get(&self, height: Height) -> Result<Option<StoredCommitCertificate>, Self::Error>;
+
+    /// Raise the minimum height available for certificate history to `height`.
+    async fn advance_history_min_height(&self, height: Height) -> Result<(), Self::Error>;
 }
 
 impl<T> CertificatesRepository for &T
@@ -42,6 +45,10 @@ where
     async fn get(&self, height: Height) -> Result<Option<StoredCommitCertificate>, Self::Error> {
         (**self).get(height).await
     }
+
+    async fn advance_history_min_height(&self, height: Height) -> Result<(), Self::Error> {
+        (**self).advance_history_min_height(height).await
+    }
 }
 
 impl CertificatesRepository for Store {
@@ -53,5 +60,9 @@ impl CertificatesRepository for Store {
 
     async fn get(&self, height: Height) -> Result<Option<StoredCommitCertificate>, StoreError> {
         self.get_certificate(Some(height)).await
+    }
+
+    async fn advance_history_min_height(&self, height: Height) -> Result<(), StoreError> {
+        self.advance_history_min_height(height).await
     }
 }

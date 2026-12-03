@@ -19,10 +19,14 @@
 //! These structs match the minimal certificate payload returned by consensus
 //! `GET /commit?height=…` and by JSON-RPC methods such as `arc_getCertificate`.
 
+use std::fmt;
+
 use malachitebft_core_types::{CommitCertificate, CommitSignature, Round};
+use serde::de::{self, Deserializer, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use serde_with::{base64::Base64, serde_as};
 
+use crate::codec::proto::MAX_SIGNATURES_PER_CERTIFICATE;
 use crate::signing::Signature;
 use crate::{Address, ArcContext, Height, ValueId};
 
@@ -50,12 +54,57 @@ pub struct HttpCommitCertificate {
     pub height: u64,
     pub round: i64,
     pub block_hash: ValueId,
+    #[serde(deserialize_with = "deserialize_signatures")]
     pub signatures: Vec<HttpCommitSignature>,
+}
+
+fn deserialize_signatures<'de, D>(deserializer: D) -> Result<Vec<HttpCommitSignature>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct SignaturesVisitor;
+
+    impl<'de> Visitor<'de> for SignaturesVisitor {
+        type Value = Vec<HttpCommitSignature>;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("a list of commit signatures")
+        }
+
+        fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+        where
+            A: SeqAccess<'de>,
+        {
+            let capacity = seq
+                .size_hint()
+                .unwrap_or(0)
+                .min(MAX_SIGNATURES_PER_CERTIFICATE);
+            let mut signatures = Vec::with_capacity(capacity);
+            while let Some(signature) = seq.next_element()? {
+                if signatures.len() == MAX_SIGNATURES_PER_CERTIFICATE {
+                    return Err(de::Error::custom(format!(
+                        "CommitCertificate signature count exceeds maximum {MAX_SIGNATURES_PER_CERTIFICATE}"
+                    )));
+                }
+                signatures.push(signature);
+            }
+            Ok(signatures)
+        }
+    }
+
+    deserializer.deserialize_seq(SignaturesVisitor)
 }
 
 impl HttpCommitCertificate {
     /// Convert wire JSON into a [`CommitCertificate`].
     pub fn try_into_commit_certificate(self) -> eyre::Result<CommitCertificate<ArcContext>> {
+        if self.signatures.len() > MAX_SIGNATURES_PER_CERTIFICATE {
+            return Err(eyre::eyre!(
+                "CommitCertificate signature count {} exceeds maximum {MAX_SIGNATURES_PER_CERTIFICATE}",
+                self.signatures.len()
+            ));
+        }
+
         let signatures: eyre::Result<Vec<CommitSignature<ArcContext>>> =
             self.signatures
                 .into_iter()
@@ -90,6 +139,7 @@ impl HttpCommitCertificate {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::codec::proto::MAX_SIGNATURES_PER_CERTIFICATE;
     use crate::{Address, BlockHash};
 
     #[test]
@@ -170,6 +220,68 @@ mod tests {
             signatures: vec![],
         };
         assert!(wire.try_into_commit_certificate().is_err());
+    }
+
+    fn commit_signatures(count: usize) -> Vec<HttpCommitSignature> {
+        (0..count)
+            .map(|_| HttpCommitSignature {
+                address: Address::default(),
+                signature: vec![0u8; 64],
+            })
+            .collect()
+    }
+
+    #[test]
+    fn try_into_accepts_the_peer_signature_cap() {
+        let wire = HttpCommitCertificate {
+            height: 1,
+            round: 0,
+            block_hash: ValueId::new(BlockHash::ZERO),
+            signatures: commit_signatures(MAX_SIGNATURES_PER_CERTIFICATE),
+        };
+        let cert = wire.try_into_commit_certificate().unwrap();
+        assert_eq!(cert.commit_signatures.len(), MAX_SIGNATURES_PER_CERTIFICATE);
+    }
+
+    #[test]
+    fn try_into_rejects_more_signatures_than_the_peer_cap() {
+        let wire = HttpCommitCertificate {
+            height: 1,
+            round: 0,
+            block_hash: ValueId::new(BlockHash::ZERO),
+            signatures: commit_signatures(MAX_SIGNATURES_PER_CERTIFICATE + 1),
+        };
+        let error = wire
+            .try_into_commit_certificate()
+            .expect_err("more signatures than the cap must fail");
+        assert!(error.to_string().contains("exceeds maximum"), "{error}");
+    }
+
+    #[test]
+    fn deserialize_rejects_more_signatures_than_the_peer_cap() {
+        let wire = HttpCommitCertificate {
+            height: 1,
+            round: 0,
+            block_hash: ValueId::new(BlockHash::ZERO),
+            signatures: commit_signatures(MAX_SIGNATURES_PER_CERTIFICATE + 1),
+        };
+        let json = serde_json::to_string(&wire).unwrap();
+        let decoded = serde_json::from_str::<HttpCommitCertificate>(&json);
+        let error = decoded.expect_err("more signatures than the cap must fail");
+        assert!(error.to_string().contains("exceeds maximum"), "{error}");
+    }
+
+    #[test]
+    fn deserialize_accepts_the_peer_signature_cap() {
+        let wire = HttpCommitCertificate {
+            height: 1,
+            round: 0,
+            block_hash: ValueId::new(BlockHash::ZERO),
+            signatures: commit_signatures(MAX_SIGNATURES_PER_CERTIFICATE),
+        };
+        let json = serde_json::to_string(&wire).unwrap();
+        let decoded: HttpCommitCertificate = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded.signatures.len(), MAX_SIGNATURES_PER_CERTIFICATE);
     }
 
     #[test]

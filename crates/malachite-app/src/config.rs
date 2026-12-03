@@ -18,12 +18,12 @@
 //! cryptographic library used for signing.
 
 use std::net::SocketAddr;
+use std::time::Duration;
 
 use arc_consensus_types::rpc_sync::SyncEndpointUrl;
 use backon::{BackoffBuilder, Retryable};
 use eyre::eyre;
 use tracing::{info, warn};
-use url::Url;
 
 use malachitebft_app_channel::app::consensus::Multiaddr;
 
@@ -34,12 +34,12 @@ use arc_shared::chain_ids::{LOCALDEV_CHAIN_ID, TESTNET_CHAIN_ID};
 use crate::hardcoded_config::GossipSubOverrides;
 use arc_eth_engine::{engine::Engine, INITIAL_RETRY_DELAY};
 
-pub enum EngineConfig<'a> {
-    Ipc(EthIpcConfig<'a>),
-    Rpc(EthRpcConfig<'a>),
+pub struct EthIpcConfig<'a> {
+    pub eth_socket: &'a str,
+    pub execution_socket: &'a str,
 }
 
-impl<'a> EngineConfig<'a> {
+impl EthIpcConfig<'_> {
     pub async fn connect(self) -> eyre::Result<Engine> {
         // Retry indefinitely with a constant delay of `INITIAL_RETRY_DELAY`
         // seconds
@@ -47,56 +47,23 @@ impl<'a> EngineConfig<'a> {
             .with_delay(INITIAL_RETRY_DELAY)
             .without_max_times()
             .build();
-        match self {
-            EngineConfig::Ipc(EthIpcConfig {
-                eth_socket,
-                execution_socket,
-            }) => (|| Engine::new_ipc(execution_socket, eth_socket))
-                .retry(retry_policy)
-                .notify(|e, dur| {
-                    warn!("Failed to connect to Ethereum node via IPC: {e}, retrying in {dur:?}...")
-                })
-                .await,
 
-            EngineConfig::Rpc(EthRpcConfig {
-                eth_rpc_endpoint,
-                execution_endpoint,
-                execution_ws_endpoint,
-                execution_jwt,
-            }) => {
-                let ws_endpoint = execution_ws_endpoint;
-                (move || {
-                    Engine::new_rpc(
-                        execution_endpoint.clone(),
-                        eth_rpc_endpoint.clone(),
-                        ws_endpoint.clone(),
-                        execution_jwt,
-                    )
-                })
-                .retry(retry_policy)
-                .notify(|e, dur| {
-                    warn!("Failed to connect to Ethereum node via RPC: {e}, retrying in {dur:?}...")
-                })
-                .await
-            }
-        }
+        let Self {
+            eth_socket,
+            execution_socket,
+        } = self;
+
+        (|| Engine::new_ipc(execution_socket, eth_socket))
+            .retry(retry_policy)
+            .notify(|e, dur| {
+                warn!("Failed to connect to Ethereum node via IPC: {e}, retrying in {dur:?}...")
+            })
+            .await
     }
 }
 
-pub struct EthIpcConfig<'a> {
-    pub eth_socket: &'a str,
-    pub execution_socket: &'a str,
-}
-
-pub struct EthRpcConfig<'a> {
-    pub eth_rpc_endpoint: &'a Url,
-    pub execution_endpoint: &'a Url,
-    pub execution_ws_endpoint: Option<Url>,
-    pub execution_jwt: &'a str,
-}
-
 /// Configuration parameters for the start.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct StartConfig {
     /// The persistent peers to connect to on startup
     pub persistent_peers: Vec<Multiaddr>,
@@ -112,21 +79,14 @@ pub struct StartConfig {
     /// The execution socket
     pub execution_socket: Option<String>,
 
-    /// The Ethereum RPC endpoint
-    pub eth_rpc_endpoint: Option<Url>,
-    /// The execution endpoint
-    pub execution_endpoint: Option<Url>,
-    /// The execution WebSocket endpoint
-    pub execution_ws_endpoint: Option<Url>,
-    /// The execution JWT
-    pub execution_jwt: Option<String>,
     /// The bind address for the pprof server
     pub pprof_bind_address: Option<SocketAddr>,
     /// Whether to activate jemalloc heap profiling
     pub pprof_heap_prof: bool,
     /// The address to receive the fees and rewards from the execution layer
     pub suggested_fee_recipient: Option<Address>,
-    /// Skip database schema upgrade on startup
+    /// Don't convert existing records to a newer format on startup (see
+    /// [`DbUpgrade::Skip`])
     pub skip_db_upgrade: bool,
 
     /// Run as a validator (load consensus key, sign validator proof)
@@ -136,9 +96,40 @@ pub struct StartConfig {
     pub rpc_sync_enabled: bool,
     /// RPC endpoints to fetch blocks from (only used in RPC sync mode)
     pub rpc_sync_endpoints: Vec<SyncEndpointUrl>,
+    /// Staleness bound for the `newHeads` WebSocket subscription. If no header arrives within
+    /// this interval, the subscription is declared stale and the outer backoff loop reconnects.
+    pub rpc_sync_stale_timeout: Duration,
+}
+
+/// Written by hand rather than derived: the derive would leave
+/// `rpc_sync_stale_timeout` at zero, which declares every subscription stale on
+/// the first `recv`.
+impl Default for StartConfig {
+    fn default() -> Self {
+        Self {
+            persistent_peers: Vec::new(),
+            persistent_peers_only: false,
+            gossipsub_overrides: GossipSubOverrides::default(),
+            eth_socket: None,
+            execution_socket: None,
+            pprof_bind_address: None,
+            pprof_heap_prof: false,
+            suggested_fee_recipient: None,
+            skip_db_upgrade: false,
+            validator: false,
+            rpc_sync_enabled: false,
+            rpc_sync_endpoints: Vec::new(),
+            rpc_sync_stale_timeout: Self::DEFAULT_RPC_SYNC_STALE_TIMEOUT,
+        }
+    }
 }
 
 impl StartConfig {
+    /// Default staleness bound for the `newHeads` WebSocket subscription. Chosen well above
+    /// devnet/testnet block times (~0.5s) while still detecting a stale upstream within 30s,
+    /// letting the existing backoff loop recover without operator intervention.
+    pub const DEFAULT_RPC_SYNC_STALE_TIMEOUT: Duration = Duration::from_secs(30);
+
     /// Check if RPC sync mode is enabled
     pub fn is_rpc_sync_mode(&self) -> bool {
         self.rpc_sync_enabled
@@ -156,33 +147,16 @@ impl StartConfig {
         Ok(())
     }
 
-    pub fn engine_config(&'_ self) -> Option<EngineConfig<'_>> {
-        if let (Some(eth_socket), Some(execution_socket)) =
-            (self.eth_socket.as_ref(), self.execution_socket.as_ref())
-        {
-            Some(EngineConfig::Ipc(EthIpcConfig {
-                eth_socket,
-                execution_socket,
-            }))
-        } else if let (Some(eth_rpc_endpoint), Some(execution_endpoint), Some(execution_jwt)) = (
-            self.eth_rpc_endpoint.as_ref(),
-            self.execution_endpoint.as_ref(),
-            self.execution_jwt.as_ref(),
-        ) {
-            let ws_endpoint = self
-                .execution_ws_endpoint
-                .clone()
-                .or_else(|| derive_ws_url(eth_rpc_endpoint));
+    /// Both sockets are required: a half-configured pair cannot reach the
+    /// execution layer, so it is treated as no engine configuration at all.
+    pub fn engine_config(&'_ self) -> Option<EthIpcConfig<'_>> {
+        let eth_socket = self.eth_socket.as_deref()?;
+        let execution_socket = self.execution_socket.as_deref()?;
 
-            Some(EngineConfig::Rpc(EthRpcConfig {
-                eth_rpc_endpoint,
-                execution_endpoint,
-                execution_ws_endpoint: ws_endpoint,
-                execution_jwt,
-            }))
-        } else {
-            None
-        }
+        Some(EthIpcConfig {
+            eth_socket,
+            execution_socket,
+        })
     }
 
     pub fn db_upgrade(&self) -> DbUpgrade {
@@ -212,58 +186,9 @@ fn default_rpc_sync_endpoint(chain_id: u64) -> eyre::Result<SyncEndpointUrl> {
         .map_err(|e| eyre!("Failed to parse default follow endpoint: {e}"))
 }
 
-/// Derive a WebSocket URL from an HTTP RPC URL using the reth convention:
-/// `http(s)://host:port` → `ws(s)://host:(port+1)`.
-///
-/// Same convention used by `--follow.endpoint` (see [`SyncEndpointUrl::websocket`]).
-/// Returns `None` if the URL has no explicit port or an unsupported scheme.
-fn derive_ws_url(http_url: &Url) -> Option<Url> {
-    let mut ws_url = http_url.clone();
-    match http_url.scheme() {
-        "http" => ws_url.set_scheme("ws").ok()?,
-        "https" => ws_url.set_scheme("wss").ok()?,
-        _ => return None,
-    }
-    let port = http_url.port()?.checked_add(1)?;
-    ws_url.set_port(Some(port)).ok()?;
-    Some(ws_url)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn derive_ws_url_increments_port() {
-        let http = Url::parse("http://localhost:8545").unwrap();
-        let ws = derive_ws_url(&http).unwrap();
-        assert_eq!(ws.as_str(), "ws://localhost:8546/");
-    }
-
-    #[test]
-    fn derive_ws_url_https_to_wss() {
-        let https = Url::parse("https://localhost:8545").unwrap();
-        let wss = derive_ws_url(&https).unwrap();
-        assert_eq!(wss.as_str(), "wss://localhost:8546/");
-    }
-
-    #[test]
-    fn derive_ws_url_returns_none_on_port_overflow() {
-        let http = Url::parse("http://localhost:65535").unwrap();
-        assert!(derive_ws_url(&http).is_none());
-    }
-
-    #[test]
-    fn derive_ws_url_returns_none_without_port() {
-        let http = Url::parse("http://localhost").unwrap();
-        assert!(derive_ws_url(&http).is_none());
-    }
-
-    #[test]
-    fn derive_ws_url_returns_none_for_unsupported_scheme() {
-        let ftp = Url::parse("ftp://localhost:8545").unwrap();
-        assert!(derive_ws_url(&ftp).is_none());
-    }
 
     #[test]
     fn default_rpc_sync_endpoint_testnet() {
@@ -287,25 +212,21 @@ mod tests {
             .contains("No default follow endpoint"));
     }
 
+    /// A zero timeout declares the subscription stale on the first `recv`, so an
+    /// in-process caller that builds a config from `Default` must get the real bound.
+    #[test]
+    fn default_carries_the_documented_stale_timeout() {
+        assert_eq!(
+            StartConfig::default().rpc_sync_stale_timeout,
+            StartConfig::DEFAULT_RPC_SYNC_STALE_TIMEOUT
+        );
+    }
+
     #[test]
     fn resolve_defaults_populates_empty_endpoints() {
         let mut config = StartConfig {
-            persistent_peers: Vec::new(),
-            persistent_peers_only: false,
-            gossipsub_overrides: Default::default(),
-            eth_socket: None,
-            execution_socket: None,
-            eth_rpc_endpoint: None,
-            execution_endpoint: None,
-            execution_ws_endpoint: None,
-            execution_jwt: None,
-            pprof_bind_address: None,
-            pprof_heap_prof: false,
-            suggested_fee_recipient: None,
-            skip_db_upgrade: false,
-            validator: false,
             rpc_sync_enabled: true,
-            rpc_sync_endpoints: Vec::new(),
+            ..Default::default()
         };
 
         config
@@ -322,22 +243,9 @@ mod tests {
     fn resolve_defaults_preserves_explicit_endpoints() {
         let explicit: SyncEndpointUrl = "http://my-validator:8545".parse().unwrap();
         let mut config = StartConfig {
-            persistent_peers: Vec::new(),
-            persistent_peers_only: false,
-            gossipsub_overrides: Default::default(),
-            eth_socket: None,
-            execution_socket: None,
-            eth_rpc_endpoint: None,
-            execution_endpoint: None,
-            execution_ws_endpoint: None,
-            execution_jwt: None,
-            pprof_bind_address: None,
-            pprof_heap_prof: false,
-            suggested_fee_recipient: None,
-            skip_db_upgrade: false,
-            validator: false,
             rpc_sync_enabled: true,
             rpc_sync_endpoints: vec![explicit.clone()],
+            ..Default::default()
         };
 
         config
@@ -350,22 +258,8 @@ mod tests {
     #[test]
     fn resolve_defaults_noop_when_disabled() {
         let mut config = StartConfig {
-            persistent_peers: Vec::new(),
-            persistent_peers_only: false,
-            gossipsub_overrides: Default::default(),
-            eth_socket: None,
-            execution_socket: None,
-            eth_rpc_endpoint: None,
-            execution_endpoint: None,
-            execution_ws_endpoint: None,
-            execution_jwt: None,
-            pprof_bind_address: None,
-            pprof_heap_prof: false,
-            suggested_fee_recipient: None,
-            skip_db_upgrade: false,
-            validator: false,
             rpc_sync_enabled: false,
-            rpc_sync_endpoints: Vec::new(),
+            ..Default::default()
         };
 
         config
@@ -377,22 +271,8 @@ mod tests {
     #[test]
     fn resolve_defaults_errors_on_unsupported_chain() {
         let mut config = StartConfig {
-            persistent_peers: Vec::new(),
-            persistent_peers_only: false,
-            gossipsub_overrides: Default::default(),
-            eth_socket: None,
-            execution_socket: None,
-            eth_rpc_endpoint: None,
-            execution_endpoint: None,
-            execution_ws_endpoint: None,
-            execution_jwt: None,
-            pprof_bind_address: None,
-            pprof_heap_prof: false,
-            suggested_fee_recipient: None,
-            skip_db_upgrade: false,
-            validator: false,
             rpc_sync_enabled: true,
-            rpc_sync_endpoints: Vec::new(),
+            ..Default::default()
         };
 
         let result = config.resolve_default_rpc_sync_endpoints(999);
@@ -401,5 +281,38 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("No default follow endpoint"));
+    }
+
+    #[test]
+    fn engine_config_requires_both_ipc_sockets() {
+        const RETH: &str = "/tmp/reth.ipc";
+        const AUTH: &str = "/tmp/auth.ipc";
+
+        let cases = [
+            (Some(RETH), Some(AUTH), true),
+            (Some(RETH), None, false),
+            (None, Some(AUTH), false),
+            (None, None, false),
+        ];
+
+        for (eth_socket, execution_socket, expected_some) in cases {
+            let config = StartConfig {
+                eth_socket: eth_socket.map(str::to_owned),
+                execution_socket: execution_socket.map(str::to_owned),
+                ..Default::default()
+            };
+
+            let engine = config.engine_config();
+            assert_eq!(
+                engine.is_some(),
+                expected_some,
+                "eth_socket={eth_socket:?}, execution_socket={execution_socket:?}"
+            );
+
+            if let Some(engine) = engine {
+                assert_eq!(engine.eth_socket, RETH);
+                assert_eq!(engine.execution_socket, AUTH);
+            }
+        }
     }
 }

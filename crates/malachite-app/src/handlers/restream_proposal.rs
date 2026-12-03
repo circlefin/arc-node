@@ -19,10 +19,11 @@ use tracing::{error, info};
 
 use malachitebft_app_channel::app::streaming::StreamId;
 use malachitebft_app_channel::app::types::core::Round;
-use malachitebft_app_channel::Channels;
+use malachitebft_app_channel::{Channels, NetworkMsg};
 
 use arc_consensus_types::signing::SigningProvider;
 use arc_consensus_types::{ArcContext, BlockHash, Height, ValueId};
+use arc_signer::ArcSigningProvider;
 
 use crate::block::ConsensusBlock;
 use crate::proposal_parts::{prepare_stream, stream_proposal, PublishProposalPart};
@@ -31,15 +32,22 @@ use crate::store::repositories::UndecidedBlocksRepository;
 
 /// Handles the `RestreamProposal` message from the consensus engine.
 ///
-/// This is called when the consensus engine requests to restream a proposal for a specific height and round.
+/// Looks up the block and stream id on the event loop, then publishes
+/// parts in the background so restream I/O cannot stall later `AppMsg`s.
+///
 /// The block is looked up by height and block hash (ignoring round), so it will be found
-/// regardless of which round it was originally stored under. The stored block is not modified
-/// (round and valid_round are left as when the block was first stored).
+/// regardless of which round it was originally stored under. The stored block is not modified:
+/// its round is left as when the block was first stored, and its `valid_round` is always nil.
+///
+/// A missing block or a failed store read is returned. Either one stops the consensus loop.
+/// Consensus asks for a restream only after this node has stored the value, so a miss means
+/// the undecided table no longer holds it. A read error is the same failure `get_value`
+/// returns from this table.
 ///
 /// ## Errors
-/// - If no block is found for the specified height and value id
-/// - If there are issues fetching the block from the repository
-/// - If there are issues preparing or streaming the proposal parts
+/// - No block is stored for the height and value id.
+/// - The undecided-block store read fails.
+/// - The node was asked to restream and has no signing key.
 pub async fn handle(
     state: &mut State,
     channels: &mut Channels<ArcContext>,
@@ -48,19 +56,78 @@ pub async fn handle(
     valid_round: Round,
     value_id: ValueId,
 ) -> eyre::Result<()> {
-    let block_to_restream =
-        get_block_to_restream(state.store(), height, value_id.block_hash()).await?;
+    let block = block_ready_to_restream(
+        get_block_to_restream(state.store(), height, value_id.block_hash()).await,
+        height,
+        round,
+        valid_round,
+    )?;
 
-    if let Some(block) = block_to_restream {
-        let stream_id = state.next_stream_id(block.height, block.round);
-        let signing_provider = state.signing_provider();
+    let stream_id = state.next_stream_id(block.height, block.round);
+    // Only the proposer restreams its own locked block, so it has a signer.
+    let signing_provider = state
+        .signing_provider()
+        .ok_or_else(|| eyre!("asked to restream a proposal, but this node has no signing key"))?;
 
-        restream_proposal(&channels.network, stream_id, signing_provider, &block).await
-    } else {
-        error!(%height, %round, %valid_round, "No block found to restream");
+    spawn_restream(
+        channels.network.clone(),
+        stream_id,
+        signing_provider.clone(),
+        block,
+    );
+    Ok(())
+}
 
-        Err(eyre!("No block found to restream (height={height}, round={round}, valid_round={valid_round})"))
+/// The stored block, or why the lookup cannot serve the restream.
+///
+/// A miss and a store read error are both returned. The request names a value
+/// this node already stored, and `get_value` treats a read of the same table as fatal.
+fn block_ready_to_restream(
+    lookup: eyre::Result<Option<ConsensusBlock>>,
+    height: Height,
+    round: Round,
+    valid_round: Round,
+) -> eyre::Result<ConsensusBlock> {
+    match lookup {
+        Ok(Some(block)) => Ok(block),
+        Ok(None) => {
+            error!(%height, %round, %valid_round, "No block found to restream");
+            Err(eyre!(
+                "No block found to restream (height={height}, round={round}, valid_round={valid_round})"
+            ))
+        }
+        Err(error) => {
+            error!(
+                %height, %round, %valid_round,
+                "Failed to fetch block for restreaming: {error:#}"
+            );
+            Err(error).wrap_err_with(|| {
+                format!(
+                    "Failed to fetch block for restreaming (height={height}, round={round}, valid_round={valid_round})"
+                )
+            })
+        }
     }
+}
+
+/// Publish restream parts off the consensus event loop.
+///
+/// Prepare/publish failures are logged, not returned: a lost restream is
+/// recoverable on a later `RestreamProposal` or round change, and a dead
+/// network actor surfaces on other sends. Joining the task would stall
+/// `go()` again — the stall this path exists to avoid.
+fn spawn_restream(
+    network: tokio::sync::mpsc::Sender<NetworkMsg<ArcContext>>,
+    stream_id: StreamId,
+    signing_provider: ArcSigningProvider,
+    block: ConsensusBlock,
+) {
+    tokio::spawn(async move {
+        let (height, round) = (block.height, block.round);
+        if let Err(e) = restream_proposal(network, stream_id, &signing_provider, &block).await {
+            error!(%height, %round, "Failed to restream proposal: {e:#}");
+        }
+    });
 }
 
 pub async fn restream_proposal(
@@ -72,25 +139,34 @@ pub async fn restream_proposal(
     let (height, round) = (block.height, block.round);
 
     if block.signature.is_none() {
-        return Err(eyre!(
-            "Refusing to restream block at height={height}, round={round} without a signature: \
+        // Synced values can be stored without a signature. Refusing to
+        // restream them is correct; aborting the consensus task is not.
+        error!(
+            %height, %round,
+            "Refusing to restream block without a signature: \
              restreaming must reuse the block's original signature, never produce a new one"
-        ));
+        );
+        return Ok(());
     }
 
     info!(
-        %height, %round, valid_round = %block.valid_round,
+        %height, %round,
         "Restreaming proposal, block size: {:?}, payload size: {:?}",
         block.size_bytes(), block.payload_size()
     );
 
-    let (stream_messages, _signature) = prepare_stream(stream_id, signing_provider, block)
+    let prepared = prepare_stream(stream_id, signing_provider, block)
         .await
         .wrap_err_with(|| {
             format!(
                 "Failed to prepare proposal parts for restreaming (height={height}, round={round})"
             )
         })?;
+
+    // The guard above returns early without a signature, so nothing is re-signed here
+    // and the signer is never asked.
+    let (stream_messages, _signature) =
+        prepared.expect("a restreamed block carries its signature, so parts are never re-signed");
 
     stream_proposal(publish, height, round, stream_messages)
         .await
@@ -124,6 +200,7 @@ mod tests {
         MockPublishProposalPart,
     };
     use crate::store::repositories::mocks::MockUndecidedBlocksRepository;
+    use arc_consensus_types::payload::ArcPayload;
 
     use super::*;
 
@@ -146,7 +223,7 @@ mod tests {
             valid_round,
             proposer: Address::arbitrary(&mut u).unwrap(),
             validity: Validity::Valid,
-            execution_payload: ExecutionPayloadV3::arbitrary(&mut u).unwrap(),
+            execution_payload: ArcPayload::Legacy(ExecutionPayloadV3::arbitrary(&mut u).unwrap()),
             signature: None,
         }
     }
@@ -202,6 +279,49 @@ mod tests {
         assert!(result.unwrap().is_none());
     }
 
+    #[test]
+    fn found_block_is_ready_to_restream() {
+        let block = create_dummy_block(Height::new(10), Round::new(2), Round::Nil);
+        let ready = block_ready_to_restream(
+            Ok(Some(block.clone())),
+            Height::new(10),
+            Round::new(1),
+            Round::Nil,
+        )
+        .expect("a stored block is ready to restream");
+        assert_eq!(ready, block);
+    }
+
+    #[test]
+    fn missing_block_is_an_error() {
+        let error = block_ready_to_restream(Ok(None), Height::new(10), Round::new(1), Round::Nil)
+            .expect_err("a missing block must stop the restream");
+        assert!(
+            error.to_string().contains("No block found to restream"),
+            "unexpected error: {error:#}"
+        );
+    }
+
+    #[test]
+    fn store_read_error_is_returned() {
+        let error = block_ready_to_restream(
+            Err(eyre!("DB connection failed")),
+            Height::new(10),
+            Round::new(1),
+            Round::Nil,
+        )
+        .expect_err("a store read error must stop the restream");
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("DB connection failed"),
+            "store error must be preserved, got: {message}"
+        );
+        assert!(
+            message.contains("Failed to fetch block for restreaming"),
+            "store error must name the restream lookup, got: {message}"
+        );
+    }
+
     #[tokio::test]
     async fn get_block_repo_error_propagation() {
         let mut mock_repo = MockUndecidedBlocksRepository::new();
@@ -231,7 +351,8 @@ mod tests {
 
         let (_, signature) = make_proposal_parts(&signing_provider, &block)
             .await
-            .unwrap();
+            .unwrap()
+            .expect("the test signer does not refuse");
         block.signature = Some(signature);
 
         mock.expect_publish_proposal_part().returning(|_| Ok(()));
@@ -242,7 +363,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn restream_proposal_without_signature_fails() {
+    async fn restream_proposal_without_signature_skips_without_failing() {
         let mut rng = rand::thread_rng();
 
         let mock = MockPublishProposalPart::new();
@@ -256,10 +377,9 @@ mod tests {
 
         let result = restream_proposal(mock, stream_id, &signing_provider, &block).await;
 
-        let err = result.expect_err("restreaming a signatureless block should fail");
         assert!(
-            err.to_string().contains("without a signature"),
-            "error should explain the missing signature, got: {err}"
+            result.is_ok(),
+            "unsigned restream must not abort consensus, got: {result:?}"
         );
     }
 
@@ -271,7 +391,7 @@ mod tests {
         use arbitrary::Unstructured;
 
         let mut u = Unstructured::new(&[0u8; 512]);
-        let payload = ExecutionPayloadV3::arbitrary(&mut u).unwrap();
+        let payload = ArcPayload::Legacy(ExecutionPayloadV3::arbitrary(&mut u).unwrap());
 
         let selector = RoundRobin;
         let (keys, validator_set) = make_validator_set(3);
@@ -295,10 +415,13 @@ mod tests {
             signature: None,
         };
 
-        let (raw_first, first_sig) = make_proposal_parts(&provider, &block).await.unwrap();
+        let (raw_first, first_sig) = make_proposal_parts(&provider, &block)
+            .await
+            .unwrap()
+            .expect("the test signer does not refuse");
         let first_parts = ProposalParts::new(raw_first).unwrap();
         let expected_first = resolve_expected_proposer(&selector, &validator_set, &first_parts);
-        assert!(validate_proposal_parts(&first_parts, expected_first, &provider).await);
+        assert!(validate_proposal_parts(&first_parts, expected_first));
 
         block.signature = Some(first_sig);
         let block_hash = block.self_reported_block_hash();
@@ -320,14 +443,48 @@ mod tests {
 
         let (raw_restream, _) = make_proposal_parts(&provider, &block_to_restream)
             .await
-            .unwrap();
+            .unwrap()
+            .expect("the test signer does not refuse");
         let restream_parts = ProposalParts::new(raw_restream).unwrap();
 
         let expected_restream =
             resolve_expected_proposer(&selector, &validator_set, &restream_parts);
         assert!(
-            validate_proposal_parts(&restream_parts, expected_restream, &provider).await,
+            validate_proposal_parts(&restream_parts, expected_restream),
             "restreamed proposal parts should verify"
         );
+    }
+
+    #[tokio::test]
+    async fn spawn_restream_returns_without_waiting_for_the_network() {
+        use std::time::Duration;
+        use tokio::sync::mpsc;
+
+        let mut rng = rand::thread_rng();
+        let signing_provider =
+            ArcSigningProvider::Local(LocalSigningProvider::new(PrivateKey::generate(&mut rng)));
+        let mut block = create_dummy_block(Height::new(10), Round::new(2), Round::Nil);
+        let (_, signature) = make_proposal_parts(&signing_provider, &block)
+            .await
+            .unwrap()
+            .expect("the test signer does not refuse");
+        block.signature = Some(signature);
+
+        // Capacity 1: the first part fills the buffer, later sends wait on `rx`.
+        let (tx, mut rx) = mpsc::channel(1);
+        spawn_restream(
+            tx,
+            StreamId::new(Bytes::from_static(&[42; 20])),
+            signing_provider,
+            block,
+        );
+
+        let first = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .expect(
+                "spawned restream should publish; an awaited restream would deadlock on capacity 1",
+            )
+            .expect("channel open");
+        assert!(matches!(first, NetworkMsg::PublishProposalPart(_)));
     }
 }

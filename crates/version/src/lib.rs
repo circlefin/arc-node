@@ -28,6 +28,10 @@
 //! println!("Details:\n{}", LONG_VERSION);
 //! ```
 
+/// Bare version tag, no commit hash (e.g. "v0.2.0-rc1"). For fields that want the version alone, such
+/// as the Engine API `ClientVersionV1.version`, whose `commit` carries the hash separately.
+pub const VERSION: &str = env!("ARC_VERSION");
+
 /// Short version string for CLI display
 /// Format: "v0.2.0-rc1 (3ecc9383)"
 pub const SHORT_VERSION: &str = env!("ARC_SHORT_VERSION");
@@ -109,6 +113,17 @@ mod tests {
         assert!(SHORT_VERSION.contains(GIT_SHORT_HASH));
         assert!(SHORT_VERSION.contains('('));
         assert!(SHORT_VERSION.contains(')'));
+    }
+
+    #[test]
+    fn test_version_is_the_bare_tag() {
+        // The bare tag carries neither the hash nor the parentheses SHORT_VERSION adds, so a field
+        // that pairs it with a separate commit hash does not report the hash twice.
+        assert_ne!(VERSION, "");
+        assert!(!VERSION.contains(GIT_SHORT_HASH));
+        assert!(!VERSION.contains('('));
+        assert!(!VERSION.contains(')'));
+        assert!(SHORT_VERSION.starts_with(VERSION));
     }
 
     #[test]

@@ -34,6 +34,7 @@ type GenesisArgs = {
   hardfork: string
   extraAccountBalance?: string
   blockGasLimit?: number
+  consensusParams?: string
 }
 
 task('genesis', 'Generate the genesis file')
@@ -56,8 +57,8 @@ task('genesis', 'Generate the genesis file')
   )
   .addOptionalParam(
     'hardfork',
-    'hardfork to use, available: zero3, zero4, zero5, zero6, zero7, zero8',
-    'zero8',
+    'hardfork to use, available: zero3, zero4, zero5, zero6, zero7, zero8, zero9',
+    'zero9',
     types.string,
   )
   .addOptionalParam(
@@ -72,6 +73,12 @@ task('genesis', 'Generate the genesis file')
     undefined,
     types.int,
   )
+  .addOptionalParam(
+    'consensusParams',
+    'JSON object with per-field overrides for ProtocolConfig consensusParams (localdev only)',
+    undefined,
+    types.string,
+  )
   .setAction(async (args: GenesisArgs, hre) => {
     const root = hre.config.paths.root
     const net = hre.network.name
@@ -83,8 +90,12 @@ task('genesis', 'Generate the genesis file')
       hardfork,
       extraAccountBalance,
       blockGasLimit,
+      consensusParams,
       ...buildOptions
     } = args
+    const consensusParamsOverride = consensusParams
+      ? (JSON.parse(consensusParams) as Record<string, unknown>)
+      : undefined
     const outputPathWithSuffix = (name: string) =>
       path.join(outputDir, outputSuffix ? `${name}-${outputSuffix}.json` : `${name}.json`)
     const parsedValidatorNames = validatorNames
@@ -119,6 +130,7 @@ task('genesis', 'Generate the genesis file')
             hardforks: initialHardforksByName(hardforkName),
             ...(extraAccountBalance !== undefined ? { extraAccountBalance: BigInt(extraAccountBalance) } : {}),
             ...(blockGasLimit !== undefined ? { blockGasLimit: BigInt(blockGasLimit) } : {}),
+            ...(consensusParamsOverride !== undefined ? { consensusParamsOverride } : {}),
           })
           console.log(`Options: ${JSON.stringify(options, bigintReplacer)}`)
           return localBuilder(options)

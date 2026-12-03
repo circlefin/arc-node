@@ -30,9 +30,11 @@ mod rate_limiter;
 mod result_tracker;
 mod sender;
 mod spammer;
+pub mod transaction;
 mod ws;
 
-pub use accounts::PartitionMode;
+pub use accounts::{PartitionMode, DEFAULT_DERIVATION_PATH};
 pub use cli::SpammerArgs;
 pub use config::{Config, Erc20FnWeights, GuzzlerFnWeights, ResumeConfig, TxTypeMix};
-pub use spammer::{Spammer, SpammerRunResult, SpammerState, SpammerSummary};
+pub use generator::{MAX_FEE_PER_GAS, MAX_PRIORITY_FEE_PER_GAS};
+pub use spammer::{Spammer, SpammerRunResult, SpammerState, SpammerSummary, TEST_MNEMONIC};

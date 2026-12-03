@@ -32,7 +32,7 @@ use serde::de::DeserializeOwned;
 use tracing::{debug, info, warn};
 
 use crate::constants::IPC_CLIENT_TIMEOUT;
-use crate::rpc::EngineApiRpcError;
+use crate::errors::EngineApiRpcError;
 
 /// Common IPC client functionality for connecting to IPC endpoints via Unix Domain Socket.
 #[derive(Debug)]

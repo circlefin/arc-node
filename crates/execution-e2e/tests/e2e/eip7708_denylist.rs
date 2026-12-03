@@ -20,10 +20,8 @@
 //! transfers to/from denylisted addresses, and that exclusion lists allow
 //! transfers with proper EIP-7708 log emission.
 
-use super::helpers::{
-    eip7708::{assert_transfer_log, call_tracer_options},
-    utils::send_and_mine,
-};
+use super::helpers::{eip7708::assert_transfer_log, utils::send_and_mine};
+use alloy_network::ReceiptResponse;
 use alloy_primitives::{address, Address, TxKind, U256};
 use alloy_rpc_types_eth::{TransactionInput, TransactionRequest};
 use arc_execution_config::addresses_denylist::{
@@ -49,6 +47,7 @@ async fn sign_and_submit_value_tx(
     addresses_denylist_config: AddressesDenylistConfig,
     to: Address,
     value: U256,
+    expected_sender: Option<Address>,
 ) -> Result<(), eyre::Report> {
     let node = ArcTestNode::start(
         ArcSetup::new()
@@ -57,6 +56,15 @@ async fn sign_and_submit_value_tx(
     )
     .await?;
     let signer = node.wallet_signer(0)?;
+    // When the test denylists the SENDER, pin that the signer is actually that address — otherwise
+    // the rejection could come from an unrelated cause and the test would still see an RPC error.
+    if let Some(expected_sender) = expected_sender {
+        assert_eq!(
+            signer.address(),
+            expected_sender,
+            "the submitting signer must be the denylisted sender under test"
+        );
+    }
 
     node.send_tx(
         signer.clone(),
@@ -100,6 +108,7 @@ async fn test_value_transfer_to_denylisted_rejected() -> eyre::Result<()> {
         addresses_denylist_config,
         denylisted_to,
         U256::from(1_000_000),
+        None,
     )
     .await
     .expect_err("Expected RPC submission to reject tx to denylisted address");
@@ -123,6 +132,7 @@ async fn test_value_transfer_from_denylisted_rejected() -> eyre::Result<()> {
         addresses_denylist_config,
         Address::random(),
         U256::from(1_000_000),
+        Some(sender),
     )
     .await
     .expect_err("Expected RPC submission to reject tx from denylisted address");
@@ -169,7 +179,5 @@ async fn test_denylist_exclusion_allows_transfer_with_log() -> eyre::Result<()> 
     assert!(receipt.status());
     assert_eq!(receipt.logs().len(), 1);
     assert_transfer_log(&receipt, 0, sender, recipient, value);
-    node.trace_transaction(receipt.transaction_hash, call_tracer_options())
-        .await?;
     Ok(())
 }

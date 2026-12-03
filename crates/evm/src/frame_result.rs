@@ -59,6 +59,7 @@ pub fn create_oog_frame_result(frame_init: &FrameInit) -> FrameResult {
                 result: interpreter_result,
                 memory_offset: call_input.return_memory_offset.clone(),
                 was_precompile_called: false,
+                charged_new_account_state_gas: call_input.charged_new_account_state_gas,
                 precompile_call_logs: Default::default(),
             })
         }
@@ -75,6 +76,7 @@ pub fn create_oog_frame_result(frame_init: &FrameInit) -> FrameResult {
             FrameResult::Create(CreateOutcome {
                 result: interpreter_result,
                 address: None,
+                charged_create_state_gas: create_input.charged_create_state_gas(),
             })
         }
         FrameInput::Empty => unreachable!(),
@@ -100,6 +102,7 @@ pub fn create_frame_result(
                 result: interpreter_result,
                 memory_offset: call_input.return_memory_offset.clone(),
                 was_precompile_called: false,
+                charged_new_account_state_gas: call_input.charged_new_account_state_gas,
                 precompile_call_logs: Default::default(),
             })
         }
@@ -112,6 +115,7 @@ pub fn create_frame_result(
             FrameResult::Create(CreateOutcome {
                 result: interpreter_result,
                 address: None,
+                charged_create_state_gas: create_input.charged_create_state_gas(),
             })
         }
         FrameInput::Empty => unreachable!(),

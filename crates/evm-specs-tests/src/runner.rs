@@ -1350,11 +1350,12 @@ mod tests {
             post,
             transaction: TransactionParts {
                 tx_type: None,
+                chain_id: None,
                 data: vec![bytes!("")],
                 gas_limit: vec![alloy_primitives::U256::from(21_000)],
                 gas_price: Some(alloy_primitives::U256::from(1)),
                 nonce: alloy_primitives::U256::ZERO,
-                secret_key: B256::ZERO,
+                secret_key: Some(B256::ZERO),
                 sender: Some(Address::ZERO),
                 to: Some(Address::ZERO),
                 value: vec![alloy_primitives::U256::ZERO],

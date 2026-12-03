@@ -51,7 +51,9 @@ const RECEIPT_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_mil
 /// for both. Then restarts the primary and kills the secondary, and sends a
 /// third tx to confirm the relay list wraps back around to the primary
 /// instead of dead-ending on the last entry.
-#[quake_test(group = "tx", name = "relay_failover")]
+///
+/// Default-excluded: needs the `full1` relay topology from `tx-relay-failover.toml`.
+#[quake_test(group = "tx", name = "relay_failover", default_exclude = true)]
 fn relay_failover_test<'a>(
     testnet: &'a Testnet,
     factory: &'a RpcClientFactory,
@@ -59,11 +61,9 @@ fn relay_failover_test<'a>(
 ) -> TestResult<'a> {
     Box::pin(async move {
         // This test is tied to `tx-relay-failover.toml`'s specific topology
-        // (a `full1` relaying to `validator1`/`validator2`). `tx` isn't a
-        // default-excluded group, so an unscoped `quake test` run against any
-        // other manifest (e.g. `localdev-remote-signer.toml`, which has no
-        // `full1`) would otherwise hit this test — skip gracefully instead of
-        // failing, matching `mev::pending_state_test`'s convention.
+        // (a `full1` relaying to `validator1`/`validator2`). `default_exclude`
+        // keeps it out of a bare `quake test`, but a group pattern (`quake test tx`)
+        // still matches it on any manifest — skip gracefully rather than fail.
         let Some(relay_node_url) = testnet
             .nodes_metadata
             .all_execution_urls()

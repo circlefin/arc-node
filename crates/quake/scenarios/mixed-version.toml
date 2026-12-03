@@ -1,8 +1,6 @@
 name = "mixed-version"
 description = "Heterogeneous-version network from genesis: most nodes on the local build, a pinned older group, and one inline-pinned node. Exercises cross-version consensus without a rolling upgrade."
 
-engine_api_connection = "ipc"
-
 # Global images: every node uses these unless it (or its group) overrides them.
 image_cl = "arc_consensus:latest"
 image_el = "arc_execution:latest"

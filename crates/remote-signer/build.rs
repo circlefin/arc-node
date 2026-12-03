@@ -15,10 +15,15 @@
 // limitations under the License.
 
 fn main() {
+    println!("cargo:rerun-if-changed=proto");
+
     use protox::prost::Message;
     use std::path::PathBuf;
 
-    let protos = ["proto/arc/signer/v1/signer.proto"];
+    let protos = [
+        "proto/arc/signer/v1/signer.proto",
+        "proto/arc/signer/v2/signer.proto",
+    ];
     let includes = ["proto"];
 
     // Compile the proto files
@@ -33,7 +38,10 @@ fn main() {
     std::fs::write(&fd_path, fd.encode_to_vec()).expect("Failed to write file descriptor set");
 
     tonic_build::configure()
-        .build_server(false)
+        // Server stubs are generated for tests/version_dispatch.rs, which registers
+        // both arc.signer.v1 and arc.signer.v2 in-process to pin that a v2 client
+        // never issues a v1 RPC. Nothing in the production path constructs a server.
+        .build_server(true)
         .build_client(true)
         .file_descriptor_set_path(fd_path)
         .skip_protoc_run()

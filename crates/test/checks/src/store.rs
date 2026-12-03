@@ -142,6 +142,7 @@ pub fn collect_store_info(store_path: &Path) -> Result<StoreInfo> {
         "proposal_monitor_data",
         "undecided_blocks",
         "pending_proposal_parts",
+        "history_metadata",
     ];
     let all_tables = tx.list_tables().map_err(|e| eyre::eyre!("{e}"))?;
     let unknown_tables: Vec<String> = all_tables

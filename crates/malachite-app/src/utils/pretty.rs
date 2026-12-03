@@ -17,7 +17,7 @@
 use std::fmt;
 use std::ops::RangeInclusive;
 
-use alloy_rpc_types_engine::ExecutionPayloadV3;
+use arc_consensus_types::payload::ArcPayload;
 use arc_signer::PublicKey;
 
 pub struct Pretty<'a, T>(pub &'a T);
@@ -28,41 +28,25 @@ impl fmt::Display for Pretty<'_, PublicKey> {
     }
 }
 
-pub struct PrettyPayload<'a>(pub &'a ExecutionPayloadV3);
+pub struct PrettyPayload<'a>(pub &'a ArcPayload);
 
 impl fmt::Debug for PrettyPayload<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ExecutionPayloadV3")
-            .field(
-                "block_number",
-                &self.0.payload_inner.payload_inner.block_number,
-            )
-            .field("block_hash", &self.0.payload_inner.payload_inner.block_hash)
-            .field(
-                "parent_hash",
-                &self.0.payload_inner.payload_inner.parent_hash,
-            )
-            .field("timestamp", &self.0.payload_inner.payload_inner.timestamp)
-            .field(
-                "transactions_len",
-                &self.0.payload_inner.payload_inner.transactions.len(),
-            )
-            .field("state_root", &self.0.payload_inner.payload_inner.state_root)
-            .field(
-                "fee_recipient",
-                &self.0.payload_inner.payload_inner.fee_recipient,
-            )
-            .field(
-                "receipts_root",
-                &self.0.payload_inner.payload_inner.receipts_root,
-            )
-            .field("gas_limit", &self.0.payload_inner.payload_inner.gas_limit)
-            .field("gas_used", &self.0.payload_inner.payload_inner.gas_used)
-            .field(
-                "base_fee_per_gas",
-                &self.0.payload_inner.payload_inner.base_fee_per_gas,
-            )
-            .field("extra_data", &self.0.payload_inner.payload_inner.extra_data)
+        let payload = self.0;
+        f.debug_struct("ArcPayload")
+            .field("header_version", &payload.header_version())
+            .field("block_number", &payload.execution_block_number())
+            .field("block_hash", &payload.block_hash())
+            .field("parent_hash", &payload.parent_hash())
+            .field("timestamp", &payload.execution_timestamp())
+            .field("transactions_len", &payload.transactions().len())
+            .field("state_root", &payload.state_root())
+            .field("fee_recipient", &payload.fee_recipient())
+            .field("receipts_root", &payload.receipts_root())
+            .field("gas_limit", &payload.gas_limit())
+            .field("gas_used", &payload.gas_used())
+            .field("base_fee_per_gas", &payload.base_fee_per_gas())
+            .field("extra_data", &payload.extra_data())
             .finish()
     }
 }

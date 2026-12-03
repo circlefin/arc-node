@@ -26,6 +26,7 @@ use tracing::{debug, warn};
 use arc_consensus_types::{Height, ProposalPart, ProposalParts, ProposalPartsError, Round};
 use malachitebft_app_channel::app::streaming::{Sequence, StreamId, StreamMessage};
 use malachitebft_app_channel::app::types::PeerId;
+use malachitebft_core_types::Height as _;
 
 /// Maximum number of messages allowed per stream
 ///
@@ -91,15 +92,90 @@ pub enum InsertResult {
     Complete(ProposalParts),
     /// The message was accepted (or silently dropped) but the stream is not yet complete.
     Pending,
-    /// The message belongs to a height below the current one and was dropped.
+    /// The message is outside the pending-proposal window and was dropped.
     ///
-    /// Distinct from [`Pending`](InsertResult::Pending) so callers can treat
-    /// stale gossip (old proposal parts re-circulating on the network) as
-    /// benign, expected noise rather than an in-progress stream, and never as
-    /// peer misbehaviour.
+    /// That is a height below the current one, or above [`max_future_height`].
+    /// Distinct from [`Pending`](InsertResult::Pending) so callers treat it as
+    /// benign gossip rather than an in-progress stream, and never as peer
+    /// misbehaviour. Parts above the window are also counted as
+    /// [`StreamLimitReason::BeyondWindow`]. The key is left open.
     Stale,
     /// The message was rejected due to peer misbehaviour.
     Invalid(InsertError),
+}
+
+/// Why a proposal-part stream hit a limit.
+///
+/// [`StreamLimitReason::BeyondWindow`] counts parts. The other reasons count
+/// evicted streams.
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+pub enum StreamLimitReason {
+    /// Oldest stream of a delivering peer evicted to admit a new one.
+    PerPeerEvict,
+    /// Oldest stream of the busiest peer evicted for the global cap.
+    GlobalEvict,
+    /// Stream removed for exceeding [`MAX_STREAM_AGE`].
+    AgeEvict,
+    /// Part dropped because its stream's height was above the pending window.
+    BeyondWindow,
+}
+
+impl StreamLimitReason {
+    pub const ALL: [Self; 4] = [
+        Self::PerPeerEvict,
+        Self::GlobalEvict,
+        Self::AgeEvict,
+        Self::BeyondWindow,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::PerPeerEvict => "per_peer_evict",
+            Self::GlobalEvict => "global_evict",
+            Self::AgeEvict => "age_evict",
+            Self::BeyondWindow => "beyond_window",
+        }
+    }
+
+    fn index(self) -> usize {
+        Self::ALL
+            .iter()
+            .position(|reason| *reason == self)
+            .expect("every stream limit reason is listed in ALL")
+    }
+}
+
+/// Counts of stream-limit events since the last [`PartStreamsMap::take_events`].
+///
+/// Kept outside Prometheus so [`PartStreamsMap`] stays free of metric types;
+/// the receive handler drains these into labelled counters.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StreamLimitEvents {
+    counts: [u64; 4],
+}
+
+impl StreamLimitEvents {
+    fn bump(&mut self, reason: StreamLimitReason) {
+        let slot = &mut self.counts[reason.index()];
+        *slot = slot.saturating_add(1);
+    }
+
+    /// Count recorded for `reason` since the last drain.
+    pub fn count(self, reason: StreamLimitReason) -> u64 {
+        self.counts[reason.index()]
+    }
+}
+
+/// Highest height still inside the pending-proposal window.
+///
+/// `max_pending_proposals` is at least 1. The window is
+/// `current_height` through `current_height + max_pending_proposals - 1`.
+pub(crate) fn max_future_height(current_height: Height, max_pending_proposals: usize) -> Height {
+    let ahead = max_pending_proposals
+        .checked_sub(1)
+        .expect("max_pending_proposals must be greater than 0");
+    let ahead = u64::try_from(ahead).expect("max_pending_proposals fits in u64");
+    current_height.increment_by(ahead)
 }
 
 /// Reason a stream message was rejected by [`PartStreamsMap::insert`].
@@ -107,7 +183,7 @@ pub enum InsertResult {
 pub enum InsertError {
     /// The stream_id is not exactly [`STREAM_ID_LEN`] bytes.
     InvalidStreamIdLength { actual: usize, expected: usize },
-    /// The stream_id height disagrees with the proposal Init payload height.
+    /// The stream's height disagrees with the proposal Init payload height.
     StreamIdHeightMismatch {
         stream_height: Height,
         init_height: Height,
@@ -131,7 +207,7 @@ impl std::fmt::Display for InsertError {
             } => {
                 write!(
                     f,
-                    "stream_id height {stream_height} does not match Init height {init_height}"
+                    "stream's height {stream_height} does not match Init height {init_height}"
                 )
             }
             InsertError::AssemblyFailed(err) => {
@@ -221,6 +297,8 @@ impl<T> MinHeap<T> {
 }
 
 struct StreamState {
+    /// Delivering peer charged for this stream's resource usage.
+    charged_to: PeerId,
     buffer: MinHeap<ProposalPart>,
     seen_sequences: HashSet<Sequence>,
     expected_messages: usize,
@@ -229,12 +307,6 @@ struct StreamState {
     fin_received: bool,
     is_complete: bool,
     created_at: Instant,
-}
-
-impl Default for StreamState {
-    fn default() -> Self {
-        Self::new()
-    }
 }
 
 enum StreamInsertResult {
@@ -247,8 +319,9 @@ enum StreamInsertResult {
 }
 
 impl StreamState {
-    fn new() -> Self {
+    fn new(charged_to: PeerId) -> Self {
         Self {
+            charged_to,
             buffer: MinHeap::default(),
             seen_sequences: HashSet::default(),
             expected_messages: 0,
@@ -330,13 +403,14 @@ impl StreamState {
     }
 }
 
-/// Map to track active proposal part streams from peers.
+/// Map to track active proposal part streams from authenticated publishers.
 ///
 /// Enforces the following limits:
-/// - [`MAX_STREAMS_PER_PEER`] streams per peer
+/// - [`MAX_STREAMS_PER_PEER`] streams charged to each delivering peer
 /// - [`MAX_MESSAGES_PER_STREAM`] messages per stream
 /// - [`CHUNK_SIZE`] per data chunk
 /// - `max_total_streams` total concurrent streams (= `MAX_STREAMS_PER_PEER * num_validators`)
+/// - Stream_id heights in `[current_height, max_future_height(current_height, max_pending_proposals)]`
 /// - Evict streams older than [`MAX_STREAM_AGE`]
 /// - Immediately evict streams that exceed message or size limits
 /// - Immediately evict streams from previous heights
@@ -349,15 +423,20 @@ impl StreamState {
 /// = 64 MiB * num_validators
 pub struct PartStreamsMap {
     current_height: Height,
+    /// Pending-proposal cap. Streams are admitted through
+    /// [`max_future_height`]`(current_height, max_pending_proposals)`.
+    max_pending_proposals: usize,
     /// `MAX_STREAMS_PER_PEER * num_validators`, floored at
     /// [`MAX_STREAMS_PER_PEER`] during the pre-validator-set startup window.
     max_total_streams: usize,
+    /// Active streams keyed by the authenticated publisher and stream ID.
     streams: BTreeMap<(PeerId, StreamId), StreamState>,
     /// Keys that are terminal — evicted streams, or completed streams whose
     /// proposal was stored, ignored, or rejected. Bounded by
     /// [`MAX_CLOSED_STREAMS`]; the oldest entry is dropped when full.
     closed_keys: LruMap<(PeerId, StreamId), ()>,
     last_eviction: Instant,
+    events: StreamLimitEvents,
 }
 
 impl PartStreamsMap {
@@ -365,7 +444,14 @@ impl PartStreamsMap {
     ///
     /// `num_validators` sets the global stream cap to
     /// `MAX_STREAMS_PER_PEER * num_validators`.
-    pub fn new(current_height: Height, num_validators: usize) -> Self {
+    ///
+    /// `max_pending_proposals` is the pending-proposal cap (at least 1).
+    /// Streams are admitted through [`max_future_height`].
+    pub fn new(
+        current_height: Height,
+        num_validators: usize,
+        max_pending_proposals: usize,
+    ) -> Self {
         Self {
             streams: BTreeMap::new(),
             last_eviction: Instant::now(),
@@ -373,27 +459,39 @@ impl PartStreamsMap {
             #[allow(clippy::cast_possible_truncation)]
             closed_keys: LruMap::new(ByLength::new(MAX_CLOSED_STREAMS as u32)),
             current_height,
+            max_pending_proposals,
             max_total_streams: max_total_streams(num_validators),
+            events: StreamLimitEvents::default(),
         }
     }
 
-    /// Update the current height, purging any tracked streams that are now
-    /// stale so they stop consuming per-peer budget before the age sweep would
-    /// reach them.
+    /// Highest stream's height still inside the pending-proposal window.
+    fn max_allowed_height(&self) -> Height {
+        max_future_height(self.current_height, self.max_pending_proposals)
+    }
+
+    /// Drain stream-limit event counts since the previous drain.
+    pub fn take_events(&mut self) -> StreamLimitEvents {
+        std::mem::take(&mut self.events)
+    }
+
+    /// Update the current height, purging tracked streams below it so they stop
+    /// consuming per-peer budget before the age sweep would reach them.
     /// Height comes from the stream_id (see [`new_stream_id`]); lone non-Init
     /// streams carry no payload height. Purged streams are not added to
     /// `closed_keys`: the up-front height check in [`insert`](Self::insert) is
-    /// idempotent and prevents re-creation.
+    /// idempotent and prevents re-creation. Heights above the pending window
+    /// are refused in `insert` and never occupy a slot.
     pub fn set_current_height(&mut self, height: Height) {
         self.current_height = height;
-        self.remove_stale_streams(height);
+        self.remove_stale_streams();
     }
 
-    /// Remove streams whose height is below the given height.
-    /// Called by `set_current_height` to purge stale streams after a height increase.
-    fn remove_stale_streams(&mut self, height: Height) {
+    /// Remove streams whose height is below the current height.
+    fn remove_stale_streams(&mut self) {
+        let min_height = self.current_height;
         self.streams
-            .retain(|(_, stream_id), _| stream_id.height().is_some_and(|h| h >= height));
+            .retain(|(_, stream_id), _| stream_id.height().is_some_and(|h| h >= min_height));
     }
 
     /// Update the global stream cap after a validator set change.
@@ -408,20 +506,29 @@ impl PartStreamsMap {
         }
     }
 
-    /// Insert a new proposal part message into the map
+    /// Insert a new proposal part message into the map.
     ///
     /// ## Parameters
-    /// - `peer_id`: The ID of the peer sending the message
+    /// - `from`: The peer that delivered the message, used for resource accounting
+    /// - `published_by`: The authenticated publisher, used to group relayed parts
     /// - `msg`: The stream message containing the proposal part
     ///
     /// ## Returns
     /// - [`InsertResult::Complete`] if the stream is complete after insertion
     /// - [`InsertResult::Pending`] if the message was accepted but the stream is not
-    ///   yet complete, or was silently rejected (duplicate, evicted, limit exceeded)
+    ///   yet complete, or was silently rejected (duplicate, closed key)
+    /// - [`InsertResult::Stale`] if the stream's height is outside the
+    ///   pending-proposal window
     /// - [`InsertResult::Invalid`] if the message was rejected due to misbehaviour
-    pub fn insert(&mut self, peer_id: PeerId, msg: StreamMessage<ProposalPart>) -> InsertResult {
+    pub fn insert(
+        &mut self,
+        from: PeerId,
+        published_by: Option<PeerId>,
+        msg: StreamMessage<ProposalPart>,
+    ) -> InsertResult {
+        let publisher = published_by.unwrap_or(from);
         let stream_id = msg.stream_id.clone();
-        let key = (peer_id, stream_id.clone());
+        let key = (publisher, stream_id.clone());
         let actual = stream_id.to_bytes().len();
         if actual != STREAM_ID_LEN {
             self.streams.remove(&key);
@@ -447,7 +554,8 @@ impl PartStreamsMap {
 
         if stream_height < self.current_height {
             debug!(
-                %peer_id,
+                %from,
+                %publisher,
                 %stream_id,
                 %stream_height,
                 current_height = %self.current_height,
@@ -464,6 +572,24 @@ impl PartStreamsMap {
             return InsertResult::Stale;
         }
 
+        let max_allowed = self.max_allowed_height();
+        if stream_height > max_allowed {
+            debug!(
+                %from,
+                %publisher,
+                %stream_id,
+                %stream_height,
+                current_height = %self.current_height,
+                %max_allowed,
+                "Dropping proposal-part stream above pending-proposal window"
+            );
+
+            // Do not store this part. Do not close the stream.
+            // A later copy can still assemble when the window includes this height.
+            self.events.bump(StreamLimitReason::BeyondWindow);
+            return InsertResult::Stale;
+        }
+
         // First, evict any streams that have exceeded MAX_STREAM_AGE
         self.evict_old_streams();
 
@@ -474,35 +600,45 @@ impl PartStreamsMap {
         // Check if this is a new stream
         let is_new_stream = !self.streams.contains_key(&key);
 
-        // If it's a new stream, check if we've exceeded the per-peer limit
-        if is_new_stream {
-            let stream_count = self.peer_streams_count(peer_id);
-            if stream_count >= MAX_STREAMS_PER_PEER {
-                warn!(
-                    %peer_id,
-                    %stream_count,
-                    max = MAX_STREAMS_PER_PEER,
-                    "Peer exceeded maximum number of concurrent streams, rejecting new stream"
-                );
+        // If the peer is at its cap, close its oldest stream after this part is kept.
+        // The close applies on every relay. A later part of that stream cannot open the slot again.
+        // Global-cap victim is chosen before the insert so the stream just admitted is
+        // not counted (and cannot win a busiest-peer tie against itself).
+        let (preempt, global_victim) = if is_new_stream {
+            let (stream_count, oldest) = self.peer_stream_count_and_oldest(from);
+            let preempt = if stream_count >= MAX_STREAMS_PER_PEER {
+                Some(oldest.expect("peer at the stream cap has an oldest stream"))
+            } else {
+                None
+            };
+            let global_victim = if self.streams.len() >= self.max_total_streams {
+                self.global_cap_victim()
+            } else {
+                None
+            };
+            (preempt, global_victim)
+        } else {
+            (None, None)
+        };
 
-                return InsertResult::Pending;
-            }
-
-            // Check if we've exceeded the total streams limit
-            if self.streams.len() >= self.max_total_streams {
-                self.evict_oldest_stream();
-            }
-        }
-
-        let state = self.streams.entry(key.clone()).or_default();
+        let state = self
+            .streams
+            .entry(key.clone())
+            .or_insert_with(|| StreamState::new(from));
 
         // Insert the message into the stream state.
         let result = state.insert(msg);
 
         let parts = match result {
-            StreamInsertResult::Duplicate => return InsertResult::Pending,
+            StreamInsertResult::Duplicate => {
+                self.apply_deferred_evictions(from, &key, preempt, global_victim);
+                return InsertResult::Pending;
+            }
 
-            StreamInsertResult::Incomplete(None) => return InsertResult::Pending,
+            StreamInsertResult::Incomplete(None) => {
+                self.apply_deferred_evictions(from, &key, preempt, global_victim);
+                return InsertResult::Pending;
+            }
 
             StreamInsertResult::Incomplete(Some(init_height)) => {
                 if init_height != stream_height {
@@ -512,12 +648,14 @@ impl PartStreamsMap {
                         init_height,
                     });
                 }
+                self.apply_deferred_evictions(from, &key, preempt, global_victim);
                 return InsertResult::Pending;
             }
 
             StreamInsertResult::ExceededMaxMessages => {
                 warn!(
-                    %peer_id,
+                    %from,
+                    %publisher,
                     %stream_id,
                     message_count = state.message_count,
                     max = MAX_MESSAGES_PER_STREAM,
@@ -530,7 +668,8 @@ impl PartStreamsMap {
 
             StreamInsertResult::InvalidFinSequence(sequence) => {
                 warn!(
-                    %peer_id,
+                    %from,
+                    %publisher,
                     %stream_id,
                     sequence,
                     max = MAX_MESSAGES_PER_STREAM,
@@ -543,7 +682,8 @@ impl PartStreamsMap {
 
             StreamInsertResult::ExceededMaxChunkSize(actual) => {
                 warn!(
-                    %peer_id,
+                    %from,
+                    %publisher,
                     %stream_id,
                     actual,
                     max = CHUNK_SIZE,
@@ -603,17 +743,24 @@ impl PartStreamsMap {
     /// table was full), because a later copy could still become storable.
     ///
     /// Shares the bounded [`MAX_CLOSED_STREAMS`] LRU with evicted streams.
-    pub fn mark_closed(&mut self, peer_id: PeerId, stream_id: StreamId) {
-        self.closed_keys.insert((peer_id, stream_id), ());
+    pub fn mark_closed(&mut self, publisher: PeerId, stream_id: StreamId) {
+        self.closed_keys.insert((publisher, stream_id), ());
     }
 
     /// Test-only: whether a key has been recorded as closed (evicted or
     /// terminally completed). Lets sibling-module tests observe `mark_closed`.
     #[cfg(test)]
-    pub(crate) fn is_closed(&self, peer_id: PeerId, stream_id: &StreamId) -> bool {
+    pub(crate) fn is_closed(&self, publisher: PeerId, stream_id: &StreamId) -> bool {
         self.closed_keys
-            .peek(&(peer_id, stream_id.clone()))
+            .peek(&(publisher, stream_id.clone()))
             .is_some()
+    }
+
+    /// Test-only: number of active streams. Lets sibling-module tests observe
+    /// that beyond-window parts never open a slot.
+    #[cfg(test)]
+    pub(crate) fn active_stream_count(&self) -> usize {
+        self.streams.len()
     }
 
     /// Evict streams that have exceeded MAX_STREAM_AGE
@@ -638,10 +785,33 @@ impl PartStreamsMap {
             .collect();
 
         // Evict the identified streams
-        for key @ (peer_id, stream_id) in &keys_to_remove {
-            warn!(%peer_id, %stream_id, "Evicting stream due to age timeout");
+        for key @ (publisher, stream_id) in &keys_to_remove {
+            warn!(%publisher, %stream_id, "Evicting stream due to age timeout");
+            self.events.bump(StreamLimitReason::AgeEvict);
             self.evict(key);
         }
+    }
+
+    /// Key of the oldest stream on the peer with the most active streams.
+    ///
+    /// Targets the busiest peer so no single peer can push others out via the
+    /// global cap. Callers that admit a new stream must invoke this before the
+    /// insert so the new stream is not counted.
+    fn global_cap_victim(&self) -> Option<(PeerId, StreamId)> {
+        let charged_to = self.busiest_peer()?;
+        self.oldest_stream_of(charged_to)
+    }
+
+    /// Evict `key` for a global-cap breach and record the metric.
+    fn evict_for_global_cap(&mut self, key: &(PeerId, StreamId)) {
+        let Some(state) = self.streams.get(key) else {
+            return;
+        };
+        let charged_to = state.charged_to;
+        let (publisher, stream_id) = key;
+        warn!(%charged_to, %publisher, %stream_id, "Evicting oldest stream from peer with most streams");
+        self.events.bump(StreamLimitReason::GlobalEvict);
+        self.evict(key);
     }
 
     /// Evict the oldest stream from the peer with the most active streams.
@@ -649,16 +819,10 @@ impl PartStreamsMap {
     /// Targets the busiest peer so no single peer can push others out via the
     /// global cap.
     fn evict_oldest_stream(&mut self) {
-        let peer_id = self.busiest_peer();
-        let Some(peer_id) = peer_id else { return };
-
-        let key = self.oldest_stream_of(peer_id);
-        let Some(ref key @ (ref peer_id, ref stream_id)) = key else {
+        let Some(key) = self.global_cap_victim() else {
             return;
         };
-
-        warn!(%peer_id, %stream_id, "Evicting oldest stream from peer with most streams");
-        self.evict(key);
+        self.evict_for_global_cap(&key);
     }
 
     /// Return the peer with the most active streams, if any.
@@ -667,10 +831,10 @@ impl PartStreamsMap {
     /// ordering rather than by hash-map iteration order.
     fn busiest_peer(&self) -> Option<PeerId> {
         let mut counts: BTreeMap<PeerId, usize> = BTreeMap::new();
-        for (pid, _) in self.streams.keys() {
+        for state in self.streams.values() {
             #[allow(clippy::arithmetic_side_effects)]
             {
-                *counts.entry(*pid).or_default() += 1;
+                *counts.entry(state.charged_to).or_default() += 1;
             }
         }
         counts
@@ -679,32 +843,85 @@ impl PartStreamsMap {
             .map(|(pid, _)| pid)
     }
 
-    /// Count active streams for a given peer
+    /// Count active streams for a given peer. Test-only: production insert uses
+    /// [`Self::peer_stream_count_and_oldest`].
+    #[cfg(test)]
     fn peer_streams_count(&self, peer_id: PeerId) -> usize {
-        self.streams
-            .keys()
-            .filter(|(pid, _)| *pid == peer_id)
-            .count()
+        self.peer_stream_count_and_oldest(peer_id).0
+    }
+
+    /// Count a peer's streams and return the key of the oldest one.
+    fn peer_stream_count_and_oldest(&self, peer_id: PeerId) -> (usize, Option<(PeerId, StreamId)>) {
+        let mut count = 0usize;
+        let mut oldest: Option<(&(PeerId, StreamId), Instant)> = None;
+        for (key, state) in &self.streams {
+            if state.charged_to != peer_id {
+                continue;
+            }
+            count = count.saturating_add(1);
+            match oldest {
+                Some((_, created_at)) if state.created_at >= created_at => {}
+                _ => oldest = Some((key, state.created_at)),
+            }
+        }
+        (count, oldest.map(|(key, _)| key.clone()))
+    }
+
+    fn apply_deferred_evictions(
+        &mut self,
+        from: PeerId,
+        new_key: &(PeerId, StreamId),
+        victim: Option<(PeerId, StreamId)>,
+        global_victim: Option<(PeerId, StreamId)>,
+    ) {
+        if !self.streams.contains_key(new_key) {
+            return;
+        }
+        // Check if the peer is at its cap and evict the oldest stream if so.
+        if let Some(victim) = victim {
+            let (stream_count, _) = self.peer_stream_count_and_oldest(from);
+            if stream_count > MAX_STREAMS_PER_PEER {
+                warn!(
+                    %from,
+                    %stream_count,
+                    max = MAX_STREAMS_PER_PEER,
+                    evicted_publisher = %victim.0,
+                    evicted_stream_id = %victim.1,
+                    "Peer at concurrent stream cap, evicting oldest stream to admit new one"
+                );
+                self.events.bump(StreamLimitReason::PerPeerEvict);
+                self.evict(&victim);
+            }
+        }
+        // Evict the pre-selected global victim only when the new stream was
+        // retained and the map is still over cap (a per-peer eviction may
+        // already have restored the invariant).
+        if let Some(ref key) = global_victim {
+            if self.streams.contains_key(new_key)
+                && self.streams.contains_key(key)
+                && self.streams.len() > self.max_total_streams
+            {
+                self.evict_for_global_cap(key);
+            }
+        }
     }
 
     /// Return the key of the oldest stream belonging to `peer_id`, if any.
     fn oldest_stream_of(&self, peer_id: PeerId) -> Option<(PeerId, StreamId)> {
-        self.streams
-            .iter()
-            .filter(|((pid, _), _)| *pid == peer_id)
-            .min_by_key(|(_, state)| state.created_at)
-            .map(|(key, _)| key.clone())
+        self.peer_stream_count_and_oldest(peer_id).1
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use arc_consensus_types::codec::{network::NetCodec, Codec};
     use arc_consensus_types::signing::Signature;
     use arc_consensus_types::{Address, Height, ProposalData, ProposalFin, ProposalInit, Round};
     use malachitebft_app_channel::app::streaming::StreamContent;
     use proptest::prelude::*;
 
     use super::*;
+    use crate::hardcoded_config::consensus::p2p::PROPOSAL_PARTS_MAX_SIZE;
 
     /// Default validator count for tests. Large enough that the global cap
     /// (`MAX_STREAMS_PER_PEER * NUM_VALIDATORS`) does not interfere with
@@ -724,7 +941,21 @@ mod tests {
             peer_id: PeerId,
             msg: StreamMessage<ProposalPart>,
         ) -> Option<ProposalParts> {
-            match self.insert(peer_id, msg) {
+            match self.insert(peer_id, None, msg) {
+                InsertResult::Complete(parts) => Some(parts),
+                InsertResult::Pending | InsertResult::Stale => None,
+                InsertResult::Invalid(e) => panic!("unexpected InsertError: {e}"),
+            }
+        }
+
+        /// Test-only wrapper for a message relayed by a peer other than its publisher.
+        fn must_insert_relayed(
+            &mut self,
+            from: PeerId,
+            publisher: PeerId,
+            msg: StreamMessage<ProposalPart>,
+        ) -> Option<ProposalParts> {
+            match self.insert(from, Some(publisher), msg) {
                 InsertResult::Complete(parts) => Some(parts),
                 InsertResult::Pending | InsertResult::Stale => None,
                 InsertResult::Invalid(e) => panic!("unexpected InsertError: {e}"),
@@ -754,10 +985,14 @@ mod tests {
     }
 
     fn make_init_part() -> ProposalPart {
+        make_init_part_at(Height::new(1))
+    }
+
+    fn make_init_part_at(height: Height) -> ProposalPart {
         ProposalPart::Init(ProposalInit {
-            height: Height::new(1),
+            height,
             round: Round::new(0),
-            pol_round: Round::new(0),
+            pol_round: Round::Nil,
             proposer: Address::new([0xa; 20]),
         })
     }
@@ -794,6 +1029,45 @@ mod tests {
         })
     }
 
+    /// Sequences 1..=3 of a proposal, all delivered by `relay`.
+    fn finish_relayed(
+        map: &mut PartStreamsMap,
+        relay: PeerId,
+        publisher: PeerId,
+        stream_id: &StreamId,
+    ) -> Option<ProposalParts> {
+        assert!(map
+            .must_insert_relayed(
+                relay,
+                publisher,
+                make_message(stream_id, 1, make_data_part(1)),
+            )
+            .is_none());
+        assert!(map
+            .must_insert_relayed(
+                relay,
+                publisher,
+                make_message(stream_id, 2, make_fin_part()),
+            )
+            .is_none());
+        map.must_insert_relayed(relay, publisher, make_fin_message(stream_id, 3))
+    }
+
+    /// Init through `first_relay`, the rest through `rest_relay`.
+    fn assemble_via_two_relays(
+        map: &mut PartStreamsMap,
+        first_relay: PeerId,
+        rest_relay: PeerId,
+        publisher: PeerId,
+        stream_id: &StreamId,
+        init: ProposalPart,
+    ) -> Option<ProposalParts> {
+        assert!(map
+            .must_insert_relayed(first_relay, publisher, make_message(stream_id, 0, init),)
+            .is_none());
+        finish_relayed(map, rest_relay, publisher, stream_id)
+    }
+
     // --- Unit Tests ---
 
     #[test]
@@ -801,7 +1075,7 @@ mod tests {
         let peer_1 = PeerId::random();
         let stream_1 = make_stream_id(101);
 
-        let mut map = PartStreamsMap::new(Height::new(1), NUM_VALIDATORS);
+        let mut map = PartStreamsMap::new(Height::new(1), NUM_VALIDATORS, 1);
         let msg = make_message(&stream_1, 0, make_init_part());
 
         let result = map.must_insert(peer_1, msg);
@@ -814,11 +1088,25 @@ mod tests {
     }
 
     #[test]
+    fn test_max_chunk_encoding_fits_proposal_parts_topic_limit() {
+        let stream = make_stream_id(101);
+        let message = make_message(&stream, 0, make_data_part_with_size(CHUNK_SIZE));
+        let encoded = NetCodec.encode(&message).expect("message should encode");
+        let encoded_len = u64::try_from(encoded.len()).expect("encoded length should fit in u64");
+
+        assert!(
+            encoded_len <= PROPOSAL_PARTS_MAX_SIZE.as_u64(),
+            "encoded proposal part is {encoded_len} bytes, above the {}-byte topic limit",
+            PROPOSAL_PARTS_MAX_SIZE.as_u64(),
+        );
+    }
+
+    #[test]
     fn test_insert_in_order_completes_and_removes_stream() {
         let peer_1 = PeerId::random();
         let stream_1 = make_stream_id(101);
 
-        let mut map = PartStreamsMap::new(Height::new(1), NUM_VALIDATORS);
+        let mut map = PartStreamsMap::new(Height::new(1), NUM_VALIDATORS, 1);
         let init_msg = make_message(&stream_1, 0, make_init_part());
         let data_msg = make_message(&stream_1, 1, make_data_part(42));
         let data_fin_msg = make_message(&stream_1, 2, make_fin_part());
@@ -846,6 +1134,452 @@ mod tests {
     }
 
     #[test]
+    fn test_relayed_parts_from_one_publisher_complete_one_stream() {
+        let publisher = PeerId::random();
+        let relays = [PeerId::random(), PeerId::random(), PeerId::random()];
+        let stream = make_stream_id(101);
+        let mut map = PartStreamsMap::new(Height::new(1), NUM_VALIDATORS, 1);
+
+        assert!(map
+            .must_insert_relayed(
+                relays[0],
+                publisher,
+                make_message(&stream, 0, make_init_part()),
+            )
+            .is_none());
+        assert!(map
+            .must_insert_relayed(
+                relays[1],
+                publisher,
+                make_message(&stream, 1, make_fin_part()),
+            )
+            .is_none());
+        assert!(map
+            .must_insert_relayed(relays[2], publisher, make_fin_message(&stream, 2))
+            .is_some());
+        assert!(map.streams.is_empty());
+    }
+
+    #[test]
+    fn test_same_stream_id_from_different_publishers_stays_separate() {
+        let relay = PeerId::random();
+        let publisher_1 = PeerId::random();
+        let publisher_2 = PeerId::random();
+        let stream = make_stream_id(101);
+        let mut map = PartStreamsMap::new(Height::new(1), NUM_VALIDATORS, 1);
+
+        assert!(map
+            .must_insert_relayed(
+                relay,
+                publisher_1,
+                make_message(&stream, 0, make_init_part()),
+            )
+            .is_none());
+        assert!(map
+            .must_insert_relayed(
+                relay,
+                publisher_2,
+                make_message(&stream, 0, make_init_part()),
+            )
+            .is_none());
+
+        assert_eq!(map.streams.len(), 2);
+        assert!(map.streams.contains_key(&(publisher_1, stream.clone())));
+        assert!(map.streams.contains_key(&(publisher_2, stream)));
+    }
+
+    #[test]
+    fn test_relayed_streams_are_limited_by_delivering_peer() {
+        let relay = PeerId::random();
+        let mut map = PartStreamsMap::new(Height::new(1), NUM_VALIDATORS, 1);
+
+        let mut publishers = Vec::new();
+        let mut stream_ids = Vec::new();
+        for i in 0..MAX_STREAMS_PER_PEER {
+            let publisher = PeerId::random();
+            let stream = make_stream_id(i as u8);
+            assert!(map
+                .must_insert_relayed(relay, publisher, make_message(&stream, 0, make_init_part()),)
+                .is_none());
+            publishers.push(publisher);
+            stream_ids.push(stream);
+        }
+        assert_eq!(map.peer_streams_count(relay), MAX_STREAMS_PER_PEER);
+
+        let new_publisher = PeerId::random();
+        let new_stream = make_stream_id(255);
+        assert!(map
+            .must_insert_relayed(
+                relay,
+                new_publisher,
+                make_message(&new_stream, 0, make_init_part()),
+            )
+            .is_none());
+        assert_eq!(map.streams.len(), MAX_STREAMS_PER_PEER);
+        assert_eq!(map.peer_streams_count(relay), MAX_STREAMS_PER_PEER);
+        assert!(
+            !map.streams
+                .contains_key(&(publishers[0], stream_ids[0].clone())),
+            "oldest stream charged to the relay should be evicted"
+        );
+        assert!(map.streams.contains_key(&(new_publisher, new_stream)));
+        assert_eq!(map.take_events().count(StreamLimitReason::PerPeerEvict), 1);
+    }
+
+    /// Far-future incomplete streams must not fill a relay's budget: an honest
+    /// current-height proposal whose first part arrives through that relay still
+    /// completes when the rest arrive through another.
+    #[test]
+    fn test_far_future_junk_does_not_block_honest_relayed_proposal() {
+        let relay_a = PeerId::random();
+        let relay_b = PeerId::random();
+        let junk_publisher = PeerId::random();
+        let honest_publisher = PeerId::random();
+        let mut map = PartStreamsMap::new(Height::new(1), NUM_VALIDATORS, 1);
+
+        for nonce in 0..MAX_STREAMS_PER_PEER as u32 {
+            let junk_id = new_stream_id(Height::new(1_000_000), Round::new(0), nonce);
+            assert!(
+                matches!(
+                    map.insert(
+                        relay_a,
+                        Some(junk_publisher),
+                        make_message(&junk_id, 1, make_data_part(nonce as u8)),
+                    ),
+                    InsertResult::Stale
+                ),
+                "far-future stream must be rejected before taking a slot"
+            );
+        }
+        assert_eq!(map.peer_streams_count(relay_a), 0);
+        assert_eq!(
+            map.take_events().count(StreamLimitReason::BeyondWindow),
+            MAX_STREAMS_PER_PEER as u64
+        );
+
+        let honest = new_stream_id(Height::new(1), Round::new(0), 0);
+        assert!(
+            assemble_via_two_relays(
+                &mut map,
+                relay_a,
+                relay_b,
+                honest_publisher,
+                &honest,
+                make_init_part(),
+            )
+            .is_some(),
+            "honest proposal must assemble after far-future junk was refused"
+        );
+        assert!(map.streams.is_empty());
+    }
+
+    /// Current-height junk that fills a relay is displaced when an honest stream
+    /// arrives through the same relay: the oldest junk is evicted and the honest
+    /// stream still completes via a second relay for its later parts.
+    #[test]
+    fn test_per_peer_cap_evicts_oldest_so_honest_stream_assembles() {
+        let relay_a = PeerId::random();
+        let relay_b = PeerId::random();
+        let honest_publisher = PeerId::random();
+        let mut map = PartStreamsMap::new(Height::new(1), NUM_VALIDATORS, 1);
+
+        for i in 0..MAX_STREAMS_PER_PEER {
+            assert!(map
+                .must_insert_relayed(
+                    relay_a,
+                    PeerId::random(),
+                    make_message(&make_stream_id(i as u8), 0, make_init_part()),
+                )
+                .is_none());
+        }
+        assert_eq!(map.peer_streams_count(relay_a), MAX_STREAMS_PER_PEER);
+
+        let honest = make_stream_id(200);
+        assert!(map
+            .must_insert_relayed(
+                relay_a,
+                honest_publisher,
+                make_message(&honest, 0, make_init_part()),
+            )
+            .is_none());
+        assert_eq!(map.peer_streams_count(relay_a), MAX_STREAMS_PER_PEER);
+        assert_eq!(map.take_events().count(StreamLimitReason::PerPeerEvict), 1);
+
+        assert!(
+            finish_relayed(&mut map, relay_b, honest_publisher, &honest).is_some(),
+            "honest stream must complete after displacing oldest junk on relay_a"
+        );
+    }
+
+    /// Preempting a stream at the per-peer cap closes its publisher key, so
+    /// later parts through any relay cannot reopen the slot.
+    #[test]
+    fn test_per_peer_preemption_closes_publisher_key_on_every_relay() {
+        let relay_a = PeerId::random();
+        let relay_b = PeerId::random();
+        let mut map = PartStreamsMap::new(Height::new(1), NUM_VALIDATORS, 1);
+
+        let mut open = Vec::new();
+        for i in 0..MAX_STREAMS_PER_PEER {
+            let publisher = PeerId::random();
+            let stream = make_stream_id(i as u8);
+            assert!(map
+                .must_insert_relayed(
+                    relay_a,
+                    publisher,
+                    make_message(&stream, 0, make_init_part()),
+                )
+                .is_none());
+            open.push((publisher, stream));
+        }
+
+        let admitted_publisher = PeerId::random();
+        let admitted = make_stream_id(255);
+        assert!(map
+            .must_insert_relayed(
+                relay_a,
+                admitted_publisher,
+                make_message(&admitted, 0, make_init_part()),
+            )
+            .is_none());
+
+        let displaced = open
+            .iter()
+            .find(|(publisher, stream)| map.is_closed(*publisher, stream))
+            .expect("preemption closes the oldest publisher key");
+        assert_eq!(
+            open.iter()
+                .filter(|(publisher, stream)| map.is_closed(*publisher, stream))
+                .count(),
+            1
+        );
+
+        let (displaced_publisher, displaced_stream) = displaced.clone();
+        assert!(
+            finish_relayed(&mut map, relay_b, displaced_publisher, &displaced_stream).is_none(),
+            "a second relay cannot resume a preempted stream"
+        );
+        assert!(!map
+            .streams
+            .contains_key(&(displaced_publisher, displaced_stream)));
+        assert_eq!(map.peer_streams_count(relay_a), MAX_STREAMS_PER_PEER);
+        assert!(map.streams.contains_key(&(admitted_publisher, admitted)));
+    }
+
+    /// A first part that is not kept must not close another stream. The peer is
+    /// already at the cap with streams that have no Init, so a retained part
+    /// would preempt one of them.
+    #[test]
+    fn test_rejected_first_part_does_not_preempt_oldest_stream() {
+        let bad_parts: Vec<fn(&StreamId) -> StreamMessage<ProposalPart>> = vec![
+            |stream| {
+                let mut init = make_init_part();
+                if let ProposalPart::Init(ref mut header) = init {
+                    header.height = Height::new(3);
+                }
+                make_message(stream, 0, init)
+            },
+            |stream| make_fin_message(stream, MAX_MESSAGES_PER_STREAM as u64),
+            |stream| make_message(stream, 0, make_data_part_with_size(CHUNK_SIZE + 1)),
+        ];
+
+        for make_bad in bad_parts {
+            let peer = PeerId::random();
+            let mut map = PartStreamsMap::new(Height::new(1), NUM_VALIDATORS, 1);
+            let mut ids = Vec::new();
+            for i in 0..MAX_STREAMS_PER_PEER {
+                let stream = make_stream_id(i as u8);
+                assert!(map
+                    .must_insert(peer, make_message(&stream, 0, make_init_part()))
+                    .is_none());
+                ids.push(stream);
+            }
+            let oldest = ids[0].clone();
+            let oldest_key = (peer, oldest.clone());
+            map.streams.get_mut(&oldest_key).unwrap().created_at =
+                Instant::now() - Duration::from_secs(30);
+
+            let bad_id = make_stream_id(255);
+            let result = map.insert(peer, None, make_bad(&bad_id));
+            assert!(
+                matches!(result, InsertResult::Pending | InsertResult::Invalid(_)),
+                "a rejected first part is not a completed stream"
+            );
+            assert!(
+                map.streams.contains_key(&oldest_key),
+                "a rejected first part must leave the oldest stream in place"
+            );
+            assert!(
+                !map.is_closed(peer, &oldest),
+                "a rejected first part must not close the oldest publisher key"
+            );
+            assert!(!map.streams.contains_key(&(peer, bad_id)));
+            assert_eq!(map.peer_streams_count(peer), MAX_STREAMS_PER_PEER);
+            assert_eq!(map.take_events().count(StreamLimitReason::PerPeerEvict), 0);
+        }
+    }
+
+    /// Current-height Data-only junk that fills a relay is displaced when an
+    /// honest stream arrives through the same relay: the oldest junk is closed
+    /// and the honest stream still completes via a second relay.
+    #[test]
+    fn test_per_peer_cap_evicts_data_only_junk_so_honest_stream_assembles() {
+        let relay_a = PeerId::random();
+        let relay_b = PeerId::random();
+        let honest_publisher = PeerId::random();
+        let mut map = PartStreamsMap::new(Height::new(1), NUM_VALIDATORS, 1);
+
+        for i in 0..MAX_STREAMS_PER_PEER {
+            assert!(map
+                .must_insert_relayed(
+                    relay_a,
+                    PeerId::random(),
+                    make_message(&make_stream_id(i as u8), 1, make_data_part(i as u8)),
+                )
+                .is_none());
+        }
+        assert_eq!(map.peer_streams_count(relay_a), MAX_STREAMS_PER_PEER);
+
+        let honest = make_stream_id(200);
+        assert!(
+            assemble_via_two_relays(
+                &mut map,
+                relay_a,
+                relay_b,
+                honest_publisher,
+                &honest,
+                make_init_part(),
+            )
+            .is_some(),
+            "honest proposal must assemble after displacing Data-only junk on relay_a"
+        );
+        assert_eq!(map.peer_streams_count(relay_a), MAX_STREAMS_PER_PEER - 1);
+        assert_eq!(map.take_events().count(StreamLimitReason::PerPeerEvict), 1);
+    }
+
+    /// The pending window is inclusive at `max_future_height` and refuses the
+    /// next height without opening a slot.
+    #[test]
+    fn test_pending_window_admits_max_future_height_and_refuses_the_next() {
+        let current = Height::new(1);
+        let max_pending = 4usize;
+        assert_eq!(max_future_height(current, max_pending), Height::new(4));
+
+        let relay = PeerId::random();
+        let publisher = PeerId::random();
+        let mut map = PartStreamsMap::new(current, NUM_VALIDATORS, max_pending);
+        let at_edge = new_stream_id(Height::new(4), Round::new(0), 0);
+        assert!(matches!(
+            map.insert(
+                relay,
+                Some(publisher),
+                make_message(&at_edge, 0, make_init_part_at(Height::new(4))),
+            ),
+            InsertResult::Pending
+        ));
+        assert_eq!(map.active_stream_count(), 1);
+        assert!(map.streams.contains_key(&(publisher, at_edge)));
+
+        let past_publisher = PeerId::random();
+        let past = new_stream_id(Height::new(5), Round::new(0), 1);
+        assert!(matches!(
+            map.insert(
+                relay,
+                Some(past_publisher),
+                make_message(&past, 1, make_data_part(1)),
+            ),
+            InsertResult::Stale
+        ));
+        assert_eq!(map.active_stream_count(), 1);
+        assert!(!map.is_closed(past_publisher, &past));
+        assert_eq!(map.take_events().count(StreamLimitReason::BeyondWindow), 1);
+    }
+
+    /// Incomplete streams at the old height are purged on height advance, so a
+    /// relay's budget is free for a new honest stream. Far-future parts never
+    /// enter (covered by `test_far_future_junk_does_not_block_honest_relayed_proposal`).
+    #[test]
+    fn test_height_advance_purges_old_streams_and_frees_relay() {
+        let relay_a = PeerId::random();
+        let relay_b = PeerId::random();
+        let mut map = PartStreamsMap::new(Height::new(1), NUM_VALIDATORS, 1);
+
+        for nonce in 0..MAX_STREAMS_PER_PEER as u32 {
+            let id = new_stream_id(Height::new(1), Round::new(0), nonce);
+            assert!(map
+                .must_insert_relayed(
+                    relay_a,
+                    PeerId::random(),
+                    make_message(&id, 1, make_data_part(nonce as u8)),
+                )
+                .is_none());
+        }
+        assert_eq!(map.peer_streams_count(relay_a), MAX_STREAMS_PER_PEER);
+
+        for h in 2..=5u64 {
+            map.set_current_height(Height::new(h));
+            assert_eq!(
+                map.peer_streams_count(relay_a),
+                0,
+                "streams below the new height must be purged"
+            );
+
+            let honest_publisher = PeerId::random();
+            let honest = new_stream_id(Height::new(h), Round::new(0), 0);
+            assert!(
+                assemble_via_two_relays(
+                    &mut map,
+                    relay_a,
+                    relay_b,
+                    honest_publisher,
+                    &honest,
+                    make_init_part_at(Height::new(h)),
+                )
+                .is_some(),
+                "honest stream at height {h} must assemble after purge"
+            );
+        }
+    }
+
+    /// A stream_id inside the pending window is admitted, and advancing height
+    /// does not purge it while it remains covered. Once current passes it, it
+    /// is removed.
+    #[test]
+    fn test_in_window_future_stream_survives_height_advance_while_covered() {
+        let relay = PeerId::random();
+        let publisher = PeerId::random();
+        // max_pending_proposals = 4 → at height 1, heights 1..=4 are allowed.
+        let mut map = PartStreamsMap::new(Height::new(1), NUM_VALIDATORS, 4);
+        let stream = new_stream_id(Height::new(4), Round::new(0), 0);
+
+        assert!(map
+            .must_insert_relayed(
+                relay,
+                publisher,
+                make_message(&stream, 0, make_init_part_at(Height::new(4))),
+            )
+            .is_none());
+        assert_eq!(map.streams.len(), 1);
+
+        map.set_current_height(Height::new(2));
+        assert_eq!(
+            map.streams.len(),
+            1,
+            "height 4 is still inside window [2, 5]"
+        );
+
+        map.set_current_height(Height::new(4));
+        assert_eq!(map.streams.len(), 1, "height 4 is still the current height");
+
+        map.set_current_height(Height::new(5));
+        assert_eq!(
+            map.streams.len(),
+            0,
+            "height 4 falls below current and is purged"
+        );
+    }
+
+    #[test]
     fn test_insert_out_of_order_completes_and_removes_stream() {
         let peer_1 = PeerId::random();
         let stream_1 = make_stream_id(101);
@@ -866,7 +1600,7 @@ mod tests {
 
         // Test all permutations of message order
         for perm in parts.iter().permutations(parts.len()) {
-            let mut map = PartStreamsMap::new(Height::new(1), NUM_VALIDATORS);
+            let mut map = PartStreamsMap::new(Height::new(1), NUM_VALIDATORS, 1);
 
             // Insert all but the last message
             for msg in &perm[..3] {
@@ -893,7 +1627,7 @@ mod tests {
         let peer = PeerId::random();
         let stream = make_stream_id(101);
 
-        let mut map = PartStreamsMap::new(Height::new(1), NUM_VALIDATORS);
+        let mut map = PartStreamsMap::new(Height::new(1), NUM_VALIDATORS, 1);
 
         // First Init
         assert!(map
@@ -906,7 +1640,7 @@ mod tests {
             .is_none());
 
         // Complete the stream
-        let result = map.insert(peer, make_fin_message(&stream, 2));
+        let result = map.insert(peer, None, make_fin_message(&stream, 2));
 
         // Insert fails with DuplicatePart("Init")
         assert!(matches!(
@@ -926,7 +1660,7 @@ mod tests {
         let peer = PeerId::random();
         let stream = make_stream_id(101);
 
-        let mut map = PartStreamsMap::new(Height::new(1), NUM_VALIDATORS);
+        let mut map = PartStreamsMap::new(Height::new(1), NUM_VALIDATORS, 1);
 
         // Init
         assert!(map
@@ -944,7 +1678,7 @@ mod tests {
             .is_none());
 
         // Complete the stream
-        let result = map.insert(peer, make_fin_message(&stream, 3));
+        let result = map.insert(peer, None, make_fin_message(&stream, 3));
 
         // Insert fails with DuplicatePart("Fin")
         assert!(matches!(
@@ -964,7 +1698,7 @@ mod tests {
         let peer_1 = PeerId::random();
         let stream_1 = make_stream_id(101);
 
-        let mut map = PartStreamsMap::new(Height::new(1), NUM_VALIDATORS);
+        let mut map = PartStreamsMap::new(Height::new(1), NUM_VALIDATORS, 1);
         let init_msg = make_message(&stream_1, 0, make_init_part());
         let data_msg = make_message(&stream_1, 1, make_data_part(42));
         let data_msg_duplicate = make_message(&stream_1, 1, make_data_part(99)); // Same seq
@@ -996,7 +1730,7 @@ mod tests {
         let peer_1 = PeerId::random();
         let stream_1 = make_stream_id(101);
 
-        let mut map = PartStreamsMap::new(Height::new(1), NUM_VALIDATORS);
+        let mut map = PartStreamsMap::new(Height::new(1), NUM_VALIDATORS, 1);
         let init_msg = make_message(&stream_1, 0, make_init_part());
         // Sequence 1 is missing
         let fin_msg = make_message(&stream_1, 2, make_fin_part());
@@ -1021,7 +1755,7 @@ mod tests {
         let stream_1 = make_stream_id(101);
         let stream_2 = make_stream_id(202);
 
-        let mut map = PartStreamsMap::new(Height::new(1), NUM_VALIDATORS);
+        let mut map = PartStreamsMap::new(Height::new(1), NUM_VALIDATORS, 1);
 
         // Messages for two different streams
         let s1_init = make_message(&stream_1, 0, make_init_part());
@@ -1069,9 +1803,8 @@ mod tests {
     #[test]
     fn test_per_peer_stream_limit() {
         let peer_1 = PeerId::random();
-        let mut map = PartStreamsMap::new(Height::new(1), NUM_VALIDATORS);
+        let mut map = PartStreamsMap::new(Height::new(1), NUM_VALIDATORS, 1);
 
-        // Create MAX_STREAMS_PER_PEER streams
         for i in 0..MAX_STREAMS_PER_PEER {
             let stream = make_stream_id(i as u8);
             let msg = make_message(&stream, 0, make_init_part());
@@ -1087,26 +1820,30 @@ mod tests {
             "Should have exactly MAX_STREAMS_PER_PEER streams"
         );
 
-        // Try to create one more stream - should be rejected
+        // One more stream: the oldest is evicted so the new one is admitted.
         let overflow_stream = make_stream_id(255);
         let overflow_msg = make_message(&overflow_stream, 0, make_init_part());
-        let result = map.must_insert(peer_1, overflow_msg);
-
         assert!(
-            result.is_none(),
-            "Should reject stream exceeding per-peer limit"
+            map.must_insert(peer_1, overflow_msg).is_none(),
+            "Should admit new stream by evicting the oldest"
         );
         assert_eq!(
             map.streams.len(),
             MAX_STREAMS_PER_PEER,
-            "Stream count should remain unchanged after rejection"
+            "Stream count stays at the per-peer cap after eviction"
         );
+        assert!(
+            !map.streams.contains_key(&(peer_1, make_stream_id(0))),
+            "Oldest stream should have been evicted"
+        );
+        assert!(map.streams.contains_key(&(peer_1, overflow_stream.clone())));
+        assert_eq!(map.take_events().count(StreamLimitReason::PerPeerEvict), 1);
 
-        // Complete one stream to free up a slot
-        let stream_0 = make_stream_id(0);
-        let fin_msg = make_message(&stream_0, 1, make_fin_part());
+        // Complete one remaining stream to free up a slot.
+        let stream_1 = make_stream_id(1);
+        let fin_msg = make_message(&stream_1, 1, make_fin_part());
         map.must_insert(peer_1, fin_msg);
-        let fin = make_fin_message(&stream_0, 2);
+        let fin = make_fin_message(&stream_1, 2);
         map.must_insert(peer_1, fin);
 
         assert_eq!(
@@ -1115,7 +1852,7 @@ mod tests {
             "Should have one less stream after completion"
         );
 
-        // Now we should be able to add a new stream
+        // Now we should be able to add a new stream without another eviction.
         let new_stream = make_stream_id(100);
         let new_msg = make_message(&new_stream, 0, make_init_part());
         assert!(
@@ -1123,13 +1860,14 @@ mod tests {
             "Should accept new stream after one completes"
         );
         assert_eq!(map.streams.len(), MAX_STREAMS_PER_PEER);
+        assert_eq!(map.take_events().count(StreamLimitReason::PerPeerEvict), 0);
     }
 
     #[test]
     fn test_per_stream_message_limit() {
         let peer_1 = PeerId::random();
         let stream_1 = make_stream_id(101);
-        let mut map = PartStreamsMap::new(Height::new(1), NUM_VALIDATORS);
+        let mut map = PartStreamsMap::new(Height::new(1), NUM_VALIDATORS, 1);
 
         // Send Init
         let init_msg = make_message(&stream_1, 0, make_init_part());
@@ -1167,7 +1905,7 @@ mod tests {
     fn test_fin_sequence_max_allowed_completes() {
         let peer = PeerId::random();
         let stream = make_stream_id(101);
-        let mut map = PartStreamsMap::new(Height::new(1), NUM_VALIDATORS);
+        let mut map = PartStreamsMap::new(Height::new(1), NUM_VALIDATORS, 1);
 
         assert!(map
             .must_insert(peer, make_message(&stream, 0, make_init_part()))
@@ -1204,7 +1942,7 @@ mod tests {
     fn test_fin_sequence_at_max_messages_per_stream_evicts() {
         let peer = PeerId::random();
         let stream = make_stream_id(101);
-        let mut map = PartStreamsMap::new(Height::new(1), NUM_VALIDATORS);
+        let mut map = PartStreamsMap::new(Height::new(1), NUM_VALIDATORS, 1);
 
         assert!(map
             .must_insert(peer, make_message(&stream, 0, make_init_part()))
@@ -1230,14 +1968,14 @@ mod tests {
     fn test_fin_sequence_u64_max_evicts_without_panicking() {
         let peer = PeerId::random();
         let stream = make_stream_id(101);
-        let mut map = PartStreamsMap::new(Height::new(1), NUM_VALIDATORS);
+        let mut map = PartStreamsMap::new(Height::new(1), NUM_VALIDATORS, 1);
 
         assert!(map
             .must_insert(peer, make_message(&stream, 0, make_init_part()))
             .is_none());
 
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            map.insert(peer, make_fin_message(&stream, u64::MAX))
+            map.insert(peer, None, make_fin_message(&stream, u64::MAX))
         }));
 
         let result = result.expect("Out-of-range Fin should not panic");
@@ -1259,7 +1997,7 @@ mod tests {
     fn test_per_peer_limit_independent_across_peers() {
         let peer_1 = PeerId::random();
         let peer_2 = PeerId::random();
-        let mut map = PartStreamsMap::new(Height::new(1), NUM_VALIDATORS);
+        let mut map = PartStreamsMap::new(Height::new(1), NUM_VALIDATORS, 1);
 
         // Peer 1 creates MAX_STREAMS_PER_PEER streams
         for i in 0..MAX_STREAMS_PER_PEER {
@@ -1317,7 +2055,7 @@ mod tests {
         let stream_2 = make_stream_id(102);
         let stream_3 = make_stream_id(103);
 
-        let mut map = PartStreamsMap::new(Height::new(1), NUM_VALIDATORS);
+        let mut map = PartStreamsMap::new(Height::new(1), NUM_VALIDATORS, 1);
 
         // Create first stream
         let msg1 = make_message(&stream_1, 0, make_init_part());
@@ -1370,7 +2108,7 @@ mod tests {
         // Use a small validator count so we can fill the global cap easily.
         let num_validators = 4;
         let cap = max_total_streams(num_validators);
-        let mut map = PartStreamsMap::new(Height::new(1), num_validators);
+        let mut map = PartStreamsMap::new(Height::new(1), num_validators, 1);
 
         // One peer opens 2 streams (more than any other peer).
         let busy_peer = PeerId::random();
@@ -1418,12 +2156,70 @@ mod tests {
         );
     }
 
+    /// Global-cap eviction must pick its victim before the new stream is
+    /// counted. When every occupant has one stream and the highest-`PeerId`
+    /// relay brings the only new stream, a post-insert count would tie at one
+    /// and `max_by_key` would close the stream just admitted.
+    #[test]
+    fn test_global_cap_does_not_evict_stream_just_admitted() {
+        let num_validators = 1;
+        let cap = max_total_streams(num_validators);
+        assert_eq!(cap, MAX_STREAMS_PER_PEER);
+
+        let mut peers: Vec<PeerId> = (0..=cap).map(|_| PeerId::random()).collect();
+        peers.sort();
+        let relay = peers[cap];
+        let publisher = peers[0];
+        let expected_victim_peer = peers[cap - 1];
+
+        let mut map = PartStreamsMap::new(Height::new(1), num_validators, 1);
+        let mut prior_keys = Vec::with_capacity(cap);
+        for (i, &peer) in peers[..cap].iter().enumerate() {
+            let stream = make_stream_id(i as u8);
+            map.must_insert(peer, make_message(&stream, 0, make_init_part()));
+            prior_keys.push((peer, stream));
+        }
+        assert_eq!(map.streams.len(), cap);
+
+        let new_stream = make_stream_id(255);
+        let new_key = (publisher, new_stream.clone());
+        map.must_insert_relayed(
+            relay,
+            publisher,
+            make_message(&new_stream, 0, make_init_part()),
+        );
+
+        assert_eq!(map.streams.len(), cap);
+        assert!(
+            map.streams.contains_key(&new_key),
+            "stream just admitted must remain after global-cap eviction"
+        );
+        assert!(
+            !map.is_closed(publisher, &new_stream),
+            "stream just admitted must not be closed"
+        );
+
+        let expected_victim = prior_keys
+            .iter()
+            .find(|(peer, _)| *peer == expected_victim_peer)
+            .expect("cap fill includes the pre-insert tie-winner peer");
+        assert!(
+            !map.streams.contains_key(expected_victim),
+            "pre-insert busiest-peer tie-winner's stream must be evicted"
+        );
+        assert!(map.is_closed(expected_victim.0, &expected_victim.1));
+
+        let events = map.take_events();
+        assert_eq!(events.count(StreamLimitReason::GlobalEvict), 1);
+        assert_eq!(events.count(StreamLimitReason::PerPeerEvict), 0);
+    }
+
     #[test]
     fn test_eviction_targets_busiest_peer_not_globally_oldest() {
         // 3 validators, cap = 3 * 4 = 12 streams.
         let num_validators = 3;
         let cap = max_total_streams(num_validators);
-        let mut map = PartStreamsMap::new(Height::new(1), num_validators);
+        let mut map = PartStreamsMap::new(Height::new(1), num_validators, 1);
 
         // Peer A opens 1 stream and we make it the globally oldest.
         let peer_a = PeerId::random();
@@ -1485,14 +2281,14 @@ mod tests {
     fn test_zero_validators_uses_per_peer_floor() {
         // With zero validators the cap must floor at MAX_STREAMS_PER_PEER so the
         // map is usable during the pre-validator-set startup window.
-        let map = PartStreamsMap::new(Height::new(1), 0);
+        let map = PartStreamsMap::new(Height::new(1), 0, 1);
         assert_eq!(map.max_total_streams, MAX_STREAMS_PER_PEER);
         assert_eq!(max_total_streams(0), MAX_STREAMS_PER_PEER);
     }
 
     #[test]
     fn test_set_num_validators_grows_cap() {
-        let mut map = PartStreamsMap::new(Height::new(1), 0);
+        let mut map = PartStreamsMap::new(Height::new(1), 0, 1);
         assert_eq!(map.max_total_streams, MAX_STREAMS_PER_PEER);
 
         map.set_num_validators(25);
@@ -1504,7 +2300,7 @@ mod tests {
         // Start with a generous cap and populate it with streams from many peers.
         let num_validators = 10;
         let cap = max_total_streams(num_validators);
-        let mut map = PartStreamsMap::new(Height::new(1), num_validators);
+        let mut map = PartStreamsMap::new(Height::new(1), num_validators, 1);
 
         for i in 0..cap {
             let peer = PeerId::random();
@@ -1538,7 +2334,7 @@ mod tests {
         let expected = peer_a.max(peer_b);
 
         for insertion_order in [[peer_a, peer_b], [peer_b, peer_a]] {
-            let mut map = PartStreamsMap::new(Height::new(1), 10);
+            let mut map = PartStreamsMap::new(Height::new(1), 10, 1);
             for peer in insertion_order {
                 for i in 0..2u8 {
                     let stream = make_stream_id(i);
@@ -1556,7 +2352,7 @@ mod tests {
     #[test]
     fn test_completed_streams_dont_count_toward_limits() {
         let peer_1 = PeerId::random();
-        let mut map = PartStreamsMap::new(Height::new(1), NUM_VALIDATORS);
+        let mut map = PartStreamsMap::new(Height::new(1), NUM_VALIDATORS, 1);
 
         // Create and complete MAX_STREAMS_PER_PEER streams
         for i in 0..MAX_STREAMS_PER_PEER {
@@ -1598,7 +2394,7 @@ mod tests {
 
     #[test]
     fn test_evict_old_streams_removes_all_expired() {
-        let mut map = PartStreamsMap::new(Height::new(1), NUM_VALIDATORS);
+        let mut map = PartStreamsMap::new(Height::new(1), NUM_VALIDATORS, 1);
         let peer = PeerId::random();
 
         // Create 3 streams, 2 old and 1 new
@@ -1641,7 +2437,7 @@ mod tests {
     #[test]
     fn test_message_limit_independent_across_streams() {
         let peer = PeerId::random();
-        let mut map = PartStreamsMap::new(Height::new(1), NUM_VALIDATORS);
+        let mut map = PartStreamsMap::new(Height::new(1), NUM_VALIDATORS, 1);
 
         // Fill first stream to capacity
         let stream_1 = make_stream_id(1);
@@ -1663,7 +2459,7 @@ mod tests {
     fn test_evicted_stream_rejects_new_messages() {
         let peer_1 = PeerId::random();
         let stream_1 = make_stream_id(101);
-        let mut map = PartStreamsMap::new(Height::new(1), NUM_VALIDATORS);
+        let mut map = PartStreamsMap::new(Height::new(1), NUM_VALIDATORS, 1);
 
         // Send Init
         let init_msg = make_message(&stream_1, 0, make_init_part());
@@ -1701,7 +2497,7 @@ mod tests {
     fn test_stream_id_init_height_mismatch_rejected() {
         let peer_1 = PeerId::random();
         let stream_1 = new_stream_id(Height::new(5), Round::new(0), 101);
-        let mut map = PartStreamsMap::new(Height::new(5), NUM_VALIDATORS);
+        let mut map = PartStreamsMap::new(Height::new(5), NUM_VALIDATORS, 1);
 
         // Send Init message whose payload height disagrees with stream_id.
         let mut init_part = make_init_part();
@@ -1709,7 +2505,7 @@ mod tests {
             init.height = Height::new(3);
         }
         let init_msg = make_message(&stream_1, 0, init_part);
-        let result = map.insert(peer_1, init_msg);
+        let result = map.insert(peer_1, None, init_msg);
 
         assert!(matches!(
             result,
@@ -1733,14 +2529,17 @@ mod tests {
         // `insert` rejects parts whose stream_id-encoded height is below
         // `current_height` up front, before they can occupy a slot.
         let peer = PeerId::random();
-        let mut map = PartStreamsMap::new(Height::new(100), NUM_VALIDATORS);
+        let mut map = PartStreamsMap::new(Height::new(100), NUM_VALIDATORS, 1);
 
         // Each stale stream carries only a lone data part (no Init at sequence 0);
         // the stream_id still encodes the old height, so it must be rejected.
         for nonce in 0..MAX_STREAMS_PER_PEER as u32 {
             let stream_id = new_stream_id(Height::new(90 + nonce as u64), Round::new(0), nonce);
             let data_msg = make_message(&stream_id, 1, make_data_part(nonce as u8));
-            assert!(matches!(map.insert(peer, data_msg), InsertResult::Stale));
+            assert!(matches!(
+                map.insert(peer, None, data_msg),
+                InsertResult::Stale
+            ));
         }
 
         assert_eq!(
@@ -1780,7 +2579,7 @@ mod tests {
         // lingering (and potentially starving the current proposal) until the
         // age sweep.
         let peer = PeerId::random();
-        let mut map = PartStreamsMap::new(Height::new(10), NUM_VALIDATORS);
+        let mut map = PartStreamsMap::new(Height::new(10), NUM_VALIDATORS, 1);
 
         // Fill the peer's budget with incomplete lone-data streams at the
         // current height — each lingers because it carries no Init yet.
@@ -1820,16 +2619,16 @@ mod tests {
         // A stream can complete on the Init insert if Init arrives last. Even
         // then, a stream_id/Init height disagreement is peer misbehaviour.
         let peer = PeerId::random();
-        let mut map = PartStreamsMap::new(Height::new(10), NUM_VALIDATORS);
+        let mut map = PartStreamsMap::new(Height::new(10), NUM_VALIDATORS, 1);
         let stream = new_stream_id(Height::new(10), Round::new(0), 0);
 
         // Fin parts arrive first; height stays unknown so the stream is kept.
         assert!(matches!(
-            map.insert(peer, make_message(&stream, 1, make_fin_part())),
+            map.insert(peer, None, make_message(&stream, 1, make_fin_part())),
             InsertResult::Pending
         ));
         assert!(matches!(
-            map.insert(peer, make_fin_message(&stream, 2)),
+            map.insert(peer, None, make_fin_message(&stream, 2)),
             InsertResult::Pending
         ));
 
@@ -1838,7 +2637,7 @@ mod tests {
         if let ProposalPart::Init(ref mut init) = init_part {
             init.height = Height::new(3);
         }
-        let result = map.insert(peer, make_message(&stream, 0, init_part));
+        let result = map.insert(peer, None, make_message(&stream, 0, init_part));
         assert!(matches!(
             result,
             InsertResult::Invalid(InsertError::StreamIdHeightMismatch {
@@ -1855,7 +2654,7 @@ mod tests {
 
     #[test]
     fn test_evicted_set_retained_across_eviction_cycles() {
-        let mut map = PartStreamsMap::new(Height::new(1), NUM_VALIDATORS);
+        let mut map = PartStreamsMap::new(Height::new(1), NUM_VALIDATORS, 1);
         let peer = PeerId::random();
 
         // Create and evict a stream by exceeding message limit
@@ -1885,15 +2684,15 @@ mod tests {
     fn test_oversized_chunk_rejected() {
         let peer = PeerId::random();
         let stream = make_stream_id(1);
-        let mut map = PartStreamsMap::new(Height::new(1), NUM_VALIDATORS);
+        let mut map = PartStreamsMap::new(Height::new(1), NUM_VALIDATORS, 1);
 
         let init_msg = make_message(&stream, 0, make_init_part());
-        map.insert(peer, init_msg);
+        map.insert(peer, None, init_msg);
 
         // Send a data chunk exceeding CHUNK_SIZE
         let oversized = make_data_part_with_size(CHUNK_SIZE + 1);
         let msg = make_message(&stream, 1, oversized);
-        let result = map.insert(peer, msg);
+        let result = map.insert(peer, None, msg);
 
         assert!(
             matches!(result, InsertResult::Pending),
@@ -1913,21 +2712,21 @@ mod tests {
     fn test_normal_chunk_accepted() {
         let peer = PeerId::random();
         let stream = make_stream_id(1);
-        let mut map = PartStreamsMap::new(Height::new(1), NUM_VALIDATORS);
+        let mut map = PartStreamsMap::new(Height::new(1), NUM_VALIDATORS, 1);
 
         let init_msg = make_message(&stream, 0, make_init_part());
-        map.insert(peer, init_msg);
+        map.insert(peer, None, init_msg);
 
         // CHUNK_SIZE - 1 should be accepted
         let under_limit = make_data_part_with_size(CHUNK_SIZE - 1);
         let msg = make_message(&stream, 1, under_limit);
-        map.insert(peer, msg);
+        map.insert(peer, None, msg);
         assert_eq!(map.streams.len(), 1, "Under-limit chunk should be accepted");
 
         // Data chunk exactly at CHUNK_SIZE should be accepted
         let at_limit = make_data_part_with_size(CHUNK_SIZE);
         let msg = make_message(&stream, 2, at_limit);
-        let result = map.insert(peer, msg);
+        let result = map.insert(peer, None, msg);
 
         assert!(
             matches!(result, InsertResult::Pending),
@@ -1940,19 +2739,19 @@ mod tests {
     fn test_non_data_parts_not_subject_to_size_check() {
         let peer = PeerId::random();
         let stream = make_stream_id(1);
-        let mut map = PartStreamsMap::new(Height::new(1), NUM_VALIDATORS);
+        let mut map = PartStreamsMap::new(Height::new(1), NUM_VALIDATORS, 1);
 
         // Init and Fin are not Data variants, so they bypass the byte limit
         let init_msg = make_message(&stream, 0, make_init_part());
-        map.insert(peer, init_msg);
+        map.insert(peer, None, init_msg);
         assert_eq!(map.streams.len(), 1, "Init should be accepted");
 
         let fin_part_msg = make_message(&stream, 1, make_fin_part());
-        map.insert(peer, fin_part_msg);
+        map.insert(peer, None, fin_part_msg);
         assert_eq!(map.streams.len(), 1, "Fin part should be accepted");
 
         let fin_msg = make_fin_message(&stream, 2);
-        let result = map.insert(peer, fin_msg);
+        let result = map.insert(peer, None, fin_msg);
 
         assert!(
             matches!(result, InsertResult::Complete(_)),
@@ -1963,13 +2762,13 @@ mod tests {
     #[test]
     fn test_invalid_stream_id_length_rejected() {
         let peer = PeerId::random();
-        let mut map = PartStreamsMap::new(Height::new(1), NUM_VALIDATORS);
+        let mut map = PartStreamsMap::new(Height::new(1), NUM_VALIDATORS, 1);
 
         // Too short
         let short = StreamId::new(vec![0x01; 8].into());
         let msg = make_message(&short, 0, make_init_part());
         assert!(matches!(
-            map.insert(peer, msg),
+            map.insert(peer, None, msg),
             InsertResult::Invalid(InsertError::InvalidStreamIdLength {
                 actual: 8,
                 expected: 16
@@ -1981,7 +2780,7 @@ mod tests {
         let long = StreamId::new(vec![0x01; 1024].into());
         let msg = make_message(&long, 0, make_init_part());
         assert!(matches!(
-            map.insert(peer, msg),
+            map.insert(peer, None, msg),
             InsertResult::Invalid(InsertError::InvalidStreamIdLength {
                 actual: 1024,
                 expected: 16
@@ -1993,7 +2792,7 @@ mod tests {
         let empty = StreamId::new(vec![].into());
         let msg = make_message(&empty, 0, make_init_part());
         assert!(matches!(
-            map.insert(peer, msg),
+            map.insert(peer, None, msg),
             InsertResult::Invalid(InsertError::InvalidStreamIdLength {
                 actual: 0,
                 expected: 16
@@ -2011,7 +2810,7 @@ mod tests {
     #[test]
     fn test_evicted_set_capped() {
         let peer = PeerId::random();
-        let mut map = PartStreamsMap::new(Height::new(100), NUM_VALIDATORS);
+        let mut map = PartStreamsMap::new(Height::new(100), NUM_VALIDATORS, 1);
 
         // Send many Init messages whose payload height disagrees with the
         // current-height stream ID. Each mismatch is rejected, evicted, and
@@ -2026,7 +2825,7 @@ mod tests {
             let stream = new_stream_id(Height::new(100), Round::new(0), i as u32);
             let msg = make_message(&stream, 0, init);
             assert!(matches!(
-                map.insert(peer, msg),
+                map.insert(peer, None, msg),
                 InsertResult::Invalid(InsertError::StreamIdHeightMismatch { .. })
             ));
 
@@ -2071,7 +2870,7 @@ mod tests {
         let num_validators = 3;
         let cap = max_total_streams(num_validators);
         let saturating_peers_num = 2;
-        let mut map = PartStreamsMap::new(Height::new(1), num_validators);
+        let mut map = PartStreamsMap::new(Height::new(1), num_validators, 1);
         let mut stream_id: u16 = 0;
 
         // Low-volume peer starts a single stream.
@@ -2155,7 +2954,7 @@ mod tests {
         // holding a slot until the age timer reaps it.
         let peer = PeerId::random();
         let stream = make_stream_id(1);
-        let mut map = PartStreamsMap::new(Height::new(1), NUM_VALIDATORS);
+        let mut map = PartStreamsMap::new(Height::new(1), NUM_VALIDATORS, 1);
 
         map.must_insert(peer, make_message(&stream, 0, make_init_part()));
         map.must_insert(peer, make_message(&stream, 1, make_fin_part()));
@@ -2180,7 +2979,7 @@ mod tests {
         // dropped at the front of `insert` and never reopens a slot.
         let peer = PeerId::random();
         let stream = make_stream_id(1);
-        let mut map = PartStreamsMap::new(Height::new(1), NUM_VALIDATORS);
+        let mut map = PartStreamsMap::new(Height::new(1), NUM_VALIDATORS, 1);
 
         map.must_insert(peer, make_message(&stream, 0, make_init_part()));
         map.must_insert(peer, make_message(&stream, 1, make_fin_part()));
@@ -2209,7 +3008,7 @@ mod tests {
         // Closed keys live in the LRU, not in `streams`, so they never consume a
         // per-peer slot.
         let peer = PeerId::random();
-        let mut map = PartStreamsMap::new(Height::new(1), NUM_VALIDATORS);
+        let mut map = PartStreamsMap::new(Height::new(1), NUM_VALIDATORS, 1);
 
         for i in 0..MAX_STREAMS_PER_PEER as u8 {
             map.mark_closed(peer, make_stream_id(i));
@@ -2232,7 +3031,7 @@ mod tests {
             stream_attempts in prop::collection::vec(any::<u8>(), 1..50)
         ) {
             let peer = PeerId::random();
-            let mut map = PartStreamsMap::new(Height::new(1), NUM_VALIDATORS);
+            let mut map = PartStreamsMap::new(Height::new(1), NUM_VALIDATORS, 1);
 
             // Try to create streams using different IDs
             for stream_id_byte in stream_attempts {
@@ -2259,7 +3058,7 @@ mod tests {
         ) {
             let peer = PeerId::random();
             let stream = make_stream_id(1);
-            let mut map = PartStreamsMap::new(Height::new(1), NUM_VALIDATORS);
+            let mut map = PartStreamsMap::new(Height::new(1), NUM_VALIDATORS, 1);
 
             // Try to send many messages to the same stream
             for i in 0..message_count {
@@ -2287,7 +3086,7 @@ mod tests {
             // can exceed the global cap and actually exercise global eviction.
             let num_validators = 10;
             let cap = max_total_streams(num_validators);
-            let mut map = PartStreamsMap::new(Height::new(1), num_validators);
+            let mut map = PartStreamsMap::new(Height::new(1), num_validators, 1);
             let mut peers = Vec::new();
 
             // Generate unique peers
@@ -2318,7 +3117,7 @@ mod tests {
             stream_count in 1..=MAX_STREAMS_PER_PEER
         ) {
             let peer = PeerId::random();
-            let mut map = PartStreamsMap::new(Height::new(1), NUM_VALIDATORS);
+            let mut map = PartStreamsMap::new(Height::new(1), NUM_VALIDATORS, 1);
 
             // Create streams
             for i in 0..stream_count {
@@ -2356,7 +3155,7 @@ mod tests {
             completion_count in 1..20usize
         ) {
             let peer = PeerId::random();
-            let mut map = PartStreamsMap::new(Height::new(1), NUM_VALIDATORS);
+            let mut map = PartStreamsMap::new(Height::new(1), NUM_VALIDATORS, 1);
 
             // Complete multiple streams
             for i in 0..completion_count {
@@ -2387,7 +3186,7 @@ mod tests {
         fn prop_limits_independent_across_peers(
             peer_count in 2..10usize
         ) {
-            let mut map = PartStreamsMap::new(Height::new(1), NUM_VALIDATORS);
+            let mut map = PartStreamsMap::new(Height::new(1), NUM_VALIDATORS, 1);
             let mut peers = Vec::new();
 
             // Generate unique peers
@@ -2432,7 +3231,7 @@ mod tests {
         ) {
             let peer = PeerId::random();
             let stream = make_stream_id(1);
-            let mut map = PartStreamsMap::new(Height::new(1), NUM_VALIDATORS);
+            let mut map = PartStreamsMap::new(Height::new(1), NUM_VALIDATORS, 1);
 
             // Send incomplete stream (no Fin message)
             for i in 0..message_count {
@@ -2463,7 +3262,7 @@ mod tests {
 
             let peer = PeerId::random();
             let stream = make_stream_id(1);
-            let mut map = PartStreamsMap::new(Height::new(1), NUM_VALIDATORS);
+            let mut map = PartStreamsMap::new(Height::new(1), NUM_VALIDATORS, 1);
 
             // Create messages in order
             let init = make_message(&stream, 0, make_init_part());
@@ -2507,7 +3306,7 @@ mod tests {
         ) {
             let peer = PeerId::random();
             let stream = make_stream_id(1);
-            let mut map = PartStreamsMap::new(Height::new(1), NUM_VALIDATORS);
+            let mut map = PartStreamsMap::new(Height::new(1), NUM_VALIDATORS, 1);
 
             // Send initial messages
             for i in 0..message_count {
@@ -2542,7 +3341,7 @@ mod tests {
         ) {
             let peer = PeerId::random();
             let stream = make_stream_id(1);
-            let mut map = PartStreamsMap::new(Height::new(1), NUM_VALIDATORS);
+            let mut map = PartStreamsMap::new(Height::new(1), NUM_VALIDATORS, 1);
 
             // Choose a missing index in the middle of data parts (not init, not fin_part, not fin)
             // For total_parts=5: seq 0=init, 1=data, 2=data, 3=fin_part, 4=fin
@@ -2592,7 +3391,7 @@ mod tests {
             use rand::rngs::StdRng;
 
             let peer = PeerId::random();
-            let mut map = PartStreamsMap::new(Height::new(1), NUM_VALIDATORS);
+            let mut map = PartStreamsMap::new(Height::new(1), NUM_VALIDATORS, 1);
             let mut rng = StdRng::seed_from_u64(seed);
 
             // Create all messages for all streams
@@ -2663,7 +3462,7 @@ mod tests {
         ) {
             let peer = PeerId::random();
             let stream = make_stream_id(1);
-            let mut map = PartStreamsMap::new(Height::new(1), NUM_VALIDATORS);
+            let mut map = PartStreamsMap::new(Height::new(1), NUM_VALIDATORS, 1);
 
             let mut seq = 0u64;
 
@@ -2710,7 +3509,7 @@ mod tests {
             stream2_message_count in 1..(MAX_MESSAGES_PER_STREAM / 2),
         ) {
             let peer = PeerId::random();
-            let mut map = PartStreamsMap::new(Height::new(1), NUM_VALIDATORS);
+            let mut map = PartStreamsMap::new(Height::new(1), NUM_VALIDATORS, 1);
 
             // Fill first stream up to its message count
             let stream_1 = make_stream_id(1);

@@ -16,19 +16,23 @@
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::time::Duration;
 
+use arc_consensus_types::config::{ReplicaName, SignerProtocolVersion};
 use arc_consensus_types::rpc_sync::SyncEndpointUrl;
+use arc_consensus_types::signing::PublicKey;
+use arc_consensus_types::{Address, B256};
 use clap::Parser;
 use color_eyre::eyre;
 use serde::{Deserialize, Serialize};
-use tracing::{info, warn};
-use url::Url;
+use tracing::info;
 
-use arc_consensus_types::Address;
 use malachitebft_app::consensus::Multiaddr;
 
 use crate::file::save_priv_validator_key;
 use crate::new::generate_private_keys;
+
+pub use super::telemetry::TelemetryCli;
 
 /// Tokio single-threaded runtime flavor.
 pub const RUNTIME_SINGLE_THREADED: &str = "single-threaded";
@@ -66,9 +70,10 @@ pub struct StartCmd {
     #[serde(skip)]
     pub p2p_addr: Multiaddr,
 
-    /// Comma-separated list of persistent peer multiaddrs to connect to
+    /// Comma-separated list of persistent peer multiaddrs to connect to.
+    /// Each address must end with the peer's `/p2p/<peer_id>`.
     ///
-    /// Example: /ip4/172.19.0.21/tcp/27000,/ip4/172.19.0.22/tcp/27000
+    /// Example: /ip4/172.19.0.21/tcp/27000/p2p/12D3KooW...,/ip4/172.19.0.22/tcp/27000/p2p/12D3KooW...
     #[clap(long = "p2p.persistent-peers", value_delimiter = ',', num_args = 0..)]
     #[serde(skip)]
     pub p2p_persistent_peers: Vec<Multiaddr>,
@@ -182,82 +187,97 @@ pub struct StartCmd {
     // ===== Execution Layer Connection =====
     /// The path to the Ethereum IPC socket. For reth with default settings,
     /// this will be /tmp/reth.ipc. To change the path in reth, you need to
-    /// provide the `--ipcpath` flag.
+    /// provide the `--ipcpath` flag. When `arc-node-execution` runs with
+    /// `--consensus-ipcpath`, use that path instead: it serves consensus on
+    /// its own blocking-IO permits.
     ///
-    /// This is recommended option if the consensus and execution layers are colocated on the same machine.
-    #[clap(long, value_name = "PATH")]
+    /// Required, together with --execution-socket, to reach the execution layer.
+    /// Omitting both is allowed at parse time; the node then fails at startup
+    /// with no engine configuration.
+    #[clap(long, value_name = "PATH", requires = "execution_socket")]
     #[serde(skip)]
     pub eth_socket: Option<String>,
 
     /// The path to the execution engine socket. To enable this in reth, you
     /// need to provide the `--auth-ipc` and `--auth-ipc.path` flags.
     ///
-    /// This is recommended option if the consensus and execution layers are colocated on the same machine.
-    #[clap(long, value_name = "PATH")]
+    /// Required, together with --eth-socket, to reach the execution layer.
+    /// Omitting both is allowed at parse time; the node then fails at startup
+    /// with no engine configuration.
+    #[clap(long, value_name = "PATH", requires = "eth_socket")]
     #[serde(skip)]
     pub execution_socket: Option<String>,
 
-    /// The URL of the Ethereum JSON-RPC API. If the Ethereum full node is
-    /// running on the same computer with the default port, this will be
-    /// http://localhost:8545. Most of the execution clients provide this
-    /// functionality.
+    // ===== Pipeline Sync (Reth EL pipeline catch-up) =====
+    /// Enable EL pipeline-sync for fast catch-up to the chain tip during
+    /// startup.
     ///
-    /// Use this option if the consensus and executation layer are on different machines.
-    #[clap(long, value_name = "URL")]
-    #[serde(skip)]
-    pub eth_rpc_endpoint: Option<Url>,
+    /// When enabled, at consensus startup the CL polls the consensus sync
+    /// actor for the tips advertised by its libp2p peers (via their `Status`
+    /// broadcasts), corroborates across peers, and drives the EL into Reth's
+    /// staged pipeline sync with a single Engine API `forkchoice_updated`.
+    /// The EL downloads blocks over devp2p from its `--trusted-peers` and
+    /// executes them in staged batches, avoiding the in-memory accumulation
+    /// of per-block live-sync replay.
+    ///
+    /// Requires sync to be enabled (so the sync actor is running), the EL to
+    /// have devp2p peers to backfill from, and CL certificate pruning
+    /// (`--full`, `--minimal`, or `--prune.certificates.*`). Rejected at
+    /// start on archive nodes (the skipped certificate range is never
+    /// backfilled).
+    ///
+    /// A drive waits until the EL Finish stage / `latest` reaches the target;
+    /// there is no wall-clock abort. If the drive never starts — no peer tip,
+    /// gap below the minimum, or a rejected forkchoice status — consensus
+    /// starts at the current EL height. A drive that fails after the EL
+    /// accepted the forkchoice, or after the forkchoice call never returned a
+    /// status, is fatal, because the EL may still be executing toward that
+    /// target. Default: off.
+    #[clap(long = "pipeline-sync", help_heading = "Pipeline Sync")]
+    pub pipeline_sync: bool,
 
-    /// The URL of the execution engine API. If the execution engine is running
-    /// on the same computer with the default port, this will be
-    /// http://localhost:8551.
+    /// Minimum local-EL-to-network-tip gap (in blocks) below which pipeline
+    /// sync is skipped and consensus starts at the current EL height.
     ///
-    /// Use this option if the consensus and executation layer are on different machines.
-    #[clap(long, value_name = "URL")]
-    #[serde(skip)]
-    pub execution_endpoint: Option<Url>,
-
-    /// The WebSocket URL of the execution engine. Used for subscribing to
-    /// real-time execution layer events (e.g. persisted block notifications).
-    ///
-    /// If omitted, derived from --eth-rpc-endpoint using the convention
-    /// (scheme http→ws / https→wss, port + 1).
-    ///
-    /// Example: ws://localhost:8546
-    #[clap(long, value_name = "URL")]
-    #[serde(skip)]
-    pub execution_ws_endpoint: Option<Url>,
-
-    /// Enable persistence backpressure during startup replay. When enabled,
-    /// the consensus layer waits for the execution layer to persist blocks
-    /// before replaying further.
-    ///
-    /// Requires --execution-ws-endpoint (RPC mode) or IPC mode.
-    #[clap(long = "execution-persistence-backpressure")]
-    pub execution_persistence_backpressure: bool,
-
-    /// Maximum canonical-minus-persisted gap the execution layer may have
-    /// before persistence backpressure is applied.
-    ///
-    /// Backpressure begins once the gap reaches this threshold.
-    ///
-    /// Only takes effect when --execution-persistence-backpressure is enabled.
-    /// Large values weaken backpressure and may allow the execution layer
-    /// to accumulate a significant unpersisted block buffer.
+    /// Only takes effect when --pipeline-sync is enabled.
     #[clap(
-        long = "execution-persistence-backpressure-threshold",
+        long = "pipeline-sync-min-gap",
         value_name = "BLOCKS",
-        default_value = "16"
+        default_value_t = arc_consensus_types::config::ExecutionConfig::DEFAULT_PIPELINE_SYNC_MIN_GAP,
+        help_heading = "Pipeline Sync"
     )]
-    pub execution_persistence_backpressure_threshold: u64,
+    pub pipeline_sync_min_gap: u64,
 
-    /// The path to the JWT secret file shared by Malachite and the execution
-    /// engine. This is a mandatory form of authentication which ensures that
-    /// Malachite has the authority to control the execution engine.
+    /// Upper bound, per pass, on the loop polling the consensus sync actor for
+    /// a tip advertised by a libp2p peer. If the window elapses without one,
+    /// that pass drives nothing: consensus starts at the current EL height, or
+    /// at the tip an earlier pass already drove to.
     ///
-    /// Use this option if the consensus and executation layer are on different machines.
-    #[clap(long, value_name = "PATH")]
-    #[serde(skip)]
-    pub execution_jwt: Option<String>,
+    /// Only takes effect when --pipeline-sync is enabled.
+    /// Format: humantime duration (e.g., "30s", "1min").
+    #[clap(
+        long = "pipeline-sync-peer-probe-timeout",
+        value_name = "DURATION",
+        default_value = arc_consensus_types::config::ExecutionConfig::DEFAULT_PIPELINE_SYNC_PEER_PROBE_TIMEOUT_STR,
+        value_parser = parse_humantime_duration,
+        help_heading = "Pipeline Sync"
+    )]
+    #[serde(with = "humantime_serde")]
+    pub pipeline_sync_peer_probe_timeout: Duration,
+
+    /// Maximum number of back-to-back pipeline-sync passes before starting
+    /// consensus at the driven tip. Each pass re-probes the (now higher) tip
+    /// and drives the EL again, shrinking the gap that accrued during the
+    /// previous pass. 1 = single pass (original behavior).
+    ///
+    /// Only takes effect when --pipeline-sync is enabled.
+    #[clap(
+        long = "pipeline-sync-max-passes",
+        value_name = "PASSES",
+        default_value_t = arc_consensus_types::config::ExecutionConfig::DEFAULT_PIPELINE_SYNC_MAX_PASSES,
+        help_heading = "Pipeline Sync"
+    )]
+    pub pipeline_sync_max_passes: u64,
 
     // ===== Metrics =====
     /// Enable Prometheus metrics and set listen address.
@@ -289,6 +309,11 @@ pub struct StartCmd {
     #[clap(long = "rpc.admin", default_value_t = false)]
     #[serde(skip)]
     pub rpc_admin: bool,
+
+    // ===== Telemetry (ADR-0008) =====
+    #[clap(flatten)]
+    #[serde(flatten)]
+    pub telemetry: TelemetryCli,
 
     // ===== Runtime =====
     /// Tokio runtime flavor to use.
@@ -335,10 +360,11 @@ pub struct StartCmd {
     pub minimal: bool,
 
     // ===== Pruning =====
-    /// Keep certificates for the last N heights. Certificates for heights older than
-    /// current_height - N will be pruned. Mirrors reth's --prune.*.distance semantics.
-    /// Setting this to 0 disables distance-based pruning.
-    /// Mutually exclusive with --prune.certificates.before and the pruning presets.
+    /// Keep certificates from (current height - N) through the current height,
+    /// inclusive (N + 1 heights when the chain is long enough). Heights strictly
+    /// below (current height - N) are pruned. Setting this to 0 disables
+    /// distance-based pruning. Mutually exclusive with --prune.certificates.before
+    /// and the pruning presets.
     #[clap(
         long = "prune.certificates.distance",
         alias = "pruning.block-interval",
@@ -348,7 +374,9 @@ pub struct StartCmd {
     )]
     pub prune_certificates_distance: u64,
 
-    /// Prune all certificates at heights strictly below this value.
+    /// Prune certificates at heights strictly below this value, but only once the
+    /// node's committed height passes it (inert until reached, so it never drops a
+    /// node's own tip when set above the current height).
     /// Setting this to 0 disables height-based pruning.
     /// Mutually exclusive with --prune.certificates.distance and the pruning presets.
     #[clap(
@@ -404,7 +432,11 @@ pub struct StartCmd {
     #[serde(skip)]
     pub suggested_fee_recipient: Option<Address>,
 
-    /// Skip database schema upgrade on startup.
+    /// Don't convert existing database records to a newer format on startup.
+    ///
+    /// The database version is still checked, so a database written by a newer
+    /// version is still refused. The node may also still update the database's
+    /// version number, after which older versions refuse it.
     ///
     /// WARNING: This flag should only be used when a database upgrade failed.
     /// Not upgrading the database may lead to errors or data corruption.
@@ -420,7 +452,10 @@ pub struct StartCmd {
     /// Only meaningful together with `--validator`; for full and sync-only nodes
     /// no consensus signing occurs.
     ///
-    /// Example: http://validator-signer-proxy:10340
+    /// Plaintext HTTP is restricted to localhost and loopback IP addresses unless
+    /// `--signing.allow-insecure-http` is set.
+    ///
+    /// Example: https://validator-signer-proxy:10340
     #[clap(
         long = "signing.remote",
         value_name = "ENDPOINT",
@@ -428,6 +463,20 @@ pub struct StartCmd {
     )]
     #[serde(skip)]
     pub signing_remote: Option<String>,
+
+    /// Expected Ed25519 public key returned by the remote signer.
+    ///
+    /// When set, the node does not start consensus if the configured signer
+    /// returns a different identity; the process stays alive until SIGTERM.
+    /// The value must be a 32-byte hex string.
+    #[clap(
+        long = "signing.expected-public-key",
+        value_name = "PUBLIC_KEY",
+        value_parser = parse_remote_signer_public_key,
+        requires = "signing_remote"
+    )]
+    #[serde(skip)]
+    pub signing_expected_public_key: Option<PublicKey>,
 
     /// Path to TLS certificate for remote signing
     ///
@@ -440,6 +489,45 @@ pub struct StartCmd {
     )]
     #[serde(skip)]
     pub signing_tls_cert_path: Option<String>,
+
+    /// Allow plaintext HTTP to a non-loopback remote signer endpoint.
+    ///
+    /// Signing traffic is then not encrypted. Use this flag only when the
+    /// network path to the signer is private and trusted.
+    #[clap(long = "signing.allow-insecure-http", requires = "signing_remote")]
+    #[serde(skip)]
+    pub signing_allow_insecure_http: bool,
+
+    /// Which `arc.signer` service version to sign against.
+    ///
+    /// Only used when --signing.remote is specified. `v2` opts into equivocation
+    /// watermarking (ADR-0007) and requires a signer that serves `arc.signer.v2`;
+    /// the node refuses to validate if it does not. Defaults to `v1`.
+    #[clap(
+        long = "signing.protocol-version",
+        value_name = "VERSION",
+        default_value = "v1",
+        requires = "signing_remote"
+    )]
+    #[serde(skip)]
+    pub signing_protocol_version: SignerProtocolVersion,
+
+    /// Stable name that identifies this node to a v2 signer.
+    ///
+    /// Required with `--signing.protocol-version=v2`. The signer refuses a signature
+    /// request from a different name at the same height. Each node sharing a remote
+    /// signer needs its own name, kept across restarts. 1 to 255 printable ASCII
+    /// characters, no spaces.
+    ///
+    /// Example: validator-0-a
+    #[clap(
+        long = "signing.replica-name",
+        value_name = "NAME",
+        requires = "signing_remote",
+        required_if_eq("signing_protocol_version", "v2")
+    )]
+    #[serde(skip)]
+    pub signing_replica_name: Option<ReplicaName>,
 
     /// Enable RPC sync mode (follow with verification).
     ///
@@ -479,11 +567,28 @@ pub struct StartCmd {
     #[serde(skip)]
     pub follow_endpoints: Vec<SyncEndpointUrl>,
 
-    /// Byzantine behavior configuration as a JSON blob. Testnet / Quake only.
+    /// Staleness bound for the `newHeads` WebSocket subscription used in follow mode.
+    ///
+    /// If no block header arrives on the subscription within this interval the stream is
+    /// declared stale, the connection is closed, and the outer backoff loop reconnects.
+    /// Only takes effect when `--follow` is set.
+    #[clap(
+        long = "follow.stale-timeout",
+        value_name = "DURATION",
+        default_value = "30s",
+        value_parser = parse_humantime_duration,
+        requires = "follow",
+    )]
+    #[serde(with = "humantime_serde")]
+    pub follow_stale_timeout: Duration,
+
+    /// Byzantine behavior configuration as a JSON blob. Localdev / Devnet only.
     ///
     /// Deserializes into `arc_consensus_types::ByzantineConfig` and enables
     /// configurable Byzantine faults: vote/proposal equivocation, message
     /// dropping, inbound-proposal drops, amnesia, force-precommit-nil.
+    ///
+    /// An active configuration is rejected at startup on any other chain.
     ///
     /// Example: --byzantine='{"equivocate_votes":{"mode":"always"},"seed":42}'
     #[cfg(feature = "byzantine")]
@@ -491,7 +596,7 @@ pub struct StartCmd {
         long,
         value_name = "JSON",
         value_parser = parse_byzantine_json,
-        help_heading = "Byzantine (testnet only)"
+        help_heading = "Byzantine (localdev / devnet only)"
     )]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub byzantine: Option<arc_consensus_types::ByzantineConfig>,
@@ -500,6 +605,10 @@ pub struct StartCmd {
 #[cfg(feature = "byzantine")]
 fn parse_byzantine_json(s: &str) -> Result<arc_consensus_types::ByzantineConfig, String> {
     serde_json::from_str(s).map_err(|e| format!("invalid --byzantine JSON: {e}"))
+}
+
+fn parse_humantime_duration(s: &str) -> Result<Duration, String> {
+    humantime::parse_duration(s).map_err(|e| e.to_string())
 }
 
 fn parse_non_zero_address(s: &str) -> Result<Address, String> {
@@ -512,6 +621,15 @@ fn parse_non_zero_address(s: &str) -> Result<Address, String> {
         );
     }
     Ok(addr)
+}
+
+/// Parse a 32-byte hex string as an Ed25519 public key.
+pub fn parse_remote_signer_public_key(s: &str) -> Result<PublicKey, String> {
+    let bytes = s
+        .parse::<B256>()
+        .map_err(|error| format!("invalid 32-byte hex public key: {error}"))?;
+
+    PublicKey::from_bytes(bytes.0).map_err(|error| format!("invalid Ed25519 public key: {error}"))
 }
 
 impl Default for StartCmd {
@@ -534,15 +652,17 @@ impl Default for StartCmd {
             value_sync: true,
             eth_socket: None,
             execution_socket: None,
-            eth_rpc_endpoint: None,
-            execution_endpoint: None,
-            execution_ws_endpoint: None,
-            execution_persistence_backpressure: false,
-            execution_persistence_backpressure_threshold: 16,
-            execution_jwt: None,
+            pipeline_sync: false,
+            pipeline_sync_min_gap:
+                arc_consensus_types::config::ExecutionConfig::DEFAULT_PIPELINE_SYNC_MIN_GAP,
+            pipeline_sync_peer_probe_timeout:
+                arc_consensus_types::config::ExecutionConfig::DEFAULT_PIPELINE_SYNC_PEER_PROBE_TIMEOUT,
+            pipeline_sync_max_passes:
+                arc_consensus_types::config::ExecutionConfig::DEFAULT_PIPELINE_SYNC_MAX_PASSES,
             metrics: None,
             rpc_addr: None,
             rpc_admin: false,
+            telemetry: TelemetryCli::default(),
             runtime_flavor: RUNTIME_MULTI_THREADED.to_string(),
             worker_threads: None,
             full: false,
@@ -555,11 +675,18 @@ impl Default for StartCmd {
             suggested_fee_recipient: None,
             skip_db_upgrade: false,
             signing_remote: None,
+            signing_expected_public_key: None,
             signing_tls_cert_path: None,
+            signing_allow_insecure_http: false,
+            signing_protocol_version: SignerProtocolVersion::V1,
+            signing_replica_name: None,
             #[cfg(feature = "byzantine")]
             byzantine: None,
             follow: false,
             follow_endpoints: Vec::new(),
+            // Must match `StartConfig::DEFAULT_RPC_SYNC_STALE_TIMEOUT` and the
+            // clap `default_value = "30s"` above.
+            follow_stale_timeout: Duration::from_secs(30),
         }
     }
 }
@@ -637,27 +764,26 @@ impl StartCmd {
         push_if!("no-consensus", self.no_consensus);
         push_if!("validator", self.validator);
         push_if_non_default!("value-sync", value_sync);
-        push_if!(
-            "execution-persistence-backpressure",
-            self.execution_persistence_backpressure
-        );
-        push_if_non_default!(
-            "execution-persistence-backpressure-threshold",
-            execution_persistence_backpressure_threshold
-        );
+        push_if!("pipeline-sync", self.pipeline_sync);
+        push_if_non_default!("pipeline-sync-min-gap", pipeline_sync_min_gap);
+        push_if_non_default!("pipeline-sync-max-passes", pipeline_sync_max_passes);
+        if self.pipeline_sync_peer_probe_timeout != defaults.pipeline_sync_peer_probe_timeout {
+            flags.push(format!(
+                "--pipeline-sync-peer-probe-timeout={}",
+                humantime::format_duration(self.pipeline_sync_peer_probe_timeout)
+            ));
+        }
         push_if_non_default!("runtime.flavor", runtime_flavor);
         push_if_some!("runtime.worker-threads", self.worker_threads);
         push_if_non_default!("prune.certificates.distance", prune_certificates_distance);
         push_if_non_default!("prune.certificates.before", prune_certificates_before);
+        self.telemetry
+            .push_cli_flags(&defaults.telemetry, &mut flags);
 
         // --- Deployment-specific fields (set by quake, continued) ---
 
         push_if_some!("eth-socket", self.eth_socket);
         push_if_some!("execution-socket", self.execution_socket);
-        push_if_some!("eth-rpc-endpoint", self.eth_rpc_endpoint);
-        push_if_some!("execution-endpoint", self.execution_endpoint);
-        push_if_some!("execution-ws-endpoint", self.execution_ws_endpoint);
-        push_if_some!("execution-jwt", self.execution_jwt);
         push_if_some!("metrics", self.metrics);
         push_if_some!("rpc.addr", self.rpc_addr);
         push_if!("rpc.admin", self.rpc_admin);
@@ -671,9 +797,27 @@ impl StartCmd {
         push_if_some!("suggested-fee-recipient", self.suggested_fee_recipient);
         push_if!("db.skip-upgrade", self.skip_db_upgrade);
         push_if_some!("signing.remote", self.signing_remote);
+        push_if_some!(
+            "signing.expected-public-key",
+            self.signing_expected_public_key
+                .map(|public_key| B256::from(*public_key.as_bytes()))
+        );
         push_if_some!("signing.tls-cert-path", self.signing_tls_cert_path);
+        push_if!(
+            "signing.allow-insecure-http",
+            self.signing_allow_insecure_http
+        );
+        push_if_non_default!("signing.protocol-version", signing_protocol_version);
+        push_if_some!("signing.replica-name", self.signing_replica_name);
         push_if!("follow", self.follow);
         push_each!("follow.endpoint", &self.follow_endpoints);
+        // Gated on `follow` because the flag declares `requires = "follow"`
+        if self.follow && self.follow_stale_timeout != defaults.follow_stale_timeout {
+            flags.push(format!(
+                "--follow.stale-timeout={}",
+                humantime::format_duration(self.follow_stale_timeout)
+            ));
+        }
 
         #[cfg(feature = "byzantine")]
         if let Some(ref byz) = self.byzantine {
@@ -685,45 +829,57 @@ impl StartCmd {
         flags
     }
 
-    /// Validates that conflicting options are not provided simultaneously.
-    ///
-    /// This method ensures that users don't specify both IPC and RPC options
-    /// at the same time, as they represent different communication methods.
-    pub fn validate(&self) -> eyre::Result<()> {
-        // Check if both IPC and RPC options are provided
-        let has_ipc_options = self.eth_socket.is_some() || self.execution_socket.is_some();
-        let has_rpc_options = self.eth_rpc_endpoint.is_some()
-            || self.execution_endpoint.is_some()
-            || self.execution_jwt.is_some();
+    /// True when any CL certificate-pruning flag is set (`--full`, `--minimal`,
+    /// or `--prune.certificates.*`).
+    fn certificate_pruning_configured(&self) -> bool {
+        self.full
+            || self.minimal
+            || self.prune_certificates_distance > 0
+            || self.prune_certificates_before > 0
+    }
 
-        if has_ipc_options && has_rpc_options {
+    fn validate_pipeline_sync(&self) -> eyre::Result<()> {
+        if !self.pipeline_sync {
+            return Ok(());
+        }
+        if !self.value_sync {
             return Err(eyre::eyre!(
-                "Conflicting options detected: Cannot specify both IPC and RPC options simultaneously.\n\
-                IPC options: --eth-socket, --execution-socket\n\
-                RPC options: --eth-rpc-endpoint, --execution-endpoint, --execution-jwt\n\
-                Please choose either IPC (for local communication) or RPC (for remote communication)."
+                "--pipeline-sync requires value sync \
+                 (--value-sync). Without a sync actor the CL cannot probe \
+                 peer tips; enable value-sync or omit --pipeline-sync."
             ));
         }
-
-        // The RPC/HTTP CL<->EL transport is deprecated and removed in v0.9.0.
-        // Warn on any RPC option; --execution-ws-endpoint only applies to RPC.
-        let uses_rpc_transport = self.eth_rpc_endpoint.is_some()
-            || self.execution_endpoint.is_some()
-            || self.execution_ws_endpoint.is_some()
-            || self.execution_jwt.is_some();
-        if uses_rpc_transport {
-            warn!(
-                "DEPRECATION: the RPC/HTTP transport for CL<->EL (Engine API) \
-                communication is deprecated and will be removed in v0.9.0. \
-                Migrate to IPC: on the consensus layer use --eth-socket and \
-                --execution-socket in place of --eth-rpc-endpoint, \
-                --execution-endpoint, --execution-ws-endpoint, and \
-                --execution-jwt; on the execution layer enable IPC with \
-                --ipcpath, --auth-ipc, and --auth-ipc.path. See \
-                docs/running-an-arc-node.md."
-            );
+        if !self.certificate_pruning_configured() {
+            return Err(eyre::eyre!(
+                "--pipeline-sync requires CL certificate pruning \
+                 (--full, --minimal, or --prune.certificates.*). \
+                 Archive nodes cannot skip certificate history; \
+                 omit --pipeline-sync or enable pruning."
+            ));
         }
+        if self.pipeline_sync_min_gap == 0 {
+            return Err(eyre::eyre!(
+                "--pipeline-sync-min-gap must be greater than 0 \
+                 when --pipeline-sync is enabled."
+            ));
+        }
+        if self.pipeline_sync_peer_probe_timeout.is_zero() {
+            return Err(eyre::eyre!(
+                "--pipeline-sync-peer-probe-timeout must be greater than 0 \
+                 when --pipeline-sync is enabled."
+            ));
+        }
+        if self.pipeline_sync_max_passes == 0 {
+            return Err(eyre::eyre!(
+                "--pipeline-sync-max-passes must be greater than 0 \
+                 when --pipeline-sync is enabled."
+            ));
+        }
+        Ok(())
+    }
 
+    /// Validates that the provided options are mutually consistent.
+    pub fn validate(&self) -> eyre::Result<()> {
         // Validate persistent-peers-only configuration
         if self.p2p_persistent_peers_only && self.p2p_persistent_peers.is_empty() {
             return Err(eyre::eyre!(
@@ -732,12 +888,14 @@ impl StartCmd {
             ));
         }
 
-        if self.execution_persistence_backpressure_threshold == 0 {
+        if self.follow && self.follow_stale_timeout.is_zero() {
             return Err(eyre::eyre!(
-                "--execution-persistence-backpressure-threshold must be greater than 0.\n\
-                A value of 0 would cause persistence backpressure to stall indefinitely once active."
+                "--follow.stale-timeout must be greater than 0 \
+                 when --follow is enabled."
             ));
         }
+
+        self.validate_pipeline_sync()?;
 
         Ok(())
     }
@@ -823,10 +981,19 @@ impl StartCmd {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use arc_consensus_types::TelemetryConfig;
+    use clap::error::{ContextKind, ContextValue, ErrorKind};
     use std::fs::File;
     use tempfile::tempdir;
 
     const TEST_FEE_RECIPIENT: &str = "0xf97e180c050e5ab072211ad2c213eb5aee4df134";
+    const TEST_REMOTE_SIGNER_PUBLIC_KEY: &str =
+        "0x22faef225605e08abb380a5da398b609b6641cd7d1e4d718cc0fe6ecd8a2a094";
+
+    fn test_remote_signer_public_key() -> PublicKey {
+        parse_remote_signer_public_key(TEST_REMOTE_SIGNER_PUBLIC_KEY)
+            .expect("valid test public key")
+    }
 
     fn new_start_cmd() -> StartCmd {
         StartCmd {
@@ -834,10 +1001,6 @@ mod tests {
             p2p_addr: "/ip4/127.0.0.1/tcp/27000".parse().unwrap(),
             ..Default::default()
         }
-    }
-
-    fn dummy_url() -> Url {
-        Url::parse("http://localhost:8545").unwrap()
     }
 
     /// Assert that a file has secure permissions (0600 - read/write for owner only) on Unix systems
@@ -854,118 +1017,390 @@ mod tests {
     }
 
     #[test]
-    fn validate_ok_with_no_conflicting_options() {
+    fn validate_ok_with_default_options() {
         let cmd = new_start_cmd();
         assert!(
             cmd.validate().is_ok(),
-            "Command with valid options should be valid"
+            "default StartCmd must not trip any of validate()'s remaining checks"
         );
     }
 
     #[test]
-    fn validate_ok_with_only_ipc_options() {
-        let mut cmd = new_start_cmd();
-        cmd.eth_socket = Some("/tmp/reth.ipc".to_string());
-        cmd.execution_socket = Some("/tmp/reth-auth.ipc".to_string());
-        assert!(
-            cmd.validate().is_ok(),
-            "Should be valid with only IPC options"
+    fn parse_ipc_socket_combinations() {
+        const RETH: &str = "/tmp/reth.ipc";
+        const AUTH: &str = "/tmp/reth-auth.ipc";
+        let cases = [
+            (Some(RETH), Some(AUTH), None),
+            (None, None, None),
+            (Some(RETH), None, Some("--execution-socket <PATH>")),
+            (None, Some(AUTH), Some("--eth-socket <PATH>")),
+        ];
+
+        for (eth_socket, execution_socket, expected_missing) in cases {
+            let mut args = vec![
+                "arc-node-consensus",
+                "--moniker",
+                "test",
+                "--p2p.addr",
+                "/ip4/127.0.0.1/tcp/27000",
+            ];
+            if let Some(path) = eth_socket {
+                args.push("--eth-socket");
+                args.push(path);
+            }
+            if let Some(path) = execution_socket {
+                args.push("--execution-socket");
+                args.push(path);
+            }
+
+            match expected_missing {
+                None => {
+                    let parsed = StartCmd::try_parse_from(&args).unwrap_or_else(|err| {
+                        panic!(
+                            "eth_socket={eth_socket:?} execution_socket={execution_socket:?} \
+                             must parse: {err}"
+                        )
+                    });
+                    assert_eq!(parsed.eth_socket.as_deref(), eth_socket);
+                    assert_eq!(parsed.execution_socket.as_deref(), execution_socket);
+                }
+                Some(missing) => {
+                    let err = StartCmd::try_parse_from(&args)
+                        .expect_err("a lone IPC socket must be rejected");
+                    assert_eq!(err.kind(), ErrorKind::MissingRequiredArgument);
+                    assert!(
+                        matches!(
+                            err.get(ContextKind::InvalidArg),
+                            Some(ContextValue::Strings(flags))
+                                if flags == &[missing.to_string()]
+                        ),
+                        "error must name only the missing flag {missing}, got: {err}"
+                    );
+                }
+            }
+        }
+    }
+
+    // Pipeline sync tests
+    #[test]
+    fn pipeline_sync_defaults_to_off() {
+        let cmd = StartCmd::default();
+        assert!(!cmd.pipeline_sync);
+        assert_eq!(
+            cmd.pipeline_sync_min_gap,
+            arc_consensus_types::config::ExecutionConfig::DEFAULT_PIPELINE_SYNC_MIN_GAP,
+        );
+        assert_eq!(
+            cmd.pipeline_sync_peer_probe_timeout,
+            arc_consensus_types::config::ExecutionConfig::DEFAULT_PIPELINE_SYNC_PEER_PROBE_TIMEOUT,
+        );
+    }
+
+    /// Drift guard: a `clap` parse with no pipeline-sync flags must produce
+    /// the same values as `StartCmd::default()` (and therefore as the
+    /// `ExecutionConfig::DEFAULT_PIPELINE_SYNC_*` consts, since both the
+    /// `default_value_t` (gap) and `default_value` (timeout, via the
+    /// pre-formatted `_STR` const) reference those consts).
+    #[test]
+    fn pipeline_sync_clap_defaults_match_const_defaults() {
+        let args = vec![
+            "arc-node-consensus",
+            "--moniker",
+            "test",
+            "--p2p.addr",
+            "/ip4/127.0.0.1/tcp/27000",
+        ];
+        let parsed = StartCmd::try_parse_from(args).unwrap();
+        let cmd_default = StartCmd::default();
+        assert_eq!(parsed.pipeline_sync, cmd_default.pipeline_sync);
+        assert_eq!(
+            parsed.pipeline_sync_min_gap,
+            cmd_default.pipeline_sync_min_gap,
+        );
+        assert_eq!(
+            parsed.pipeline_sync_peer_probe_timeout,
+            cmd_default.pipeline_sync_peer_probe_timeout,
+        );
+        assert_eq!(
+            parsed.pipeline_sync_min_gap,
+            arc_consensus_types::config::ExecutionConfig::DEFAULT_PIPELINE_SYNC_MIN_GAP,
+        );
+        assert_eq!(
+            parsed.pipeline_sync_peer_probe_timeout,
+            arc_consensus_types::config::ExecutionConfig::DEFAULT_PIPELINE_SYNC_PEER_PROBE_TIMEOUT,
+        );
+        assert_eq!(
+            parsed.pipeline_sync_max_passes,
+            cmd_default.pipeline_sync_max_passes,
+        );
+        assert_eq!(
+            parsed.pipeline_sync_max_passes,
+            arc_consensus_types::config::ExecutionConfig::DEFAULT_PIPELINE_SYNC_MAX_PASSES,
+        );
+    }
+
+    /// Drift guard: the clap `default_value` literal must agree with the
+    /// hand-written `StartCmd::default()`, which never goes through the parser.
+    /// `follow_stale_timeout_cli_default_matches_start_config_const` in
+    /// `arc-node-consensus` pins that impl to
+    /// `StartConfig::DEFAULT_RPC_SYNC_STALE_TIMEOUT`; the const cannot be named
+    /// here, because this crate must not depend on the app crate.
+    #[test]
+    fn follow_stale_timeout_clap_default_matches_cmd_default() {
+        let args = vec![
+            "arc-node-consensus",
+            "--moniker",
+            "test",
+            "--p2p.addr",
+            "/ip4/127.0.0.1/tcp/27000",
+        ];
+        let parsed = StartCmd::try_parse_from(args).unwrap();
+
+        assert_eq!(
+            parsed.follow_stale_timeout,
+            StartCmd::default().follow_stale_timeout,
+        );
+    }
+
+    /// Pins the shipped pass count: the sibling drift guards only compare
+    /// against the const, so a revert to single-pass catch-up fails here.
+    #[test]
+    fn pipeline_sync_defaults_to_two_passes() {
+        let args = vec![
+            "arc-node-consensus",
+            "--moniker",
+            "test",
+            "--p2p.addr",
+            "/ip4/127.0.0.1/tcp/27000",
+        ];
+        let parsed = StartCmd::try_parse_from(args).unwrap();
+        assert_eq!(parsed.pipeline_sync_max_passes, 2);
+    }
+
+    /// Ensure the pre-formatted humantime string used by clap's `default_value`
+    /// for `--pipeline-sync-peer-probe-timeout` parses back to the canonical
+    /// `Duration` const. Without this, the two sibling consts could drift
+    /// (e.g. someone changes the `Duration` to `45s` but leaves the `_STR` at
+    /// `"30s"`), and only an end-to-end clap parse would catch it.
+    #[test]
+    fn pipeline_sync_default_timeout_string_matches_const() {
+        let parsed = parse_humantime_duration(
+            arc_consensus_types::config::ExecutionConfig::DEFAULT_PIPELINE_SYNC_PEER_PROBE_TIMEOUT_STR,
+        )
+        .expect("DEFAULT_PIPELINE_SYNC_PEER_PROBE_TIMEOUT_STR must parse");
+        assert_eq!(
+            parsed,
+            arc_consensus_types::config::ExecutionConfig::DEFAULT_PIPELINE_SYNC_PEER_PROBE_TIMEOUT,
         );
     }
 
     #[test]
-    fn validate_ok_with_only_rpc_options() {
-        let mut cmd = new_start_cmd();
-        cmd.eth_rpc_endpoint = Some(dummy_url());
-        cmd.execution_endpoint = Some(dummy_url());
-        cmd.execution_jwt = Some("/path/to/jwt.hex".to_string());
-        assert!(
-            cmd.validate().is_ok(),
-            "Should be valid with only RPC options"
+    fn pipeline_sync_flag_enables() {
+        let args = vec![
+            "arc-node-consensus",
+            "--moniker",
+            "test",
+            "--p2p.addr",
+            "/ip4/127.0.0.1/tcp/27000",
+            "--pipeline-sync",
+        ];
+        let cmd = StartCmd::try_parse_from(args).unwrap();
+        assert!(cmd.pipeline_sync);
+    }
+
+    #[test]
+    fn pipeline_sync_min_gap_parsing() {
+        let args = vec![
+            "arc-node-consensus",
+            "--moniker",
+            "test",
+            "--p2p.addr",
+            "/ip4/127.0.0.1/tcp/27000",
+            "--pipeline-sync",
+            "--pipeline-sync-min-gap",
+            "128",
+        ];
+        let cmd = StartCmd::try_parse_from(args).unwrap();
+        assert_eq!(cmd.pipeline_sync_min_gap, 128);
+    }
+
+    #[test]
+    fn pipeline_sync_max_passes_parsing() {
+        let args = vec![
+            "arc-node-consensus",
+            "--moniker",
+            "test",
+            "--p2p.addr",
+            "/ip4/127.0.0.1/tcp/27000",
+            "--pipeline-sync",
+            "--pipeline-sync-max-passes",
+            "3",
+        ];
+        let cmd = StartCmd::try_parse_from(args).unwrap();
+        assert_eq!(cmd.pipeline_sync_max_passes, 3);
+    }
+
+    #[test]
+    fn pipeline_sync_peer_probe_timeout_parsing() {
+        let args = vec![
+            "arc-node-consensus",
+            "--moniker",
+            "test",
+            "--p2p.addr",
+            "/ip4/127.0.0.1/tcp/27000",
+            "--pipeline-sync",
+            "--pipeline-sync-peer-probe-timeout",
+            "1min",
+        ];
+        let cmd = StartCmd::try_parse_from(args).unwrap();
+        assert_eq!(
+            cmd.pipeline_sync_peer_probe_timeout,
+            Duration::from_secs(60)
         );
     }
 
     #[test]
-    #[tracing_test::traced_test]
-    fn validate_warns_on_deprecated_rpc_transport() {
-        let mut cmd = new_start_cmd();
-        cmd.eth_rpc_endpoint = Some(dummy_url());
-        cmd.execution_endpoint = Some(dummy_url());
-        cmd.execution_jwt = Some("/path/to/jwt.hex".to_string());
-
-        assert!(cmd.validate().is_ok(), "RPC options remain valid");
-        assert!(
-            logs_contain("deprecated") && logs_contain("v0.9.0"),
-            "RPC transport must emit a deprecation warning naming v0.9.0"
-        );
+    fn pipeline_sync_peer_probe_timeout_rejects_garbage() {
+        let args = vec![
+            "arc-node-consensus",
+            "--moniker",
+            "test",
+            "--p2p.addr",
+            "/ip4/127.0.0.1/tcp/27000",
+            "--pipeline-sync-peer-probe-timeout",
+            "not-a-duration",
+        ];
+        assert!(StartCmd::try_parse_from(args).is_err());
     }
 
     #[test]
-    #[tracing_test::traced_test]
-    fn validate_warns_on_execution_ws_endpoint_alone() {
+    fn validate_err_when_pipeline_sync_on_archive() {
         let mut cmd = new_start_cmd();
-        cmd.execution_ws_endpoint = Some(dummy_url());
-
-        assert!(cmd.validate().is_ok(), "ws endpoint alone stays valid");
-        assert!(
-            logs_contain("deprecated"),
-            "--execution-ws-endpoint must trigger the deprecation warning"
-        );
-    }
-
-    #[test]
-    #[tracing_test::traced_test]
-    fn validate_no_deprecation_warning_in_ipc_mode() {
-        let mut cmd = new_start_cmd();
-        cmd.eth_socket = Some("/tmp/reth.ipc".to_string());
-        cmd.execution_socket = Some("/tmp/reth-auth.ipc".to_string());
-
-        assert!(cmd.validate().is_ok(), "IPC options remain valid");
-        assert!(
-            !logs_contain("deprecated"),
-            "IPC mode must not emit the RPC deprecation warning"
-        );
-    }
-
-    #[test]
-    fn validate_err_when_mixing_ipc_and_rpc() {
-        let mut cmd = new_start_cmd();
-        cmd.eth_socket = Some("/tmp/reth.ipc".to_string());
-        cmd.eth_rpc_endpoint = Some(dummy_url());
+        cmd.pipeline_sync = true;
 
         let result = cmd.validate();
-        assert!(result.is_err(), "Should fail when mixing IPC and RPC");
-
+        assert!(result.is_err());
         let err_msg = result.unwrap_err().to_string();
-        assert!(err_msg.contains("Conflicting options detected"));
+        assert!(err_msg.contains("--pipeline-sync requires CL certificate pruning"));
+
+        cmd.pipeline_sync = false;
+        assert!(cmd.validate().is_ok());
     }
 
     #[test]
-    fn validate_err_with_another_mix_of_options() {
+    fn validate_err_when_pipeline_sync_without_value_sync() {
         let mut cmd = new_start_cmd();
-        cmd.execution_socket = Some("/tmp/reth-auth.ipc".to_string());
-        cmd.execution_jwt = Some("/path/to/jwt.hex".to_string());
+        cmd.pipeline_sync = true;
+        cmd.full = true;
+        cmd.value_sync = false;
 
         let result = cmd.validate();
-        assert!(
-            result.is_err(),
-            "Should fail with another mix of IPC and RPC"
-        );
-    }
-
-    #[test]
-    fn validate_err_with_zero_persistence_backpressure_threshold() {
-        let mut cmd = new_start_cmd();
-        cmd.execution_persistence_backpressure_threshold = 0;
-
-        let result = cmd.validate();
-        assert!(
-            result.is_err(),
-            "Should fail with zero persistence backpressure threshold"
-        );
-
+        assert!(result.is_err());
         let err_msg = result.unwrap_err().to_string();
-        assert!(err_msg.contains("execution-persistence-backpressure-threshold"));
+        assert!(err_msg.contains("--pipeline-sync requires value sync"));
+
+        cmd.value_sync = true;
+        assert!(cmd.validate().is_ok());
+    }
+
+    #[test]
+    fn validate_ok_when_pipeline_sync_with_full() {
+        let mut cmd = new_start_cmd();
+        cmd.pipeline_sync = true;
+        cmd.full = true;
+        assert!(cmd.validate().is_ok());
+    }
+
+    #[test]
+    fn validate_ok_when_pipeline_sync_with_certificates_distance() {
+        let mut cmd = new_start_cmd();
+        cmd.pipeline_sync = true;
+        cmd.prune_certificates_distance = 1000;
+        assert!(cmd.validate().is_ok());
+    }
+
+    #[test]
+    fn validate_err_with_zero_pipeline_sync_min_gap_when_enabled() {
+        let mut cmd = new_start_cmd();
+        cmd.pipeline_sync = true;
+        cmd.full = true;
+        cmd.pipeline_sync_min_gap = 0;
+
+        let result = cmd.validate();
+        assert!(result.is_err());
+        let err_msg = result.unwrap_err().to_string();
+        assert!(err_msg.contains("--pipeline-sync-min-gap"));
+
+        // Disabling the feature removes the constraint.
+        cmd.pipeline_sync = false;
+        assert!(cmd.validate().is_ok());
+    }
+
+    #[test]
+    fn validate_err_with_zero_pipeline_sync_max_passes_when_enabled() {
+        let mut cmd = new_start_cmd();
+        cmd.pipeline_sync = true;
+        cmd.full = true;
+        cmd.pipeline_sync_max_passes = 0;
+
+        let result = cmd.validate();
+        assert!(result.is_err());
+        let err_msg = result.unwrap_err().to_string();
+        assert!(err_msg.contains("--pipeline-sync-max-passes"));
+
+        // Disabling the feature removes the constraint.
+        cmd.pipeline_sync = false;
+        assert!(cmd.validate().is_ok());
+    }
+
+    #[test]
+    fn validate_err_with_zero_peer_probe_timeout_when_enabled() {
+        let mut cmd = new_start_cmd();
+        cmd.pipeline_sync = true;
+        cmd.full = true;
+        cmd.pipeline_sync_peer_probe_timeout = Duration::ZERO;
+
+        let result = cmd.validate();
+        assert!(result.is_err());
+        let err_msg = result.unwrap_err().to_string();
+        assert!(err_msg.contains("--pipeline-sync-peer-probe-timeout"));
+
+        cmd.pipeline_sync = false;
+        assert!(cmd.validate().is_ok());
+    }
+
+    #[test]
+    fn validate_err_with_zero_follow_stale_timeout_when_enabled() {
+        let mut cmd = new_start_cmd();
+        cmd.follow = true;
+        cmd.follow_stale_timeout = Duration::ZERO;
+
+        let result = cmd.validate();
+        assert!(result.is_err());
+        let err_msg = result.unwrap_err().to_string();
+        assert!(err_msg.contains("--follow.stale-timeout"));
+
+        cmd.follow = false;
+        assert!(cmd.validate().is_ok());
+    }
+
+    /// A global `[cl.config]` in a Quake manifest reaches validators as well as
+    /// followers. Emitting `--follow.stale-timeout` for a node without `--follow`
+    /// would fail the trial parse, because the flag requires it.
+    #[test]
+    fn to_cli_flags_omits_stale_timeout_without_follow() {
+        let mut cmd = new_start_cmd();
+        cmd.follow = false;
+        cmd.follow_stale_timeout = Duration::from_secs(45);
+
+        let flags = cmd.to_cli_flags();
+        assert!(
+            !flags.iter().any(|f| f.contains("follow.stale-timeout")),
+            "{flags:?}"
+        );
+
+        let args = std::iter::once("arc-node-consensus".to_string()).chain(flags);
+        StartCmd::try_parse_from(args).expect("flags for a non-follow node must parse");
     }
 
     #[test]
@@ -1233,7 +1668,159 @@ mod tests {
         ];
         let cmd = StartCmd::try_parse_from(args).unwrap();
         assert_eq!(cmd.signing_remote, Some("http://signer:10340".to_string()));
+        assert_eq!(cmd.signing_expected_public_key, None);
         assert_eq!(cmd.signing_tls_cert_path, None);
+        assert!(!cmd.signing_allow_insecure_http);
+        assert_eq!(
+            cmd.signing_protocol_version,
+            SignerProtocolVersion::V1,
+            "an existing deployment that does not pass the flag stays on v1"
+        );
+    }
+
+    #[test]
+    fn signing_expected_public_key_parses() {
+        let args = vec![
+            "arc-node-consensus",
+            "--validator",
+            "--suggested-fee-recipient",
+            TEST_FEE_RECIPIENT,
+            "--signing.remote",
+            "http://signer:10340",
+            "--signing.expected-public-key",
+            TEST_REMOTE_SIGNER_PUBLIC_KEY,
+        ];
+
+        let cmd = StartCmd::try_parse_from(args).unwrap();
+
+        assert_eq!(
+            cmd.signing_expected_public_key,
+            Some(test_remote_signer_public_key())
+        );
+    }
+
+    #[test]
+    fn signing_protocol_version_v2_parses() {
+        let args = vec![
+            "arc-node-consensus",
+            "--moniker",
+            "test",
+            "--p2p.addr",
+            "/ip4/127.0.0.1/tcp/27000",
+            "--validator",
+            "--suggested-fee-recipient",
+            TEST_FEE_RECIPIENT,
+            "--signing.remote",
+            "http://signer:10340",
+            "--signing.protocol-version",
+            "v2",
+            "--signing.replica-name",
+            "validator-0-a",
+        ];
+        let cmd = StartCmd::try_parse_from(args).unwrap();
+        assert_eq!(cmd.signing_protocol_version, SignerProtocolVersion::V2);
+        assert_eq!(
+            cmd.signing_replica_name.as_ref().map(ReplicaName::as_str),
+            Some("validator-0-a")
+        );
+    }
+
+    fn remote_signer_args<'a>(extra: &[&'a str]) -> Vec<&'a str> {
+        let mut args = vec![
+            "arc-node-consensus",
+            "--moniker",
+            "test",
+            "--p2p.addr",
+            "/ip4/127.0.0.1/tcp/27000",
+            "--validator",
+            "--suggested-fee-recipient",
+            TEST_FEE_RECIPIENT,
+            "--signing.remote",
+            "http://signer:10340",
+        ];
+        args.extend_from_slice(extra);
+        args
+    }
+
+    #[test]
+    fn signing_protocol_version_v2_requires_a_replica_name() {
+        // The v2 signer refuses every Sign without one.
+        let args = remote_signer_args(&["--signing.protocol-version", "v2"]);
+        assert!(StartCmd::try_parse_from(args).is_err());
+    }
+
+    #[test]
+    fn signing_replica_name_rejects_what_the_signer_rejects() {
+        for name in ["", "validator 0", &"x".repeat(256)] {
+            let args = remote_signer_args(&[
+                "--signing.protocol-version",
+                "v2",
+                "--signing.replica-name",
+                name,
+            ]);
+            assert!(StartCmd::try_parse_from(args).is_err(), "{name:?}");
+        }
+    }
+
+    #[test]
+    fn signing_replica_name_is_accepted_under_v1() {
+        // Lets an operator set the name before switching the version.
+        let args = remote_signer_args(&["--signing.replica-name", "validator-0-a"]);
+        let cmd = StartCmd::try_parse_from(args).unwrap();
+        assert_eq!(cmd.signing_protocol_version, SignerProtocolVersion::V1);
+        assert!(cmd.signing_replica_name.is_some());
+    }
+
+    #[test]
+    fn signing_replica_name_without_remote_fails() {
+        let args = vec![
+            "arc-node-consensus",
+            "--moniker",
+            "test",
+            "--p2p.addr",
+            "/ip4/127.0.0.1/tcp/27000",
+            "--validator",
+            "--suggested-fee-recipient",
+            TEST_FEE_RECIPIENT,
+            "--signing.replica-name",
+            "validator-0-a",
+        ];
+        assert!(StartCmd::try_parse_from(args).is_err());
+    }
+
+    #[test]
+    fn signing_protocol_version_rejects_an_unknown_value() {
+        let args = vec![
+            "arc-node-consensus",
+            "--moniker",
+            "test",
+            "--p2p.addr",
+            "/ip4/127.0.0.1/tcp/27000",
+            "--validator",
+            "--suggested-fee-recipient",
+            TEST_FEE_RECIPIENT,
+            "--signing.remote",
+            "http://signer:10340",
+            "--signing.protocol-version",
+            "v3",
+        ];
+        assert!(StartCmd::try_parse_from(args).is_err());
+    }
+
+    #[test]
+    fn signing_protocol_version_without_remote_fails() {
+        // Mirrors --signing.tls-cert-path: the flag is meaningless without a remote
+        // signer, so clap should refuse it rather than silently ignore it.
+        let args = vec![
+            "arc-node-consensus",
+            "--moniker",
+            "test",
+            "--p2p.addr",
+            "/ip4/127.0.0.1/tcp/27000",
+            "--signing.protocol-version",
+            "v2",
+        ];
+        assert!(StartCmd::try_parse_from(args).is_err());
     }
 
     #[test]
@@ -1261,6 +1848,25 @@ mod tests {
     }
 
     #[test]
+    fn signing_remote_allows_explicit_insecure_http() {
+        let args = vec![
+            "arc-node-consensus",
+            "--moniker",
+            "test",
+            "--p2p.addr",
+            "/ip4/127.0.0.1/tcp/27000",
+            "--validator",
+            "--suggested-fee-recipient",
+            TEST_FEE_RECIPIENT,
+            "--signing.remote",
+            "http://signer:10340",
+            "--signing.allow-insecure-http",
+        ];
+        let cmd = StartCmd::try_parse_from(args).unwrap();
+        assert!(cmd.signing_allow_insecure_http);
+    }
+
+    #[test]
     fn signing_remote_without_validator_fails() {
         let args = vec![
             "arc-node-consensus",
@@ -1272,6 +1878,42 @@ mod tests {
             "http://signer:10340",
         ];
         assert!(StartCmd::try_parse_from(args).is_err());
+    }
+
+    #[test]
+    fn signing_expected_public_key_without_remote_fails() {
+        let args = vec![
+            "arc-node-consensus",
+            "--signing.expected-public-key",
+            TEST_REMOTE_SIGNER_PUBLIC_KEY,
+        ];
+
+        assert!(StartCmd::try_parse_from(args).is_err());
+    }
+
+    #[test]
+    fn signing_expected_public_key_rejects_malformed_keys() {
+        for malformed in [
+            "not-hex",
+            "0x22faef22",
+            "0x0101010101010101010101010101010101010101010101010101010101010100",
+        ] {
+            let args = vec![
+                "arc-node-consensus",
+                "--validator",
+                "--suggested-fee-recipient",
+                TEST_FEE_RECIPIENT,
+                "--signing.remote",
+                "http://signer:10340",
+                "--signing.expected-public-key",
+                malformed,
+            ];
+
+            assert!(
+                StartCmd::try_parse_from(args).is_err(),
+                "{malformed} must be rejected"
+            );
+        }
     }
 
     #[test]
@@ -1290,10 +1932,25 @@ mod tests {
     }
 
     #[test]
+    fn signing_allow_insecure_http_without_remote_fails() {
+        let args = vec![
+            "arc-node-consensus",
+            "--moniker",
+            "test",
+            "--p2p.addr",
+            "/ip4/127.0.0.1/tcp/27000",
+            "--signing.allow-insecure-http",
+        ];
+        assert!(StartCmd::try_parse_from(args).is_err());
+    }
+
+    #[test]
     fn default_is_local_signing() {
         let cmd = new_start_cmd();
         assert_eq!(cmd.signing_remote, None);
+        assert_eq!(cmd.signing_expected_public_key, None);
         assert_eq!(cmd.signing_tls_cert_path, None);
+        assert!(!cmd.signing_allow_insecure_http);
     }
 
     // Discovery tests
@@ -1698,15 +2355,24 @@ mod tests {
             value_sync: false,
             eth_socket: Some("/tmp/reth.ipc".to_string()),
             execution_socket: Some("/tmp/reth-auth.ipc".to_string()),
-            eth_rpc_endpoint: None,
-            execution_endpoint: None,
-            execution_ws_endpoint: None,
-            execution_persistence_backpressure: true,
-            execution_persistence_backpressure_threshold: 32,
-            execution_jwt: None,
+            pipeline_sync: true,
+            pipeline_sync_min_gap: 64,
+            pipeline_sync_peer_probe_timeout: Duration::from_secs(45),
+            pipeline_sync_max_passes: 3,
             metrics: Some("127.0.0.1:9000".parse().unwrap()),
             rpc_addr: Some("127.0.0.1:31000".parse().unwrap()),
             rpc_admin: true,
+            telemetry: TelemetryCli {
+                enabled: true,
+                endpoint: Some("https://telemetry.example.com/v1/bundles".to_string()),
+                db_poll_interval_ms: 7_000,
+                api_poll_interval_ms: 20_000,
+                max_heights_per_bundle: 16,
+                max_bundle_bytes: TelemetryConfig::DEFAULT_MAX_BUNDLE_BYTES,
+                request_timeout_ms: 5_000,
+                backoff_initial_ms: 500,
+                backoff_max_ms: 60_000,
+            },
             runtime_flavor: RUNTIME_SINGLE_THREADED.to_string(),
             worker_threads: Some(8),
             full: false,
@@ -1723,13 +2389,18 @@ mod tests {
             ),
             skip_db_upgrade: true,
             signing_remote: Some("http://signer:10340".to_string()),
+            signing_expected_public_key: Some(test_remote_signer_public_key()),
             signing_tls_cert_path: Some("/etc/arc/signer.pem".to_string()),
+            signing_allow_insecure_http: true,
+            signing_protocol_version: SignerProtocolVersion::V2,
+            signing_replica_name: Some("validator-0-a".parse().unwrap()),
             #[cfg(feature = "byzantine")]
             byzantine: Some(
                 serde_json::from_str(r#"{"equivocate_votes":{"mode":"always"}}"#).unwrap(),
             ),
             follow: true,
             follow_endpoints: vec!["http://rpc-1:8545,ws=8546".parse().unwrap()],
+            follow_stale_timeout: Duration::from_secs(45),
         };
 
         let args = std::iter::once("arc-node-consensus".to_string())

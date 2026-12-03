@@ -291,6 +291,7 @@ impl FromStr for TxTypeMix {
     }
 }
 
+#[derive(Clone)]
 pub struct Config {
     /// Number of transaction generators to run in parallel
     pub num_generators: usize,
@@ -349,6 +350,16 @@ pub struct Config {
     /// The directory is created automatically if it does not
     /// exist.
     pub csv_dir: Option<PathBuf>,
+    /// BIP-39 mnemonic for the signing accounts.
+    pub mnemonic: String,
+    /// BIP-32 path template. `{index}` is replaced with the account index.
+    pub derivation_path: String,
+    /// Chain id override. `None` means read `eth_chainId` from the first target.
+    pub chain_id: Option<u64>,
+    /// EIP-1559 max fee per gas, in wei.
+    pub max_fee_per_gas: u128,
+    /// EIP-1559 max priority fee per gas, in wei.
+    pub max_priority_fee_per_gas: u128,
 }
 
 impl Config {
@@ -384,6 +395,7 @@ impl Config {
                 "--mix includes erc20 weight but --erc20-fn-weights has no enabled functions"
             );
         }
+        crate::accounts::format_derivation_path(&self.derivation_path, 0)?;
         Ok(())
     }
 }
@@ -458,6 +470,11 @@ mod tests {
             },
             tx_latency: false,
             csv_dir: None,
+            mnemonic: crate::spammer::TEST_MNEMONIC.to_string(),
+            derivation_path: crate::accounts::DEFAULT_DERIVATION_PATH.to_string(),
+            chain_id: None,
+            max_fee_per_gas: crate::generator::MAX_FEE_PER_GAS,
+            max_priority_fee_per_gas: crate::generator::MAX_PRIORITY_FEE_PER_GAS,
         }
     }
 

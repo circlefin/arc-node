@@ -26,9 +26,10 @@
 //! the minter role.
 
 use super::helpers::{
-    eip7708::{call_tracer_options, NATIVE_COIN_AUTHORITY_ADDRESS, TRANSFER_EVENT_SIGNATURE},
+    eip7708::{NATIVE_COIN_AUTHORITY_ADDRESS, SYSTEM_ADDRESS, TRANSFER_EVENT_SIGNATURE},
     utils::send_and_mine,
 };
+use alloy_network::ReceiptResponse;
 use alloy_primitives::{address, Address, Bytes, U256};
 use alloy_rpc_types_eth::{TransactionInput, TransactionRequest};
 use alloy_sol_types::{sol, SolCall};
@@ -103,8 +104,6 @@ async fn test_unauthorized_mint_call_reverts_no_log() -> Result<()> {
     .await?;
     assert!(!receipt.status());
     assert_eq!(receipt.logs().len(), 0);
-    node.trace_transaction(receipt.transaction_hash, call_tracer_options())
-        .await?;
     Ok(())
 }
 
@@ -136,8 +135,6 @@ async fn test_unauthorized_burn_call_reverts_no_log() -> Result<()> {
     .await?;
     assert!(!receipt.status());
     assert_eq!(receipt.logs().len(), 0);
-    node.trace_transaction(receipt.transaction_hash, call_tracer_options())
-        .await?;
     Ok(())
 }
 
@@ -170,8 +167,6 @@ async fn test_unauthorized_transfer_call_reverts_no_log() -> Result<()> {
     .await?;
     assert!(!receipt.status());
     assert_eq!(receipt.logs().len(), 0);
-    node.trace_transaction(receipt.transaction_hash, call_tracer_options())
-        .await?;
     Ok(())
 }
 
@@ -198,8 +193,6 @@ async fn test_value_to_native_coin_authority() -> Result<()> {
     .await?;
     assert!(!receipt.status());
     assert_eq!(receipt.logs().len(), 0);
-    node.trace_transaction(receipt.transaction_hash, call_tracer_options())
-        .await?;
     Ok(())
 }
 
@@ -224,8 +217,6 @@ async fn test_value_to_native_coin_control() -> Result<()> {
     .await?;
     assert!(!receipt.status());
     assert_eq!(receipt.logs().len(), 0);
-    node.trace_transaction(receipt.transaction_hash, call_tracer_options())
-        .await?;
     Ok(())
 }
 
@@ -250,8 +241,6 @@ async fn test_zero_value_call_to_native_fiat_token() -> Result<()> {
     .await?;
     assert!(!receipt.status());
     assert_eq!(receipt.logs().len(), 0);
-    node.trace_transaction(receipt.transaction_hash, call_tracer_options())
-        .await?;
     Ok(())
 }
 
@@ -279,8 +268,6 @@ async fn test_total_supply_read_no_log() -> Result<()> {
     .await?;
     assert!(receipt.status());
     assert_eq!(receipt.logs().len(), 0);
-    node.trace_transaction(receipt.transaction_hash, call_tracer_options())
-        .await?;
     Ok(())
 }
 
@@ -325,7 +312,11 @@ async fn test_authorized_mint_via_native_fiat_token() -> Result<()> {
     )
     .await?;
     assert!(receipt.status());
+    // The mint emits three logs: the EIP-7708 synthetic Transfer from SYSTEM_ADDRESS (18-decimal
+    // native units) at index 0, followed by NativeFiatToken's own ERC-20 events (6-decimal). Pin
+    // the emitter so index 0 can't silently become the ERC-20 Transfer (same topics).
     let log = &receipt.logs()[0];
+    assert_eq!(log.address(), SYSTEM_ADDRESS);
     let topics = log.topics();
     assert_eq!(topics.len(), 3);
     assert_eq!(topics[0], TRANSFER_EVENT_SIGNATURE);
@@ -335,8 +326,6 @@ async fn test_authorized_mint_via_native_fiat_token() -> Result<()> {
         log.data().data.as_ref(),
         native_amount.to_be_bytes::<32>().as_slice()
     );
-    node.trace_transaction(receipt.transaction_hash, call_tracer_options())
-        .await?;
     let balance = node.balance(mint_recipient, None).await?;
     assert_eq!(balance, native_amount);
     Ok(())
@@ -396,7 +385,10 @@ async fn test_authorized_burn_via_native_fiat_token() -> Result<()> {
     )
     .await?;
     assert!(burn_receipt.status());
+    // Index 0 is the EIP-7708 synthetic Transfer from SYSTEM_ADDRESS; NativeFiatToken's own ERC-20
+    // events follow. Pin the emitter so index 0 can't silently become the ERC-20 Transfer.
     let log = &burn_receipt.logs()[0];
+    assert_eq!(log.address(), SYSTEM_ADDRESS);
     let topics = log.topics();
     assert_eq!(topics.len(), 3);
     assert_eq!(topics[0], TRANSFER_EVENT_SIGNATURE);
@@ -406,8 +398,6 @@ async fn test_authorized_burn_via_native_fiat_token() -> Result<()> {
         log.data().data.as_ref(),
         native_units(burn_amount).to_be_bytes::<32>().as_slice()
     );
-    node.trace_transaction(burn_receipt.transaction_hash, call_tracer_options())
-        .await?;
     Ok(())
 }
 
@@ -469,7 +459,10 @@ async fn test_authorized_transfer_via_native_fiat_token() -> Result<()> {
     .await?;
     assert!(transfer_receipt.status());
     let native_transfer_amount = native_units(transfer_amount);
+    // Index 0 is the EIP-7708 synthetic Transfer from SYSTEM_ADDRESS; NativeFiatToken's own ERC-20
+    // events follow. Pin the emitter so index 0 can't silently become the ERC-20 Transfer.
     let log = &transfer_receipt.logs()[0];
+    assert_eq!(log.address(), SYSTEM_ADDRESS);
     let topics = log.topics();
     assert_eq!(topics.len(), 3);
     assert_eq!(topics[0], TRANSFER_EVENT_SIGNATURE);
@@ -479,8 +472,6 @@ async fn test_authorized_transfer_via_native_fiat_token() -> Result<()> {
         log.data().data.as_ref(),
         native_transfer_amount.to_be_bytes::<32>().as_slice()
     );
-    node.trace_transaction(transfer_receipt.transaction_hash, call_tracer_options())
-        .await?;
     let balance = node.balance(transfer_recipient, None).await?;
     assert_eq!(balance, native_transfer_amount);
     Ok(())

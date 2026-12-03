@@ -38,11 +38,13 @@ fn build_service_name(base: &str, index: usize) -> String {
 }
 
 /// Local build targets for one layer: every distinct locally-built node image,
-/// plus the layer's upgrade image, each with a unique compose service name.
-/// `images` may contain duplicates and remote (ghcr.io) references; both are skipped.
+/// then every distinct locally-built upgrade image, each with a unique compose
+/// service name. Inputs may contain duplicates and remote (ghcr.io) references;
+/// both are skipped. A single shared `seen` set means an upgrade image equal to
+/// a starting image is not built twice.
 fn local_builds(
     images: &[String],
-    upgrade: Option<&String>,
+    upgrades: &[String],
     base_name: &str,
     upgrade_name: &str,
 ) -> Vec<setup::ImageBuild> {
@@ -56,35 +58,37 @@ fn local_builds(
             });
         }
     }
-    if let Some(tag) = upgrade {
+    let mut upgrade_index = 0;
+    for tag in upgrades {
         if should_build_locally(tag) && seen.insert(tag.clone()) {
             builds.push(setup::ImageBuild {
-                service_name: upgrade_name.to_string(),
+                service_name: build_service_name(upgrade_name, upgrade_index),
                 tag: tag.clone(),
             });
+            upgrade_index += 1;
         }
     }
     builds
 }
 
 /// Build lists of local Docker images to build (excluding remote images), covering
-/// every distinct per-node image plus the global upgrade images.
+/// every distinct per-node image plus every distinct per-node upgrade image.
 pub(crate) fn local_images_to_build(
     el_images: &[String],
     cl_images: &[String],
-    el_upgrade: Option<&String>,
-    cl_upgrade: Option<&String>,
+    el_upgrades: &[String],
+    cl_upgrades: &[String],
 ) -> (Vec<setup::ImageBuild>, Vec<setup::ImageBuild>) {
     (
         local_builds(
             el_images,
-            el_upgrade,
+            el_upgrades,
             "arc_execution_build",
             "arc_execution_upgrade_build",
         ),
         local_builds(
             cl_images,
-            cl_upgrade,
+            cl_upgrades,
             "arc_consensus_build",
             "arc_consensus_upgrade_build",
         ),
@@ -176,7 +180,7 @@ mod tests {
             "arc_execution:old".to_string(),
         ];
         let cl = ["arc_consensus:latest".to_string()];
-        let (reth, malachite) = local_images_to_build(&el, &cl, None, None);
+        let (reth, malachite) = local_images_to_build(&el, &cl, &[], &[]);
 
         assert_eq!(
             tags(&reth),
@@ -197,7 +201,7 @@ mod tests {
             "ghcr.io/org/el:0.6.0".to_string(),
         ];
         let cl = ["arc_consensus:latest".to_string()];
-        let (reth, _) = local_images_to_build(&el, &cl, None, None);
+        let (reth, _) = local_images_to_build(&el, &cl, &[], &[]);
         assert_eq!(tags(&reth), vec!["arc_execution:latest"]);
     }
 
@@ -205,12 +209,48 @@ mod tests {
     fn local_images_to_build_includes_upgrade_images() {
         let el = ["arc_execution:latest".to_string()];
         let cl = ["arc_consensus:latest".to_string()];
-        let el_up = "arc_execution:next".to_string();
-        let (reth, _) = local_images_to_build(&el, &cl, Some(&el_up), None);
+        let el_up = ["arc_execution:next".to_string()];
+        let (reth, _) = local_images_to_build(&el, &cl, &el_up, &[]);
         assert_eq!(
             tags(&reth),
             vec!["arc_execution:latest", "arc_execution:next"]
         );
         assert_eq!(reth[1].service_name, "arc_execution_upgrade_build");
+    }
+
+    #[test]
+    fn local_images_to_build_unions_distinct_upgrades() {
+        // Multiple distinct per-node upgrade images each get their own build;
+        // duplicates collapse; the first keeps the historical upgrade name.
+        let el = ["arc_execution:latest".to_string()];
+        let cl = ["arc_consensus:latest".to_string()];
+        let el_up = [
+            "arc_execution:u1".to_string(),
+            "arc_execution:u1".to_string(),
+            "arc_execution:u2".to_string(),
+        ];
+        let (reth, _) = local_images_to_build(&el, &cl, &el_up, &[]);
+        assert_eq!(
+            tags(&reth),
+            vec![
+                "arc_execution:latest",
+                "arc_execution:u1",
+                "arc_execution:u2"
+            ]
+        );
+        assert_eq!(reth[1].service_name, "arc_execution_upgrade_build");
+        assert_eq!(reth[2].service_name, "arc_execution_upgrade_build_1");
+        let names: HashSet<&str> = reth.iter().map(|b| b.service_name.as_str()).collect();
+        assert_eq!(names.len(), reth.len(), "service names must be unique");
+    }
+
+    #[test]
+    fn local_images_to_build_dedupes_upgrade_against_base() {
+        // An upgrade image identical to a starting image is built only once.
+        let el = ["arc_execution:latest".to_string()];
+        let cl = ["arc_consensus:latest".to_string()];
+        let el_up = ["arc_execution:latest".to_string()];
+        let (reth, _) = local_images_to_build(&el, &cl, &el_up, &[]);
+        assert_eq!(tags(&reth), vec!["arc_execution:latest"]);
     }
 }

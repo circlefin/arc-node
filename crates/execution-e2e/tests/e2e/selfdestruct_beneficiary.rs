@@ -17,13 +17,16 @@
 //! E2E regression for a fee paid to a beneficiary that is created and self-destructed in the
 //! same transaction: it must not be silently burned.
 
+use alloy_network::ReceiptResponse;
 use alloy_primitives::{address, Address, Bytes, TxHash, U256};
 use alloy_rpc_types_engine::{ExecutionData, PayloadStatusEnum};
 use alloy_rpc_types_eth::{BlockId, BlockNumberOrTag, TransactionInput, TransactionRequest};
 use arc_execution_e2e::{ArcSetup, ArcTestNode, TxKind};
 use eyre::Result;
 
-use super::helpers::payload::{forkchoice_state, mutate_payload, next_payload_attributes};
+use super::helpers::payload::{
+    build_attributes, forkchoice_state, mutate_payload, next_payload_attributes,
+};
 
 /// Initcode that self-destructs during construction: `PUSH1 0x00; SELFDESTRUCT`.
 /// Under EIP-6780 the account is created and destroyed within the same tx, so revm leaves the
@@ -66,10 +69,10 @@ async fn build_payload_with_fee_recipient(
 ) -> Result<ExecutionData> {
     let parent = node.get_block(BlockNumberOrTag::Latest).await?;
     let fork_choice_state = forkchoice_state(parent.header.hash);
-    let mut payload_attributes = next_payload_attributes(parent.header.timestamp);
+    let mut payload_attributes = next_payload_attributes(&parent.header);
     payload_attributes.suggested_fee_recipient = fee_recipient;
     let fcu_result = node
-        .fork_choice_updated(fork_choice_state, Some(payload_attributes))
+        .fork_choice_updated(fork_choice_state, build_attributes(payload_attributes))
         .await?;
     let payload_id = fcu_result
         .payload_id
@@ -106,9 +109,9 @@ async fn test_proposer_selected_selfdestructed_beneficiary_is_invalid() -> Resul
     // Build the block with the default (valid) beneficiary so the tx is included.
     let parent = node.get_block(BlockNumberOrTag::Latest).await?;
     let fork_choice_state = forkchoice_state(parent.header.hash);
-    let payload_attributes = next_payload_attributes(parent.header.timestamp);
+    let payload_attributes = next_payload_attributes(&parent.header);
     let fcu_result = node
-        .fork_choice_updated(fork_choice_state, Some(payload_attributes))
+        .fork_choice_updated(fork_choice_state, build_attributes(payload_attributes))
         .await?;
     let payload_id = fcu_result
         .payload_id
@@ -193,6 +196,7 @@ async fn test_payload_builder_skips_selfdestructed_beneficiary_tx_in_multi_tx_bl
         &fcu_result.payload_status.status,
         "forkChoiceUpdated while finalizing block",
     )?;
+    node.assert_balance_changes(payload.block_hash()).await?;
 
     let block = node.get_block(BlockNumberOrTag::Number(1)).await?;
     assert!(

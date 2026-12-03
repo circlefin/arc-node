@@ -17,33 +17,18 @@
 use async_trait::async_trait;
 use bytes::Bytes;
 
-use arc_consensus_types::signing::{SignedExtension, SignedProposal, SignedVote, SigningError};
-use arc_consensus_types::signing::{Signer, SigningProvider, VerificationResult, Verifier};
+use arc_consensus_types::signing::{
+    vote_extension_sign_bytes, ArcVerifier, SignedExtension, SignedProposal, SignedVote,
+};
+use arc_consensus_types::signing::{
+    Signer, SigningError, SigningProvider, VerificationResult, Verifier,
+};
 
 use crate::{ArcContext, Proposal, Vote};
-use malachitebft_core_types::{NilOrVal, ValidatorProof, VoteExtensionScope};
+use arc_consensus_types::Height;
+use malachitebft_core_types::{Round, ValidatorProof, VoteExtensionScope};
 
 pub use malachitebft_signing_ed25519::*;
-
-const VOTE_EXTENSION_DOMAIN: &[u8] = b"malachitebft/vote-extension/v1\0";
-
-fn vote_extension_sign_bytes(scope: &VoteExtensionScope<ArcContext>, extension: &Bytes) -> Vec<u8> {
-    let precommit = Vote::new_precommit(
-        scope.height,
-        scope.round,
-        NilOrVal::Val(scope.value_id),
-        scope.validator_address,
-    );
-    let precommit_bytes = precommit.to_sign_bytes();
-
-    let mut buf = Vec::new();
-    buf.extend_from_slice(VOTE_EXTENSION_DOMAIN);
-    buf.extend_from_slice(&(precommit_bytes.len() as u64).to_be_bytes());
-    buf.extend_from_slice(&precommit_bytes);
-    buf.extend_from_slice(&(extension.len() as u64).to_be_bytes());
-    buf.extend_from_slice(extension);
-    buf
-}
 
 #[derive(Clone)]
 pub struct LocalSigningProvider {
@@ -93,18 +78,19 @@ impl LocalSigningProvider {
 }
 
 #[async_trait]
+// A local key is always available, so it never declines: every sign is `Ok(Some(..))`.
 impl Signer<ArcContext> for LocalSigningProvider {
-    async fn sign_vote(&self, vote: Vote) -> Result<SignedVote<ArcContext>, SigningError> {
+    async fn sign_vote(&self, vote: Vote) -> Result<Option<SignedVote<ArcContext>>, SigningError> {
         let signature = self.sign(&vote.to_sign_bytes());
-        Ok(SignedVote::new(vote, signature))
+        Ok(Some(SignedVote::new(vote, signature)))
     }
 
     async fn sign_proposal(
         &self,
         proposal: Proposal,
-    ) -> Result<SignedProposal<ArcContext>, SigningError> {
+    ) -> Result<Option<SignedProposal<ArcContext>>, SigningError> {
         let signature = self.private_key.sign(&proposal.to_sign_bytes());
-        Ok(SignedProposal::new(proposal, signature))
+        Ok(Some(SignedProposal::new(proposal, signature)))
     }
 
     async fn sign_vote_extension(
@@ -128,6 +114,8 @@ impl Signer<ArcContext> for LocalSigningProvider {
     }
 }
 
+/// Verification needs no private key, so each method here uses [`ArcVerifier`]. A validator and a
+/// follower then check the same signature the same way.
 #[async_trait]
 impl Verifier<ArcContext> for LocalSigningProvider {
     async fn verify_signed_vote(
@@ -136,9 +124,9 @@ impl Verifier<ArcContext> for LocalSigningProvider {
         signature: &Signature,
         public_key: &PublicKey,
     ) -> Result<VerificationResult, SigningError> {
-        Ok(VerificationResult::from_bool(
-            public_key.verify(&vote.to_sign_bytes(), signature).is_ok(),
-        ))
+        ArcVerifier
+            .verify_signed_vote(vote, signature, public_key)
+            .await
     }
 
     async fn verify_signed_proposal(
@@ -147,11 +135,9 @@ impl Verifier<ArcContext> for LocalSigningProvider {
         signature: &Signature,
         public_key: &PublicKey,
     ) -> Result<VerificationResult, SigningError> {
-        Ok(VerificationResult::from_bool(
-            public_key
-                .verify(&proposal.to_sign_bytes(), signature)
-                .is_ok(),
-        ))
+        ArcVerifier
+            .verify_signed_proposal(proposal, signature, public_key)
+            .await
     }
 
     async fn verify_signed_vote_extension(
@@ -161,32 +147,29 @@ impl Verifier<ArcContext> for LocalSigningProvider {
         signature: &Signature,
         public_key: &PublicKey,
     ) -> Result<VerificationResult, SigningError> {
-        let preimage = vote_extension_sign_bytes(scope, extension);
-        Ok(VerificationResult::from_bool(
-            public_key.verify(&preimage, signature).is_ok(),
-        ))
+        ArcVerifier
+            .verify_signed_vote_extension(scope, extension, signature, public_key)
+            .await
     }
 
     async fn verify_validator_proof(
         &self,
         proof: &ValidatorProof<ArcContext>,
     ) -> Result<VerificationResult, SigningError> {
-        let signing_bytes = proof.preimage();
-        let public_key = proof
-            .decoded_public_key()
-            .map_err(|e| SigningError::from_source(format!("Invalid public key: {e}")))?;
-        Ok(VerificationResult::from_bool(self.verify(
-            &signing_bytes,
-            &proof.signature,
-            &public_key,
-        )))
+        ArcVerifier.verify_validator_proof(proof).await
     }
 }
 
 #[async_trait]
 impl SigningProvider<ArcContext> for LocalSigningProvider {
-    async fn sign_bytes(&self, bytes: &[u8]) -> Result<Signature, SigningError> {
-        Ok(self.sign(bytes))
+    /// A local key has no watermark, so height and round are ignored.
+    async fn sign_proposal_parts(
+        &self,
+        hash: &[u8],
+        _height: Height,
+        _round: Round,
+    ) -> Result<Option<Signature>, SigningError> {
+        Ok(Some(self.sign(hash)))
     }
 
     async fn verify_signed_bytes(
@@ -205,8 +188,8 @@ impl SigningProvider<ArcContext> for LocalSigningProvider {
 mod tests {
     use super::*;
 
-    use arc_consensus_types::{Address, BlockHash, Height, ValueId};
-    use malachitebft_core_types::Round;
+    use arc_consensus_types::{Address, BlockHash, Height, Value, ValueId};
+    use malachitebft_core_types::{NilOrVal, Round};
 
     fn test_provider() -> LocalSigningProvider {
         let private_key = PrivateKey::generate(rand::thread_rng());
@@ -267,6 +250,104 @@ mod tests {
             .await
             .unwrap();
         assert!(result.is_valid());
+    }
+
+    // The `Verifier` methods here delegate to `ArcVerifier`, so a validator and a keyless follower
+    // must reach the same answer for the same signature. This test fails if a method stops
+    // delegating.
+    #[tokio::test]
+    async fn verification_agrees_with_the_keyless_verifier() {
+        let signer_provider = test_provider();
+        let checker = test_provider();
+        let public_key = signer_provider.public_key();
+        let scope = test_scope(0x01);
+
+        let vote = Vote::new_precommit(
+            Height::new(7),
+            Round::new(2),
+            NilOrVal::Val(ValueId::new(BlockHash::repeat_byte(0xAB))),
+            Address::repeat_byte(0x01),
+        );
+        let vote_signature = signer_provider.sign(&vote.to_sign_bytes());
+
+        let proposal = Proposal::new(
+            Height::new(7),
+            Round::new(2),
+            Value::new(BlockHash::repeat_byte(0xAB)),
+            Round::Nil,
+            Address::repeat_byte(0x01),
+        );
+        let proposal_signature = signer_provider.sign(&proposal.to_sign_bytes());
+
+        let extension = Bytes::from_static(b"test extension");
+        let signed_extension = signer_provider
+            .sign_vote_extension(scope.clone(), extension.clone())
+            .await
+            .unwrap();
+
+        let proof = signer_provider
+            .sign_validator_proof(public_key.as_bytes().to_vec(), b"peer".to_vec())
+            .await
+            .unwrap();
+
+        assert_eq!(
+            checker
+                .verify_signed_vote(&vote, &vote_signature, &public_key)
+                .await
+                .unwrap()
+                .is_valid(),
+            ArcVerifier
+                .verify_signed_vote(&vote, &vote_signature, &public_key)
+                .await
+                .unwrap()
+                .is_valid()
+        );
+        assert_eq!(
+            checker
+                .verify_signed_proposal(&proposal, &proposal_signature, &public_key)
+                .await
+                .unwrap()
+                .is_valid(),
+            ArcVerifier
+                .verify_signed_proposal(&proposal, &proposal_signature, &public_key)
+                .await
+                .unwrap()
+                .is_valid()
+        );
+        assert_eq!(
+            checker
+                .verify_signed_vote_extension(
+                    &scope,
+                    &signed_extension.message,
+                    &signed_extension.signature,
+                    &public_key,
+                )
+                .await
+                .unwrap()
+                .is_valid(),
+            ArcVerifier
+                .verify_signed_vote_extension(
+                    &scope,
+                    &signed_extension.message,
+                    &signed_extension.signature,
+                    &public_key,
+                )
+                .await
+                .unwrap()
+                .is_valid()
+        );
+        assert_eq!(
+            checker
+                .verify_validator_proof(&proof)
+                .await
+                .unwrap()
+                .is_valid(),
+            ArcVerifier
+                .verify_validator_proof(&proof)
+                .await
+                .unwrap()
+                .is_valid()
+        );
     }
 
     // A signature produced for one scope must not verify against a different

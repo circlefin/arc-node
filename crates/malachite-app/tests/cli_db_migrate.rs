@@ -28,7 +28,7 @@ use predicates::prelude::*;
 use tempfile::tempdir;
 
 use arc_node_consensus::store::migrations::METADATA_TABLE;
-use arc_node_consensus::store::versions::SchemaVersion;
+use arc_node_consensus::store::versions::DB_SCHEMA_VERSION;
 use arc_node_consensus::store::{CERTIFICATES_TABLE, DECIDED_BLOCKS_TABLE};
 
 /// Helper function to create a v0 test database (without metadata table)
@@ -69,9 +69,10 @@ fn create_current_test_database(path: PathBuf) {
             .open_table(METADATA_TABLE)
             .expect("Failed to create metadata table");
 
-        // Set to current schema version (v1)
+        // Track the current schema version rather than pinning a literal, so a
+        // schema bump does not silently turn this into an outdated-database test.
         metadata
-            .insert("schema_version", SchemaVersion::V1)
+            .insert("schema_version", DB_SCHEMA_VERSION)
             .expect("Failed to set schema version");
 
         // Create the standard tables

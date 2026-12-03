@@ -10,13 +10,28 @@ publish.workspace = true
 repository.workspace = true
 
 [features]
-# No features
+# Exposes the test-assertion macros (assertions module), the byte-counting test allocator
+# (alloc_counter module), and the consensus key test vectors (consensus_key::test_vectors).
+# Enable under `[dev-dependencies]` only; the assertions pull `claims`, which must never reach a
+# production build.
+test-utils = ["dep:alloy-primitives", "dep:claims"]
 
 [dependencies]
+alloy-primitives = { workspace = true, optional = true }
+alloy-sol-types.workspace = true
+claims = { workspace = true, optional = true }
+curve25519-dalek-ng.workspace = true
 metrics.workspace = true
+thiserror.workspace = true
 
 [dev-dependencies]
-# No dev-dependencies
+alloy-primitives.workspace = true
+# Present so arc-shared's own `#[cfg(test)]` build compiles the assertions module without the
+# consumer-facing `test-utils` feature; consumers get `claims` through that feature instead.
+claims.workspace = true
+metrics-util.workspace = true
+proptest.workspace = true
+rstest.workspace = true
 
 [lints]
 workspace = true

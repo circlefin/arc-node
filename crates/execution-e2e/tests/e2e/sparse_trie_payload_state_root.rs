@@ -37,6 +37,7 @@
 //! empty block (the exact `./quake start` failure shape), on a block carrying a
 //! transaction, and across several heights (anchored-trie reuse).
 
+use alloy_network::ReceiptResponse;
 use alloy_primitives::{address, Address, U256};
 use alloy_rpc_types_eth::{BlockNumberOrTag, TransactionRequest};
 use arc_execution_e2e::{ArcSetup, ArcTestNode, TxKind};

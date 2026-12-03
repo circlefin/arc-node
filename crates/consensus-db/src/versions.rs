@@ -19,7 +19,7 @@ use std::mem;
 
 /// Current database schema version
 /// Increment this when making schema changes that require migration (any of the following enums are changed)
-pub const DB_SCHEMA_VERSION: SchemaVersion = SchemaVersion::V1;
+pub const DB_SCHEMA_VERSION: SchemaVersion = SchemaVersion::V3;
 
 /// Version type for various stored data
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -29,6 +29,8 @@ pub struct SchemaVersion(u8);
 impl SchemaVersion {
     pub const V0: Self = Self(0x00);
     pub const V1: Self = Self(0x01);
+    pub const V2: Self = Self(0x02);
+    pub const V3: Self = Self(0x03);
 
     pub const fn new(v: u8) -> Self {
         Self(v)
@@ -90,13 +92,25 @@ impl redb::Value for SchemaVersion {
 /// Assert at compile time that `Version` always has the same size as `u8` (ie. 1 byte)
 const _: () = assert!(mem::size_of::<SchemaVersion>() == mem::size_of::<u8>());
 
-/// Execution payload version
+/// Decided payload version, describing how the row frames its payload.
+///
+/// - `V3`: `[V3][SSZ ExecutionPayloadV3]`, a bare execution payload. The number comes from
+///   Ethereum's `ExecutionPayloadV3`, the layout every earlier release wrote. Read, but no longer
+///   written; no migration rewrites these rows.
+/// - `V4`: `[V4][ArcPayload SSZ]`, the payload leading with its own payload version byte.
+///   Written for every payload, Legacy included. `V4` is the next free tag, not Ethereum's
+///   `ExecutionPayloadV4`.
+///
+/// A V4 row names its own payload layout, so a new payload layout adds an
+/// [`ArcPayloadVersion`][arc_consensus_types::payload::ArcPayloadVersion] variant and nothing
+/// here.
 ///
 /// Do not forget to increment the `DB_SCHEMA_VERSION` when changing this enum.
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExecutionPayloadVersion {
     V3 = 0x03,
+    V4 = 0x04,
 }
 
 impl TryFrom<u8> for ExecutionPayloadVersion {
@@ -105,6 +119,7 @@ impl TryFrom<u8> for ExecutionPayloadVersion {
     fn try_from(value: u8) -> Result<Self, Self::Error> {
         match value {
             0x03 => Ok(Self::V3),
+            0x04 => Ok(Self::V4),
             _ => Err(value),
         }
     }
@@ -130,13 +145,23 @@ impl TryFrom<u8> for ProposalPartsVersion {
     }
 }
 
-/// Consensus block version
+/// Consensus block version, describing the row's tuple layout.
+///
+/// - `V1`: `[V1][SSZ SszBlock tuple]`, the payload slot a bare execution payload. Earlier
+///   releases wrote it. Read, but no longer written; no migration rewrites these rows.
+/// - `V2`: `[V2][SSZ SszBlock tuple]`, the payload slot leading with its own payload version
+///   byte. Written for every payload, Legacy included.
+///
+/// A V2 slot names its own payload layout, so a new payload layout adds an
+/// [`ArcPayloadVersion`][arc_consensus_types::payload::ArcPayloadVersion] variant and nothing
+/// here.
 ///
 /// Do not forget to increment the `DB_SCHEMA_VERSION` when changing this enum.
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConsensusBlockVersion {
     V1 = 0x01,
+    V2 = 0x02,
 }
 
 impl TryFrom<u8> for ConsensusBlockVersion {
@@ -145,6 +170,7 @@ impl TryFrom<u8> for ConsensusBlockVersion {
     fn try_from(value: u8) -> Result<Self, Self::Error> {
         match value {
             0x01 => Ok(Self::V1),
+            0x02 => Ok(Self::V2),
             _ => Err(value),
         }
     }
@@ -177,6 +203,8 @@ impl TryFrom<u8> for CommitCertificateVersion {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MisbehaviorEvidenceVersion {
     V1 = 0x01,
+    /// Adds the signer's Ed25519 public key to each `ValidatorEvidence`.
+    V2 = 0x02,
 }
 
 impl TryFrom<u8> for MisbehaviorEvidenceVersion {
@@ -185,6 +213,7 @@ impl TryFrom<u8> for MisbehaviorEvidenceVersion {
     fn try_from(value: u8) -> Result<Self, Self::Error> {
         match value {
             0x01 => Ok(Self::V1),
+            0x02 => Ok(Self::V2),
             _ => Err(value),
         }
     }
@@ -210,7 +239,17 @@ impl TryFrom<u8> for ProposalMonitorDataVersion {
     }
 }
 
-/// Invalid payloads version
+/// Invalid payloads version, describing how each nested payload inside the protobuf is
+/// framed.
+///
+/// - `V1`: `InvalidPayload.payload` is bare execution payload SSZ, assumed Legacy. A read-only arm
+///   for rows written by earlier releases; the encoder no longer writes this framing.
+/// - `V2`: `InvalidPayload.payload` leads with its own payload version byte. The encoder always
+///   writes this framing.
+///
+/// The nested framing needs its own row version because the protobuf field is opaque bytes: a
+/// V1 row's first payload byte is `parent_hash[0]`, which a version-reading decoder would
+/// misread.
 ///
 /// Do not forget to increment the `DB_SCHEMA_VERSION`
 /// when changing this enum.
@@ -218,6 +257,7 @@ impl TryFrom<u8> for ProposalMonitorDataVersion {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InvalidPayloadsVersion {
     V1 = 0x01,
+    V2 = 0x02,
 }
 
 impl TryFrom<u8> for InvalidPayloadsVersion {
@@ -226,6 +266,7 @@ impl TryFrom<u8> for InvalidPayloadsVersion {
     fn try_from(value: u8) -> Result<Self, Self::Error> {
         match value {
             0x01 => Ok(Self::V1),
+            0x02 => Ok(Self::V2),
             _ => Err(value),
         }
     }

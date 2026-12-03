@@ -71,7 +71,7 @@ impl NodesMetadata {
                 let url = match infra_data.infra_type {
                     // Local: use Docker service name for DNS resolution via the
                     // shared host-access network (same pattern the compose template
-                    // uses for --eth-rpc-endpoint).
+                    // uses for --arc-rpc-upstream-url).
                     InfraType::Local => {
                         format!("http://{name}_{EXECUTION_SUFFIX}:8545")
                     }
@@ -105,7 +105,7 @@ impl NodesMetadata {
                 .filter_map(|endpoint_name| node_to_el_url.get(endpoint_name).cloned())
                 .collect();
 
-            let consensus_enabled = !manifest_node.cl_config.no_consensus;
+            let consensus_enabled = manifest_node.consensus_enabled();
 
             let mut node = match infra_data.infra_type {
                 InfraType::Local => {
@@ -133,6 +133,7 @@ impl NodesMetadata {
                 ),
             };
 
+            node.consensus_ipc = manifest_node.consensus_ipc;
             node.el_env = manifest_node.el_env.clone();
             node.cl_env = manifest_node.cl_env.clone();
 
@@ -151,6 +152,18 @@ impl NodesMetadata {
             }
             node.consensus.image = image_cl;
             node.execution.image = image_el;
+
+            // Resolve per-node upgrade images (override → group → global),
+            // rejecting a partial pair. Consumed by `quake perturb upgrade`.
+            let upgrade = manifest_node.resolve_upgrade_images(
+                name,
+                base_images.cl_upgrade.as_deref(),
+                base_images.el_upgrade.as_deref(),
+            )?;
+            if let Some((cl_upgrade, el_upgrade)) = upgrade {
+                node.consensus.upgrade_image = Some(cl_upgrade);
+                node.execution.upgrade_image = Some(el_upgrade);
+            }
 
             // Mark containers that have been upgraded
             if upgraded_containers.contains(&node.consensus.name) {
@@ -184,6 +197,46 @@ impl NodesMetadata {
             cl.insert(node.consensus.image.clone());
         }
         (el.into_iter().collect(), cl.into_iter().collect())
+    }
+
+    /// Distinct resolved execution-layer and consensus-layer UPGRADE images
+    /// across all nodes, in first-seen order, as `(el_upgrades, cl_upgrades)`.
+    /// Nodes without an upgrade image are skipped. Feeds build and pull paths so
+    /// per-node upgrade overrides are built/pulled, not just the global images.
+    pub fn distinct_upgrade_images(&self) -> (Vec<String>, Vec<String>) {
+        let mut el = IndexSet::new();
+        let mut cl = IndexSet::new();
+        for node in self.nodes.values() {
+            if let Some(img) = &node.execution.upgrade_image {
+                el.insert(img.clone());
+            }
+            if let Some(img) = &node.consensus.upgrade_image {
+                cl.insert(img.clone());
+            }
+        }
+        (el.into_iter().collect(), cl.into_iter().collect())
+    }
+
+    /// All distinct images the running network references: each node's CL
+    /// and EL image plus each node's resolved upgrade image. Used for pull
+    /// and existence checks so per-node/group overrides are covered.
+    ///
+    /// The global upgrade images need no separate handling —
+    /// [`manifest::Node::resolve_upgrade_images`] folds them into each node's
+    /// [`ConsensusContainer::upgrade_image`](crate::node::ConsensusContainer::upgrade_image)
+    /// and [`ExecutionContainer::upgrade_image`](crate::node::ExecutionContainer::upgrade_image),
+    /// so a node relying on the global contributes it here, while a global
+    /// used by no node is correctly excluded.
+    pub fn effective_images(&self) -> Vec<String> {
+        let (el, cl) = self.distinct_images();
+        let (el_up, cl_up) = self.distinct_upgrade_images();
+        el.into_iter()
+            .chain(cl)
+            .chain(el_up)
+            .chain(cl_up)
+            .collect::<IndexSet<String>>()
+            .into_iter()
+            .collect()
     }
 
     pub fn node_names(&self) -> Vec<NodeName> {
@@ -496,6 +549,16 @@ impl NodesMetadata {
                 return Ok(vec![name.to_string()]);
             }
 
+            // Signer sidecars are opt-in: match only when addressed by their
+            // own container name, never via a bare node name.
+            if self
+                .nodes
+                .values()
+                .any(|node| node.signer_container_names().contains(name))
+            {
+                return Ok(vec![name.to_string()]);
+            }
+
             return Ok(vec![]);
         }
 
@@ -514,6 +577,15 @@ impl NodesMetadata {
                         matches.push(container);
                     }
                 }
+
+                // Signer sidecars are opt-in: they match only when the pattern
+                // addresses their own container name (e.g. `*-signer-proxy`),
+                // not when it already matched the node name above.
+                for signer in node.signer_container_names() {
+                    if regex.is_match(&signer) {
+                        matches.push(signer);
+                    }
+                }
             }
         }
 
@@ -526,6 +598,15 @@ impl NodesMetadata {
         }
 
         Ok(unique_matches)
+    }
+
+    /// Return whether any name identifies a remote-signer sidecar.
+    pub(crate) fn contains_signer_container(&self, names: &[ContainerName]) -> bool {
+        self.nodes.values().any(|node| {
+            node.signer_container_names()
+                .iter()
+                .any(|signer| names.contains(signer))
+        })
     }
 
     /// Expand a list of node or container names, which can contain * as a wildcard, to a list of simple node names.
@@ -665,6 +746,130 @@ mod tests {
     }
 
     #[test]
+    fn consensus_enabled_is_false_for_no_consensus_and_follow_nodes() {
+        let manifest = Manifest::from_string(
+            r#"
+            [nodes.validator1]
+            [nodes.full1]
+            cl.config.no_consensus = true
+            [nodes.follower1]
+            follow = true
+            follow_endpoints = ["validator1"]
+            [nodes.follower2]
+            follow = true
+            follow_endpoints = ["validator1"]
+            cl.config.no_consensus = true
+            "#,
+        )
+        .unwrap();
+        let infra_data = InfraData::new_local("testnet".to_string(), &manifest.nodes);
+        let base = manifest.images.to_local().unwrap();
+        let md = NodesMetadata::new(infra_data, &manifest, &base, &BTreeSet::new()).unwrap();
+        let cases = [
+            ("validator1", true),
+            ("full1", false),
+            ("follower1", false),
+            ("follower2", false),
+        ];
+
+        for (name, expected) in cases {
+            assert_eq!(
+                md.nodes[name].consensus_enabled, expected,
+                "unexpected consensus_enabled for node '{name}'"
+            );
+        }
+    }
+
+    /// `consensus_ipc` reaches the node metadata under the key the compose templates read.
+    #[test]
+    fn consensus_ipc_is_carried_into_node_metadata() {
+        let manifest = Manifest::from_string(
+            r#"
+            [nodes.validator1]
+            consensus_ipc = true
+            [nodes.validator2]
+            "#,
+        )
+        .unwrap();
+        let infra_data = InfraData::new_local("testnet".to_string(), &manifest.nodes);
+        let base = manifest.images.to_local().unwrap();
+        let md = NodesMetadata::new(infra_data, &manifest, &base, &BTreeSet::new()).unwrap();
+
+        for (name, expected) in [("validator1", true), ("validator2", false)] {
+            let node = serde_json::to_value(&md.nodes[name]).unwrap();
+            assert_eq!(node["consensus_ipc"], expected, "node '{name}'");
+        }
+    }
+
+    #[test]
+    fn effective_images_excludes_unused_global_upgrade() {
+        // Every node overrides both upgrade layers, so nothing falls back to
+        // the global image_cl_upgrade/image_el_upgrade — they are referenced
+        // by no node and must not appear in the build/pull set.
+        let manifest = Manifest::from_string(
+            r#"
+            image_cl = "arc_consensus:base"
+            image_el = "arc_execution:base"
+            image_cl_upgrade = "arc_consensus:global-upg"
+            image_el_upgrade = "arc_execution:global-upg"
+            [nodes.validator1]
+            image_cl_upgrade = "arc_consensus:v1-upg"
+            image_el_upgrade = "arc_execution:v1-upg"
+            [nodes.validator2]
+            image_cl_upgrade = "arc_consensus:v2-upg"
+            image_el_upgrade = "arc_execution:v2-upg"
+            "#,
+        )
+        .unwrap();
+        let infra_data = InfraData::new_local("testnet".to_string(), &manifest.nodes);
+        let base = manifest.images.to_local().unwrap();
+        let md = NodesMetadata::new(infra_data, &manifest, &base, &BTreeSet::new()).unwrap();
+
+        let images = md.effective_images();
+
+        assert!(
+            !images.contains(&"arc_consensus:global-upg".to_string()),
+            "unused global CL upgrade image leaked into effective_images: {images:?}"
+        );
+        assert!(
+            !images.contains(&"arc_execution:global-upg".to_string()),
+            "unused global EL upgrade image leaked into effective_images: {images:?}"
+        );
+    }
+
+    #[test]
+    fn distinct_upgrade_images_skips_none_dedupes_and_separates_layers() {
+        // v1 sets both upgrade layers; v2 sets none (skipped); v3 reuses v1's
+        // EL upgrade (deduped) with a distinct CL upgrade.
+        let manifest = Manifest::from_string(
+            r#"
+            image_cl = "arc_consensus:base"
+            image_el = "arc_execution:base"
+            [nodes.validator1]
+            image_cl_upgrade = "arc_consensus:a"
+            image_el_upgrade = "arc_execution:a"
+            [nodes.validator2]
+            [nodes.validator3]
+            image_cl_upgrade = "arc_consensus:b"
+            image_el_upgrade = "arc_execution:a"
+            "#,
+        )
+        .unwrap();
+        let infra_data = InfraData::new_local("testnet".to_string(), &manifest.nodes);
+        let base = manifest.images.to_local().unwrap();
+        let md = NodesMetadata::new(infra_data, &manifest, &base, &BTreeSet::new()).unwrap();
+
+        let (el, cl) = md.distinct_upgrade_images();
+        // EL dedupes v1/v3's shared tag to one entry; CL keeps both in
+        // first-seen order; the two layers are independent.
+        assert_eq!(el, vec!["arc_execution:a".to_string()]);
+        assert_eq!(
+            cl,
+            vec!["arc_consensus:a".to_string(), "arc_consensus:b".to_string()]
+        );
+    }
+
+    #[test]
     fn remote_rejects_non_ghcr_per_node_image() {
         let manifest = Manifest::from_string(
             r#"
@@ -687,6 +892,84 @@ mod tests {
             err.to_string().contains("ghcr.io/"),
             "unexpected error: {err}"
         );
+    }
+
+    fn create_test_nodes_metadata_with_signer(
+        node_subnets: NodeSubnets,
+        signer_node: &str,
+    ) -> NodesMetadata {
+        use deranged::RangedUsize;
+
+        let manifest_nodes = node_subnets
+            .keys()
+            .map(|name| {
+                let mut node = manifest::Node::default();
+                if name == signer_node {
+                    node.remote_signer = Some(RangedUsize::new_static::<1>());
+                }
+                (name.clone(), node)
+            })
+            .collect::<IndexMap<_, _>>();
+        let infra_data = InfraData::new_local("testnet".to_string(), &manifest_nodes);
+        let manifest = Manifest::new(Some("testnet".to_string()), &manifest_nodes, &node_subnets);
+
+        NodesMetadata::new(
+            infra_data,
+            &manifest,
+            &manifest.images.to_local().unwrap(),
+            &BTreeSet::new(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn signer_containers_are_opt_in_perturbation_targets() {
+        let metadata = create_test_nodes_metadata_with_signer(
+            IndexMap::from([
+                ("validator1".to_string(), vec!["A".to_string()]),
+                ("validator2".to_string(), vec!["A".to_string()]),
+            ]),
+            "validator1",
+        );
+
+        // A bare node name resolves to CL+EL only — signers stay opt-out.
+        let bare = metadata
+            .expand_to_containers(&"validator1".to_string())
+            .unwrap();
+        assert_eq!(bare.len(), 2);
+        assert!(bare.iter().all(|c| !c.contains("signer")));
+
+        // A node-name wildcard keeps the same CL+EL expansion as a bare node.
+        let node_wildcard = metadata
+            .expand_to_containers(&"validator1*".to_string())
+            .unwrap();
+        assert_eq!(node_wildcard.len(), 2);
+        assert!(node_wildcard.iter().all(|c| !c.contains("signer")));
+
+        // The default (no-target) expansion excludes signers too.
+        assert!(metadata
+            .all_container_names()
+            .iter()
+            .all(|c| !c.contains("signer")));
+
+        // An explicit signer container name resolves.
+        let proxy = metadata
+            .expand_to_containers(&"validator1-signer-proxy".to_string())
+            .unwrap();
+        assert_eq!(proxy, vec!["validator1-signer-proxy".to_string()]);
+        assert!(metadata.contains_signer_container(&proxy));
+
+        // A wildcard matches only the signer proxies of signer-backed nodes.
+        let proxies = metadata
+            .expand_to_containers(&"*-signer-proxy".to_string())
+            .unwrap();
+        assert_eq!(proxies, vec!["validator1-signer-proxy".to_string()]);
+
+        // validator2 has no signer, so it exposes no signer containers.
+        assert!(metadata
+            .expand_to_containers(&"validator2-signer-proxy".to_string())
+            .unwrap()
+            .is_empty());
     }
 
     /// Build metadata where `source` shares subnet B with `reachable`,

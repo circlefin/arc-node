@@ -21,9 +21,10 @@ use arc_execution_config::native_coin_control::{
 };
 use arc_precompiles::helpers::{ERR_BLOCKED_ADDRESS, ERR_SELFDESTRUCTED_BALANCE_INCREASED};
 use arc_precompiles::NATIVE_COIN_CONTROL_ADDRESS;
+use arc_primitives::SYSTEM_TX_TYPE;
 use revm::inspector::{Inspector, InspectorEvmTr, InspectorHandler};
 use revm::{
-    context::{ContextTr, JournalTr, Transaction},
+    context::{Cfg, ContextTr, JournalTr, Transaction},
     context_interface::result::InvalidTransaction,
     context_interface::{result::HaltReason, Block},
     handler::{EthFrame, EvmTr, EvmTrError, FrameTr, Handler, MainnetHandler},
@@ -61,24 +62,38 @@ where
     type Error = ERROR;
     type HaltReason = HaltReason;
 
+    /// Rejects Arc system transactions before loading or modifying state.
     #[inline]
-    fn pre_execution(
+    fn validate_env(&self, evm: &mut Self::Evm) -> Result<(), Self::Error> {
+        if evm.ctx().tx().tx_type() == SYSTEM_TX_TYPE {
+            return Err(
+                InvalidTransaction::Str("system transactions are not supported".into()).into(),
+            );
+        }
+        self.mainnet.validate_env(evm)
+    }
+
+    /// Rejects blocklisted senders and value recipients before the caller is charged.
+    #[inline]
+    fn validate_against_state_and_deduct_caller(
         &self,
         evm: &mut Self::Evm,
-        init_and_floor_gas: &mut revm_context_interface::cfg::gas::InitialAndFloorGas,
-    ) -> Result<u64, Self::Error> {
+        init_and_floor_gas: &mut InitialAndFloorGas,
+    ) -> Result<(), Self::Error> {
         let ctx = evm.ctx();
         let tx = ctx.tx();
         let caller = tx.caller();
         let tx_kind = tx.kind();
         let tx_value = tx.value();
+        let tx_nonce = tx.nonce();
 
         evm.ctx_mut()
             .journal_mut()
             .load_account(NATIVE_COIN_CONTROL_ADDRESS)?;
-        self.check_blocklist(evm, caller, &tx_kind, tx_value)?;
+        self.check_blocklist(evm, caller, &tx_kind, tx_value, tx_nonce)?;
 
-        self.mainnet.pre_execution(evm, init_and_floor_gas)
+        self.mainnet
+            .validate_against_state_and_deduct_caller(evm, init_and_floor_gas)
     }
 
     #[inline]
@@ -110,22 +125,16 @@ where
             }
         }
 
+        // eth_call and eth_estimateGas never charged the caller, so there is no fee to credit.
+        if evm.ctx().cfg().is_fee_charge_disabled() {
+            return Ok(());
+        }
+
         // Transfer the total fee to the beneficiary (both base fee and priority fee)
         evm.ctx_mut()
             .journal_mut()
             .balance_incr(beneficiary, total_fee_amount)
             .map_err(From::from)
-    }
-
-    /// Returns base intrinsic gas from the mainnet handler.
-    ///
-    /// Blocklist SLOADs are unmetered — no extra gas is added for blocklist checks.
-    #[inline]
-    fn validate_initial_tx_gas(
-        &self,
-        evm: &mut Self::Evm,
-    ) -> Result<InitialAndFloorGas, Self::Error> {
-        self.mainnet.validate_initial_tx_gas(evm)
     }
 }
 
@@ -156,12 +165,25 @@ where
         caller: Address,
         tx_kind: &TxKind,
         tx_value: U256,
+        tx_nonce: u64,
     ) -> Result<(), ERROR> {
         if self.is_address_blocklisted(evm, caller)? {
             return Err(InvalidTransaction::Str(ERR_BLOCKED_ADDRESS.into()).into());
         }
-        if let TxKind::Call(to_address) = tx_kind {
-            if !tx_value.is_zero() && self.is_address_blocklisted(evm, *to_address)? {
+        let recipient = match tx_kind {
+            TxKind::Call(to_address) => Some(*to_address),
+            // A creation sends its value to the address it deploys to. This check makes a
+            // previously includable tx invalid, which changes block validity, so it is gated on
+            // Zero9: blocks before Zero9 that include such a tx must still validate.
+            TxKind::Create if self.hardfork_flags.is_active(ArcHardfork::Zero9) => {
+                Some(caller.create(tx_nonce))
+            }
+            // Before Zero9 the handler skips the creation's recipient. The creation is still
+            // blocked, but only later: `ArcEvm::before_frame_init` reverts the CREATE frame.
+            TxKind::Create => None,
+        };
+        if let Some(recipient) = recipient {
+            if !tx_value.is_zero() && self.is_address_blocklisted(evm, recipient)? {
                 return Err(InvalidTransaction::Str(ERR_BLOCKED_ADDRESS.into()).into());
             }
         }
@@ -191,6 +213,7 @@ mod tests {
         database::EmptyDBTyped,
         handler::FrameResult,
         interpreter::{CallOutcome, Gas, InstructionResult, InterpreterResult},
+        state::AccountInfo,
         MainBuilder, MainContext,
     };
     use rstest::rstest;
@@ -219,7 +242,7 @@ mod tests {
         let interpreter_result = InterpreterResult::new(
             InstructionResult::Return,
             alloy_primitives::Bytes::new(),
-            Gas::new_spent(gas_used),
+            Gas::new_spent_with_reservoir(gas_used, 0),
         );
         let call_outcome = CallOutcome::new(interpreter_result, 0..0);
         let mut exec_result = FrameResult::Call(call_outcome);
@@ -259,6 +282,85 @@ mod tests {
         );
     }
 
+    #[rstest]
+    #[case("pre-zero8", ArcHardforkFlags::with(&[ArcHardfork::Zero6, ArcHardfork::Zero7]))]
+    #[case("zero8", ArcHardforkFlags::with(&[ArcHardfork::Zero8]))]
+    fn test_reward_beneficiary_skips_credit_when_fee_charge_disabled(
+        #[case] case_name: &str,
+        #[case] hardfork_flags: ArcHardforkFlags,
+    ) {
+        let beneficiary = address!("3100000000000000000000000000000000000031");
+        let db: CacheDB<EmptyDBTyped<Infallible>> = CacheDB::new(EmptyDB::default());
+        let mut evm = Context::mainnet().with_db(db).build_mainnet();
+        evm.cfg.disable_fee_charge = true;
+        evm.block.beneficiary = beneficiary;
+        evm.block.basefee = 7;
+        evm.tx.gas_price = 10;
+
+        let mut exec_result = FrameResult::Call(CallOutcome::new(
+            InterpreterResult::new(
+                InstructionResult::Return,
+                alloy_primitives::Bytes::new(),
+                Gas::new_spent_with_reservoir(21000, 0),
+            ),
+            0..0,
+        ));
+
+        let handler: ArcEvmHandler<_, EVMError<Infallible>> = ArcEvmHandler::new(hardfork_flags);
+        handler
+            .reward_beneficiary(&mut evm, &mut exec_result)
+            .unwrap_or_else(|e| panic!("'{case_name}' should succeed, got: {e:?}"));
+
+        let balance = evm
+            .journaled_state
+            .load_account(beneficiary)
+            .unwrap()
+            .info
+            .balance;
+        assert_eq!(
+            balance,
+            U256::ZERO,
+            "'{case_name}' must not credit an uncharged fee"
+        );
+    }
+
+    #[test]
+    fn test_reward_beneficiary_rejects_selfdestructed_when_fee_charge_disabled() {
+        let beneficiary = address!("3200000000000000000000000000000000000032");
+        let db: CacheDB<EmptyDBTyped<Infallible>> = CacheDB::new(EmptyDB::default());
+        let mut evm = Context::mainnet().with_db(db).build_mainnet();
+        evm.cfg.disable_fee_charge = true;
+        evm.block.beneficiary = beneficiary;
+        evm.journaled_state.load_account(beneficiary).unwrap();
+        evm.journaled_state
+            .state
+            .get_mut(&beneficiary)
+            .unwrap()
+            .mark_selfdestruct();
+
+        let mut exec_result = FrameResult::Call(CallOutcome::new(
+            InterpreterResult::new(
+                InstructionResult::Return,
+                alloy_primitives::Bytes::new(),
+                Gas::new_spent_with_reservoir(21000, 0),
+            ),
+            0..0,
+        ));
+
+        let handler: ArcEvmHandler<_, EVMError<Infallible>> =
+            ArcEvmHandler::new(ArcHardforkFlags::with(&[ArcHardfork::Zero8]));
+        let result = handler.reward_beneficiary(&mut evm, &mut exec_result);
+
+        assert!(
+            matches!(
+                result,
+                Err(EVMError::Transaction(InvalidTransaction::Str(ref msg)))
+                    if msg == ERR_SELFDESTRUCTED_BALANCE_INCREASED
+            ),
+            "simulation must surface the rejection real execution hits, got: {result:?}"
+        );
+    }
+
     #[test]
     fn test_reward_beneficiary_eip1559_full_fee_redirect() {
         let beneficiary = address!("5000000000000000000000000000000000000005");
@@ -282,7 +384,7 @@ mod tests {
         let interpreter_result = InterpreterResult::new(
             InstructionResult::Return,
             alloy_primitives::Bytes::new(),
-            Gas::new_spent(gas_used),
+            Gas::new_spent_with_reservoir(gas_used, 0),
         );
         let call_outcome = CallOutcome::new(interpreter_result, 0..0);
         let mut exec_result = FrameResult::Call(call_outcome);
@@ -343,7 +445,7 @@ mod tests {
         let interpreter_result = InterpreterResult::new(
             InstructionResult::Return,
             alloy_primitives::Bytes::new(),
-            Gas::new_spent(0), // Zero gas used
+            Gas::new_spent_with_reservoir(0, 0), // Zero gas used
         );
         let call_outcome = CallOutcome::new(interpreter_result, 0..0);
         let mut exec_result = FrameResult::Call(call_outcome);
@@ -398,7 +500,7 @@ mod tests {
         let interpreter_result = InterpreterResult::new(
             InstructionResult::Return,
             alloy_primitives::Bytes::new(),
-            Gas::new_spent(gas_used),
+            Gas::new_spent_with_reservoir(gas_used, 0),
         );
         let call_outcome = CallOutcome::new(interpreter_result, 0..0);
         let mut exec_result = FrameResult::Call(call_outcome);
@@ -491,7 +593,7 @@ mod tests {
         let interpreter_result = InterpreterResult::new(
             InstructionResult::Return,
             alloy_primitives::Bytes::new(),
-            Gas::new_spent(gas_used),
+            Gas::new_spent_with_reservoir(gas_used, 0),
         );
         let call_outcome = CallOutcome::new(interpreter_result, 0..0);
         let mut exec_result = FrameResult::Call(call_outcome);
@@ -562,7 +664,7 @@ mod tests {
             InterpreterResult::new(
                 InstructionResult::Return,
                 alloy_primitives::Bytes::new(),
-                Gas::new_spent(gas_used),
+                Gas::new_spent_with_reservoir(gas_used, 0),
             ),
             0..0,
         ));
@@ -620,200 +722,146 @@ mod tests {
         }
     }
 
-    #[derive(Debug)]
-    struct BlocklistTestCase {
-        name: &'static str,
-        caller: Address,
-        recipient: Option<Address>, // None for Create transactions
-        value: U256,
-        caller_blocklisted: bool,
-        recipient_blocklisted: bool,
-        expected_result: BlocklistExpectedResult,
-    }
+    const BLOCKLIST_CALLER: Address = address!("c000000000000000000000000000000000000001");
+    const BLOCKLIST_RECIPIENT: Address = address!("d000000000000000000000000000000000000002");
+    const BLOCKLIST_CALLER_NONCE: u64 = 5;
+    // Derived by hand with `cast compute-address <BLOCKLIST_CALLER> --nonce <n>`.
+    const CREATED_AT_NONCE_4: Address = address!("0e230fc211ed2f3aabba88a39120a2c7c0411cd9");
+    const CREATED_AT_NONCE_5: Address = address!("2e6d8081cf0b35aa36ab5ea0891981b459f8be36");
 
-    #[derive(Debug, PartialEq)]
-    enum BlocklistExpectedResult {
-        Error,   // Should return "address is blocklisted" error
-        Success, // Should return Ok(gas_value)
-    }
+    /// The caller and the value recipient are checked before the caller is charged. The value
+    /// recipient of a call is `to`, and from Zero9 that of a creation is the address it deploys to.
+    #[rstest]
+    #[case::caller_blocked(
+        ArcHardforkFlags::default(),
+        TxKind::Call(BLOCKLIST_RECIPIENT),
+        1000,
+        &[BLOCKLIST_CALLER],
+        true
+    )]
+    #[case::recipient_blocked_with_value(
+        ArcHardforkFlags::default(),
+        TxKind::Call(BLOCKLIST_RECIPIENT),
+        1000,
+        &[BLOCKLIST_RECIPIENT],
+        true
+    )]
+    #[case::recipient_blocked_zero_value_allowed(
+        ArcHardforkFlags::default(),
+        TxKind::Call(BLOCKLIST_RECIPIENT),
+        0,
+        &[BLOCKLIST_RECIPIENT],
+        false
+    )]
+    #[case::create_transaction_caller_blocked(
+        ArcHardforkFlags::default(),
+        TxKind::Create,
+        1000,
+        &[BLOCKLIST_CALLER],
+        true
+    )]
+    #[case::unblocklisted_addresses(
+        ArcHardforkFlags::default(),
+        TxKind::Call(BLOCKLIST_RECIPIENT),
+        1000,
+        &[],
+        false
+    )]
+    #[case::create_to_blocklisted_address(
+        ArcHardforkFlags::with(&[ArcHardfork::Zero9]),
+        TxKind::Create,
+        1000,
+        &[CREATED_AT_NONCE_5],
+        true
+    )]
+    #[case::create_to_blocklisted_address_pre_zero9(
+        ArcHardforkFlags::with(&[ArcHardfork::Zero8]),
+        TxKind::Create,
+        1000,
+        &[CREATED_AT_NONCE_5],
+        false
+    )]
+    #[case::zero_value_create_to_blocklisted_address(
+        ArcHardforkFlags::with(&[ArcHardfork::Zero9]),
+        TxKind::Create,
+        0,
+        &[CREATED_AT_NONCE_5],
+        false
+    )]
+    #[case::create_to_address_of_other_nonce(
+        ArcHardforkFlags::with(&[ArcHardfork::Zero9]),
+        TxKind::Create,
+        1000,
+        &[CREATED_AT_NONCE_4],
+        false
+    )]
+    fn test_blocklist_rejected_before_caller_is_charged(
+        #[case] hardfork_flags: ArcHardforkFlags,
+        #[case] kind: TxKind,
+        #[case] value: u64,
+        #[case] blocklisted: &[Address],
+        #[case] expect_blocked: bool,
+    ) {
+        let initial_caller_balance = U256::from(100_000);
+        let mut db: CacheDB<EmptyDBTyped<Infallible>> = CacheDB::new(EmptyDB::default());
+        db.insert_account_info(
+            BLOCKLIST_CALLER,
+            AccountInfo {
+                balance: initial_caller_balance,
+                nonce: BLOCKLIST_CALLER_NONCE,
+                ..Default::default()
+            },
+        );
+        let mut evm = Context::mainnet().with_db(db).build_mainnet();
 
-    #[test]
-    fn test_pre_execution_blocklist_scenarios() {
-        let test_cases = vec![
-            BlocklistTestCase {
-                name: "caller_blocked",
-                caller: address!("C000000000000000000000000000000000000001"),
-                recipient: Some(address!("D000000000000000000000000000000000000002")),
-                value: U256::from(1000),
-                caller_blocklisted: true,
-                recipient_blocklisted: false,
-                expected_result: BlocklistExpectedResult::Error,
-            },
-            BlocklistTestCase {
-                name: "recipient_blocked_with_value",
-                caller: address!("E000000000000000000000000000000000000001"),
-                recipient: Some(address!("F000000000000000000000000000000000000002")),
-                value: U256::from(1000),
-                caller_blocklisted: false,
-                recipient_blocklisted: true,
-                expected_result: BlocklistExpectedResult::Error,
-            },
-            BlocklistTestCase {
-                name: "recipient_blocked_zero_value_allowed",
-                caller: address!("a000000000000000000000000000000000000001"),
-                recipient: Some(address!("b000000000000000000000000000000000000002")),
-                value: U256::ZERO,
-                caller_blocklisted: false,
-                recipient_blocklisted: true,
-                expected_result: BlocklistExpectedResult::Success,
-            },
-            BlocklistTestCase {
-                name: "create_transaction_caller_blocked",
-                caller: address!("c000000000000000000000000000000000000001"),
-                recipient: None, // Create transaction
-                value: U256::from(1000),
-                caller_blocklisted: true,
-                recipient_blocklisted: false,
-                expected_result: BlocklistExpectedResult::Error,
-            },
-            BlocklistTestCase {
-                name: "unblocklisted_addresses",
-                caller: address!("d000000000000000000000000000000000000001"),
-                recipient: Some(address!("e000000000000000000000000000000000000002")),
-                value: U256::from(1000),
-                caller_blocklisted: false,
-                recipient_blocklisted: false,
-                expected_result: BlocklistExpectedResult::Success,
-            },
-            BlocklistTestCase {
-                name: "storage_default_behavior",
-                caller: address!("f000000000000000000000000000000000000001"),
-                recipient: Some(address!("1000000000000000000000000000000000000002")),
-                value: U256::from(1000),
-                caller_blocklisted: false,
-                recipient_blocklisted: false,
-                expected_result: BlocklistExpectedResult::Success,
-            },
-        ];
+        evm.tx.caller = BLOCKLIST_CALLER;
+        evm.tx.kind = kind;
+        evm.tx.value = U256::from(value);
+        evm.tx.nonce = BLOCKLIST_CALLER_NONCE;
+        evm.tx.gas_limit = 21000u64;
+        evm.tx.gas_price = 1;
 
-        for test_case in test_cases {
-            println!("Running test case: {}", test_case.name);
-
-            // Set up EVM context
-            let db: CacheDB<EmptyDBTyped<Infallible>> = CacheDB::new(EmptyDB::default());
-            let mut evm = Context::mainnet().with_db(db).build_mainnet();
-
-            // Configure transaction
-            evm.tx.caller = test_case.caller;
-            evm.tx.kind = match test_case.recipient {
-                Some(addr) => TxKind::Call(addr),
-                None => TxKind::Create,
-            };
-            evm.tx.value = test_case.value;
-            evm.tx.gas_limit = 21000u64;
-            evm.tx.gas_price = 1;
-
-            // Set up caller balance
-            evm.journaled_state.load_account(test_case.caller).unwrap();
-            let initial_caller_balance = U256::from(100_000);
+        evm.journaled_state
+            .load_account(NATIVE_COIN_CONTROL_ADDRESS)
+            .unwrap();
+        for address in blocklisted {
+            let storage_slot = compute_is_blocklisted_storage_slot(*address).into();
             evm.journaled_state
-                .balance_incr(test_case.caller, initial_caller_balance)
+                .sstore(NATIVE_COIN_CONTROL_ADDRESS, storage_slot, U256::from(1))
                 .unwrap();
+        }
 
-            // Load native coin control account
-            evm.journaled_state
-                .load_account(NATIVE_COIN_CONTROL_ADDRESS)
-                .unwrap();
+        let handler: ArcEvmHandler<_, EVMError<Infallible>> = ArcEvmHandler::new(hardfork_flags);
+        let mut init_and_floor_gas = InitialAndFloorGas::default();
+        let result =
+            handler.validate_against_state_and_deduct_caller(&mut evm, &mut init_and_floor_gas);
 
-            // Set caller blocklist status
-            if test_case.caller_blocklisted {
-                let storage_slot = compute_is_blocklisted_storage_slot(test_case.caller).into();
-                evm.journaled_state
-                    .sstore(NATIVE_COIN_CONTROL_ADDRESS, storage_slot, U256::from(1))
-                    .unwrap();
-            }
+        let final_caller_balance = evm
+            .journaled_state
+            .load_account(BLOCKLIST_CALLER)
+            .unwrap()
+            .info
+            .balance;
 
-            // Set recipient blocklist status
-            if let Some(recipient_addr) = test_case.recipient {
-                if test_case.recipient_blocklisted {
-                    let storage_slot = compute_is_blocklisted_storage_slot(recipient_addr).into();
-                    evm.journaled_state
-                        .sstore(NATIVE_COIN_CONTROL_ADDRESS, storage_slot, U256::from(1))
-                        .unwrap();
+        if expect_blocked {
+            match result {
+                Err(EVMError::Transaction(InvalidTransaction::Str(msg))) => {
+                    assert_eq!(msg, ERR_BLOCKED_ADDRESS);
                 }
+                other => panic!("expected a blocklist rejection, got: {other:?}"),
             }
-
-            let handler: ArcEvmHandler<_, EVMError<Infallible>> =
-                ArcEvmHandler::new(ArcHardforkFlags::default());
-            let mut init_and_floor_gas =
-                revm_context_interface::cfg::gas::InitialAndFloorGas::default();
-            let result = handler.pre_execution(&mut evm, &mut init_and_floor_gas);
-
-            // Check caller balance after pre_execution to verify correct gas deduction behavior
-            let final_caller_balance = evm
-                .journaled_state
-                .load_account(test_case.caller)
-                .unwrap()
-                .info
-                .balance;
-
-            match test_case.expected_result {
-                BlocklistExpectedResult::Error => {
-                    // Verify that the error is an InvalidTransaction
-                    let err = result.expect_err(&format!(
-                        "Test case '{}' should return an error",
-                        test_case.name
-                    ));
-                    match err {
-                        EVMError::Transaction(InvalidTransaction::Str(msg)) => {
-                            assert!(
-                                msg.contains(ERR_BLOCKED_ADDRESS),
-                                "Test case '{}' error should contain blocklisted message, got: {}",
-                                test_case.name,
-                                msg
-                            );
-                        }
-                        _ => {
-                            panic!(
-                                "Test case '{}' should return EVMError::Transaction(InvalidTransaction::Str), got: {:?}",
-                                test_case.name,
-                                err
-                            );
-                        }
-                    }
-
-                    // Verify that no gas fees were deducted when pre_execution fails
-                    assert_eq!(
-                        final_caller_balance, initial_caller_balance,
-                        "Test case '{}': Caller balance should not change when pre_execution fails (no gas should be deducted)",
-                        test_case.name
-                    );
-                }
-                BlocklistExpectedResult::Success => {
-                    assert!(
-                        result.is_ok(),
-                        "Test case '{}' should return success",
-                        test_case.name
-                    );
-                    // Note: In test environment, mainnet.pre_execution returns 0
-                    assert_eq!(
-                        result.unwrap(),
-                        0,
-                        "Test case '{}' should return expected gas value",
-                        test_case.name
-                    );
-
-                    // For successful pre_execution, mainnet.pre_execution is called which deducts gas
-                    let expected_gas_deduction = evm.tx.gas_limit as u128 * evm.tx.gas_price;
-                    let expected_final_balance =
-                        initial_caller_balance.saturating_sub(U256::from(expected_gas_deduction));
-                    assert_eq!(
-                        final_caller_balance, expected_final_balance,
-                        "Test case '{}': Caller balance should be reduced by gas cost ({}) when pre_execution succeeds and calls mainnet handler",
-                        test_case.name, expected_gas_deduction
-                    );
-                }
-            }
+            assert_eq!(
+                final_caller_balance, initial_caller_balance,
+                "no gas should be deducted when the blocklist rejects"
+            );
+        } else {
+            assert!(result.is_ok(), "expected success, got: {result:?}");
+            let expected_gas_deduction = U256::from(evm.tx.gas_limit as u128 * evm.tx.gas_price);
+            assert_eq!(
+                final_caller_balance,
+                initial_caller_balance - expected_gas_deduction,
+                "the mainnet step should deduct the max gas fee"
+            );
         }
     }
 
@@ -839,7 +887,7 @@ mod tests {
 
         assert!(result.is_ok(), "validate_initial_tx_gas should succeed");
         assert_eq!(
-            result.unwrap().initial_total_gas,
+            result.unwrap().initial_total_gas(),
             21000,
             "Native value transfer should cost exactly 21,000 gas (no blocklist surcharge)"
         );

@@ -4,8 +4,9 @@ Download and restore Arc node snapshots.
 
 ## Overview
 
-An Arc node stores two data layers, execution (EL) and consensus (CL), and
-`arc-snapshots` restores both.
+An Arc node stores two data layers, execution (EL) and consensus (CL).
+`arc-snapshots` restores execution only for `minimal` and `full`, and restores
+both layers for `archive`.
 
 Published snapshots use reth's storage v2 format. Rather than shipping the
 execution layer as one compressed archive, it publishes a manifest listing each
@@ -13,58 +14,107 @@ database component on its own, which is what lets `--el-profile` fetch part of a
 snapshot instead of all of it. The consensus layer is still a single `.tar.lz4`
 archive. The rest of this document simply calls these snapshots.
 
-Automatic resolution always selects an execution manifest and its matching
-consensus archive. Explicit URLs can use either of the restore styles below. The
-execution artifact chooses the style:
+With no `--snapshot-url`, the tool asks
+`https://snapshots.arc.network/api` for its list of snapshots and selects the
+greatest storage v2 block. Minimal and full use only its execution manifest.
+Archive also uses the consensus archive from that same entry.
+`--snapshot-url` points the tool at a specific manifest or at another snapshot
+server; see
+[What `--snapshot-url` accepts](#what---snapshot-url-accepts).
 
-- **Manifest** — when the execution snapshot is a reth manifest (a URL whose
-  last path segment is `manifest.json`), the execution layer is downloaded by
-  handing off to `arc-node-execution download`, and the consensus layer is
-  restored from a `.tar.lz4` archive. This needs the `arc-node-execution`
-  binary (see [Execution binary](#execution-binary)).
-- **Archive** — when the execution snapshot is a single `.tar.lz4` archive,
-  both layers are restored by arc-snapshots itself, with no dependency on
-  `arc-node-execution`.
+When the tool selects the snapshot itself, it takes the entry with the greatest
+block. Every published snapshot holds the full archive data, and `--el-profile`
+decides how much of it is downloaded: `minimal` and `full` fetch part of the
+execution components, and `archive` fetches all of them plus the consensus
+snapshot (see
+[Execution profiles](#execution-profiles-manifest-downloads)). A malformed
+entry, including one without consensus, makes the whole list fail to read
+instead of falling back to another entry.
 
-When URLs are resolved automatically, the tool selects the newest published
-entry that carries both layers, regardless of retention. This skips a newer
-entry whose consensus upload has not finished in favor of an older usable one.
-The chosen block is logged.
+A pruning node bootstraps from execution data alone and starts with an empty
+consensus store. See the
+[node bootstrap guidance](../../docs/running-an-arc-node.md#download-snapshots).
+The minimal and full profiles implement that flow directly.
 
-The native `.tar.lz4` archives contain:
+The consensus `.tar.lz4` archive contains:
 
 | Archive | Contents |
 |---------|----------|
-| Execution (explicit `--execution-url` only) | `db/` and `static_files/` |
 | Consensus (`consensus.tar.lz4`) | `store.db` |
+
+The consensus restore holds its archive to that layout: a consensus archive is
+read in full and rejected unless it contains exactly one regular `store.db`,
+before any of it is written. The consensus target is a node home that survives
+the restore, so an archive naming anything else would write into it.
 
 ## `arc-snapshots` CLI
 
-Restore both layers, resolving the latest snapshot for the chain automatically:
+Restore execution with the default minimal profile:
 
 ```bash
-arc-snapshots download --chain arc-testnet --el-profile full
+arc-snapshots download --chain arc-testnet
 ```
 
-Supported chains: `arc-testnet`, `arc-devnet`, `arc-mainnet`.
+Supported chains: `arc-testnet`, `arc-mainnet`.
 
-Automatic resolution requires the API to publish a storage v2 listing. A
-deployment that omits it fails with an error naming the missing `v2Snapshots`
-field. An empty listing, or one with no complete entry for the selected chain,
-also fails. There is no fallback to any other listing the API serves.
+To restore the newest snapshot from another snapshot server, pass the address
+of its list, for example:
 
-To point at specific snapshots instead of resolving them, pass both URLs. The
-flags are all-or-nothing because both snapshots must be from the same block. A
-consensus snapshot from a different block leaves the node unable to hand off
-between the layers, which appears as slow syncing rather than an error.
+```bash
+arc-snapshots download \
+  --chain arc-testnet \
+  --snapshot-url https://snapshots.example.com/api
+```
+
+To restore one specific snapshot, pass its manifest link:
 
 ```bash
 arc-snapshots download \
   --chain arc-testnet \
   --el-profile full \
-  --execution-url <el-snapshot-url> \
-  --consensus-url <cl-snapshot-url>
+  --snapshot-url <manifest-link>
 ```
+
+See [What `--snapshot-url` accepts](#what---snapshot-url-accepts) for the exact rules.
+
+### What `--snapshot-url` accepts
+
+`--snapshot-url` takes one of two kinds of link. The tool checks the value when
+it reads the command line, before it downloads or deletes anything.
+
+**A manifest link** names one snapshot. Its path ends in `/manifest.json`, for
+example
+`https://snapshots.arc.network/api/download/<path>/execution/manifest.json`.
+
+- With `--el-profile minimal` or `full`, the tool hands the link to
+  `arc-node-execution` and asks no server for anything. A local manifest can be
+  given as `file:///path/to/manifest.json`.
+- With `--el-profile archive`, the tool also needs the consensus snapshot
+  published with the manifest. It takes the server's address from the link (the
+  part before `/download/`), asks that server for its list of snapshots, and
+  finds the entry for this manifest. The link must therefore have the form
+  `<server>/download/<path>/manifest.json`. A link without `/download/`, such as
+  one straight from a storage bucket, cannot be used for an archive restore.
+
+**A server link** names a snapshot server: the address where it publishes its
+list of snapshots, for example `https://snapshots.arc.network/api`. The tool
+asks `<link>/snapshots?network=<network>` for the list and restores the newest
+snapshot, for every profile. The link is used exactly as given, so it must be
+the address of the list, not just the server's host. It must use `http` or
+`https` and have no query string or fragment. A trailing `/` is ignored.
+
+Anything else is rejected while the command line is read:
+
+- a value that is not a URL, such as a plain file path;
+- a link to any other file, recognised by a dot in the last part of its path,
+  such as `.../consensus.tar.lz4`;
+- a server link with a query string, a fragment, or a scheme other than `http`
+  or `https`.
+
+A link that passes these checks but is not really the address of a snapshot
+list, such as a server's bare host or a folder, fails at the first request. The
+error names the link and the address the tool asked. Nothing is downloaded or
+deleted.
 
 ### Execution profiles (manifest downloads)
 
@@ -78,46 +128,51 @@ history to fetch:
 - `archive`: every component, including transaction senders and rocksdb
   indices.
 
-The flag defaults to `minimal`, including when an explicit `--execution-url`
-names a manifest. Pass the profile that matches the pruning preset the node will
-run with: `--el-profile full` for a node started with `--full`. An archive node
-must pass `--el-profile archive`; omitting it produces a minimal restore.
+The flag defaults to `minimal`, including with an explicit
+`--snapshot-url`. Pass the profile that matches the pruning preset the node
+will run with: `--el-profile full` for a node started with `--full`. An archive
+node must pass `--el-profile archive`; omitting it produces a minimal restore.
 
-A single-archive execution snapshot ignores `--el-profile`.
-
-Automatic manifest URLs use the API's query-free
-`{base}/download/{manifestKey}` form. Do not supply a presigned manifest URL by
-hand. Reth derives every component URL from the manifest URL and preserves its
-query string, so the manifest's signature would be attached to each component
-request and those requests would return 404.
+Do not pass a presigned manifest link, such as a link copied from a storage bucket.
+The manifest downloads, but the files it lists do not, because the signature is not
+passed on to them.
+Use a link through the server's `/download/` route instead.
 
 ### Execution binary
 
-For a manifest download, `arc-snapshots` runs `arc-node-execution` to download
-the execution layer. It looks for `arc-node-execution` on `PATH` by default; set
-`ARC_EXECUTION_BINARY` to use a different name or an absolute path. An archive
-restore needs no execution binary.
+`arc-snapshots` runs `arc-node-execution` to download the execution layer. It
+looks for `arc-node-execution` on `PATH` by default; set
+`ARC_EXECUTION_BINARY` to use a different name or an absolute path.
 
-Before deleting anything, a manifest restore checks that the binary can perform
-the download it is about to be asked for. A binary that is missing, too old, or
-otherwise unusable fails the restore with the existing data still in place.
+Before restoring either layer, a manifest restore checks that the binary can
+perform the download it is about to be asked for. A binary that is missing, too
+old, or otherwise unusable fails the restore with the existing data still in
+place.
+
+Stop both `arc-node-execution` and `arc-node-consensus` before running the
+snapshot tool. A restore modifies their data directories and is not safe while
+either process is using them.
 
 ### Options
 
 | Flag | Description | Default |
 |------|-------------|---------|
 | `--el-profile` | Execution profile for a manifest download: `minimal`, `full`, or `archive` | `minimal` |
-| `--chain` | Network: `arc-testnet`, `arc-devnet`, `arc-mainnet` | none |
-| `--execution-url` | Explicit execution snapshot URL: `manifest.json` selects the manifest restore, anything else selects the archive restore | supply both URLs or resolve a pair from `--chain` |
-| `--consensus-url` | Consensus `.tar.lz4` archive URL | supply both URLs or resolve both from `--chain` |
+| `--chain` | Network: `arc-testnet`, `arc-mainnet` | required |
+| `--snapshot-url` | A snapshot manifest link or a snapshot server link; see [What `--snapshot-url` accepts](#what---snapshot-url-accepts) | the newest snapshot on `https://snapshots.arc.network/api` |
 | `--execution-path` | Directory for EL data | `~/.arc/execution` |
 | `--consensus-path` | Directory for CL data | `~/.arc/consensus` |
-| `--force` | Replace both layers if their current data would otherwise block the restore | disabled |
+| `--force` | Restore selected layers and reset consensus state, keeping the validator key and WAL | disabled |
 
-`--chain` is required whenever a snapshot URL is omitted, since it resolves the
-latest complete entry from the API. It is also required whenever the
-execution snapshot is a manifest, since it is passed to
-`arc-node-execution` to select the chainspec.
+`--chain` is always required. It selects the network whose snapshots the tool
+looks for in a server's list, and is passed to `arc-node-execution` to select
+the chainspec for every execution restore.
+
+There is no `--consensus-url` option. Minimal and full never download
+consensus. Archive selects the consensus artifact paired with the execution
+manifest in one entry of the server's storage v2 list. `--consensus-path`
+therefore applies only to an archive restore or to the consensus reset performed
+by `--force`.
 
 Listing tests use wiremock rather than the live service. The live response is
 edge cached for five minutes and rate limited at roughly thirty requests in two
@@ -125,95 +180,73 @@ minutes, so it cannot provide deterministic fixtures or a reliable test loop.
 
 ### Restore behavior
 
-Each layer records which snapshot it holds in a `.snapshot-url` marker file,
-written only once the restore has finished. That marker, not the contents of the
-directory, decides what a run does:
+The `--force` flag authorizes replacing data
+that no prior snapshot restore recorded, and it resets the consensus home when
+execution is restored. This is distinct from the reth `download --force` flag
+that `arc-snapshots` always passes internally for an execution restore. Reth's
+flag only clears reth-owned paths: `db`, `rocksdb`, `static_files`, and
+`reth.toml`. It does not remove the execution datadir, so operator files such as
+`discovery-secret` and `known-peers.json` survive.
 
-| Target | Result |
-|--------|--------|
-| Empty | restore |
-| Marker names the requested snapshot | nothing to do |
-| Marker names a different snapshot | restore |
-| Data present, no marker | **error** — pass `--force` to replace it |
+The profile determines the consensus policy:
 
-`--force` restores both layers whatever their markers say. It does not change
-which snapshot the API resolver selects.
+- **Minimal/full, execution already up to date:** nothing is restored, and the
+  existing consensus home is left untouched.
+- **Minimal/full, execution needs restoring:** consensus is never downloaded.
+  If `store.db` exists, the command stops before changing either layer and
+  requires `--force`. With `--force`, execution is restored first, then the
+  consensus home is reset and left without `store.db`.
+- **Archive:** the greatest storage v2 block is selected and both artifacts
+  come from that one entry. Consensus is restored before execution. Without
+  `--force`, an existing snapshot-managed `store.db` is replaced while other
+  home files remain. With `--force`, the consensus archive is downloaded first,
+  the home is reset, and then the new `store.db` is extracted.
 
-The last row is an error rather than a skip or a restore because two states look
-identical there, and they need opposite treatment. It may be a node that synced
-from genesis or a validator that has been signing since `arc-node-consensus init`
-— deleting that unasked is not something a snapshot can undo, and rewinding a
-consensus store below the heights it has already voted at is worse than expensive.
-Or it may be a restore that died before writing its marker, in which case the
-files are part of a snapshot and skipping would report success over them. Nothing
-on disk separates the two, so the run stops and the operator decides with
-`--force`.
+A consensus reset deletes only what a consensus home is known to hold: the old
+`store.db`, the snapshot marker, the `.snapshot-tmp` staging directory, and
+every entry under `config/` and `wal/` except `config/priv_validator_key.json`
+and `wal/consensus.wal`. Other files in the home are left alone, so a
+`--consensus-path` or `--home` that points at the wrong directory loses only
+those entries. To perform the same reset manually, stop both node processes
+and delete those entries, keeping the key and WAL in place. Back up the key
+and WAL before starting; the validator key is not recoverable from snapshot
+data.
 
-Rows three and four differ for the same reason. A marker means the tool wrote
-what is there and knows exactly what it is, so replacing one snapshot with
-another costs only the download.
+Under `config/`, the reset preserves only the default key path
+`config/priv_validator_key.json`. A consensus layer started with
+`arc-node-consensus start --private-key <path>` pointing at another file under
+`config/` has that key deleted; a key anywhere else survives. After such a key
+is deleted, a node using remote signing silently generates a new P2P identity
+(a new enode, which a validator must have re-allowlisted), while a node using
+local signing fails to start. Back up a custom key under `config/` before a
+forced restore.
 
-Two details about what the marker records.
+Execution and consensus each use a `.snapshot-url` marker written only after a
+restore succeeds. The execution marker also records `--el-profile`, so changing
+profiles triggers a new execution restore. A re-signed URL retains the same
+identity, while other query parameters remain part of the identity.
 
-A URL's signature is not part of it, so a re-signed pre-signed URL
-does not read as a new snapshot. Every other query parameter is kept, and sorted
-so their order does not matter. That is deliberate: a parameter like
-`?network=arc-devnet` is part of what the URL addresses, and dropping it would
-give two chains' snapshots one identity, so restoring either would report the
-other as up to date. An unrecognised parameter is kept for the same reason — a
-needless re-download is recoverable, a datadir holding the wrong chain is not.
+Data with no marker is ambiguous: it can belong to a node that synced normally
+or to an interrupted restore. The tool stops instead of deleting it. A marker
+for a different snapshot proves that the tool owns the existing data, so it may
+replace that snapshot without Arc's `--force` policy override.
 
-And for a manifest restore the execution marker records the `--el-profile`
-alongside the URL, so re-running with a different profile counts as a different
-snapshot and fetches the new component set.
+Consensus archives are downloaded into `<consensus home>/.snapshot-tmp` before
+extraction. If the download fails, existing consensus data is left as it was,
+and the partial download stays in `.snapshot-tmp` so the next run for the same
+snapshot resumes it. A forced archive restore keeps this directory while it
+resets the home; a forced minimal or full restore deletes it. The consensus
+volume needs room for the compressed archive plus the store while the restore
+runs. Before extraction, the consensus marker is removed so a partial
+extraction cannot appear complete. Earlier versions staged the archive in a
+`.snapshot-tmp` directory next to the data directories. A partial download
+left there is no longer used and can be deleted.
 
-#### What a restore leaves behind
+Execution has no equivalent staging step: reth downloads into the datadir after
+clearing its own paths, and Arc writes the marker only after reth finishes. An
+interrupted execution restore therefore needs `--force` on the next run.
 
-Within one layer, a restore does not leave files from an older snapshot beside
-the new one. The layers are restored in sequence, though, so an interrupted run
-can leave them at different stages. Markers make that detectable rather than
-self-healing: a layer left holding data with no marker is not overwritten by a restore
-unless the operator passes `--force`.
-
-How a layer avoids mixing differs by layer, because their snapshots differ in
-shape:
-
-- **Execution** — the directory is removed first. Extraction writes the files the
-  snapshot names and deletes nothing else, so anything the incoming snapshot does
-  not name survives: `static_files/` jars covering block ranges the restored
-  database has no checkpoints for, a `rocksdb/` left by an earlier
-  `--el-profile archive` restore, or a stale `reth.toml`. The last of those is the
-  worst, since it carries the pruning configuration and reth will not overwrite a
-  `reth.toml` that is already there.
-- **Consensus** — the directory is not removed. Its snapshot is the single file
-  `store.db`, which extraction replaces outright, so there is nothing to clean
-  up. It is also the consensus node's home directory: removing it would take
-  `config/` and the validator's private key, which no snapshot restores. It would
-  also take `wal/consensus.wal`, and that file is wanted. Malachite wipes the WAL
-  whenever the height recorded in it differs from the height the node starts at,
-  which is what normally happens after a restore. When the two match — the node
-  had already started that height and died partway through it — the log is
-  replayed instead, and replaying it is what makes the node re-cast the vote it
-  cast before rather than a different one. The WAL is not a record of signatures
-  already sent; it is every message the node took in at that height, and feeding
-  those back rebuilds the state that produced the vote.
-
-That covers a crash, not a rewind. Restoring a validator to a snapshot below a
-height it has already voted at gets no protection from the WAL, since a log
-recorded at a *higher* height is discarded just as quietly as a stale one. The
-error on unmarked data is what stops that restore: a node that has been running
-has no marker, so the run refuses to touch it until an operator passes `--force`
-and accepts the consequence.
-
-Because that directory survives, its marker is deleted before extraction starts
-rather than left to be overwritten at the end. Otherwise a restore that failed
-partway through `store.db` would leave a marker claiming the store is intact — and
-when the snapshot being restored is the one already named there, as on a `--force`
-retry, the next run would read a truncated store as up to date.
-
-The asymmetry also decides what a failed download costs. An archive is downloaded
-in full before anything is touched, so a failure changes nothing. A manifest
-restore has no staging step — `arc-node-execution` downloads straight into the
-datadir — so once it starts, the previous execution data is gone whether or not it
-finishes. A run interrupted there leaves data and no marker, which is the error
-row above: the next run stops and asks for `--force`.
+An execution-only bootstrap must start `arc-node-consensus` with `--full` or
+`--minimal`, or with a non-zero value for `--prune.certificates.distance` or
+`--prune.certificates.before`.
+The CL starts with an empty store and adopts the execution tip.

@@ -14,9 +14,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use alloy_network::ReceiptResponse;
 use alloy_primitives::{Address, Bytes, U256};
 use alloy_rpc_types_eth::{TransactionInput, TransactionReceipt, TransactionRequest};
 use alloy_signer_local::PrivateKeySigner;
+use arc_evm_node::rpc_types::ArcRpcReceipt;
 use arc_execution_e2e::{ArcTestNode, TxKind};
 use eyre::Result;
 
@@ -29,7 +31,7 @@ pub async fn send_and_mine(
     node: &mut ArcTestNode,
     signer: PrivateKeySigner,
     request: TransactionRequest,
-) -> Result<TransactionReceipt> {
+) -> Result<TransactionReceipt<ArcRpcReceipt>> {
     let tx_hash = node.send_tx(signer, request).await?;
     node.produce_block().await?;
     node.get_receipt(tx_hash).await
@@ -44,7 +46,7 @@ pub async fn deploy_and_mine(
     bytecode: Bytes,
     value: U256,
     gas: u64,
-) -> Result<(Address, TransactionReceipt)> {
+) -> Result<(Address, TransactionReceipt<ArcRpcReceipt>)> {
     let from = signer.address();
     let receipt = send_and_mine(
         node,

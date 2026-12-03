@@ -41,7 +41,10 @@ const DEFAULT_OBSERVATION_S: &str = "60";
 /// | `observation_s`     | `60`          | Observation window (between scrapes / before scrape) |
 /// | `block_time_p50_ms` | `550`         | Fail if any node's p50 exceeds this                 |
 /// | `block_time_p99_ms` | `1000`        | Fail if any node's p99 exceeds this                 |
-#[quake_test(group = "perf", name = "block_time")]
+///
+/// Default-excluded: thresholds are too tight for shared CI runners; runs via
+/// the nightly-perf workflow.
+#[quake_test(group = "perf", name = "block_time", default_exclude = true)]
 fn block_time_test<'a>(
     testnet: &'a Testnet,
     _factory: &'a RpcClientFactory,
@@ -84,13 +87,13 @@ fn block_time_test<'a>(
             }
 
             debug!("Taking first scrape...");
-            let raw_before = arc_checks::fetch_all_metrics(&metrics_urls).await;
+            let raw_before = arc_checks::fetch_all_text(&metrics_urls).await;
 
             info!("Mode: interval — observing for {observation_s}s...");
             tokio::time::sleep(tokio::time::Duration::from_secs(observation_s)).await;
 
             debug!("Taking second scrape...");
-            let raw_after = arc_checks::fetch_all_metrics(&metrics_urls).await;
+            let raw_after = arc_checks::fetch_all_text(&metrics_urls).await;
 
             arc_checks::check_block_time_delta(&raw_before, &raw_after, p50_ms, p99_ms)
         };

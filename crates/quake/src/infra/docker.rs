@@ -88,6 +88,20 @@ pub(crate) fn compose_run(
     Ok(())
 }
 
+/// Check whether the container is currently attached to the given network.
+pub(crate) fn is_attached(dir: &Path, network: &str, container: &str) -> Result<bool> {
+    let args = vec![
+        "network",
+        "inspect",
+        network,
+        "--format",
+        "{{range .Containers}}{{.Name}}\n{{end}}",
+    ];
+    let out = shell::exec_with_output("docker", args, dir)
+        .wrap_err_with(|| format!("Failed to inspect network {network}"))?;
+    Ok(out.lines().any(|name| name.trim() == container))
+}
+
 /// Pull a Docker image from a remote registry.
 pub(crate) fn pull(image: &str) -> Result<()> {
     shell::exec("docker", vec!["pull", image], Path::new("."), None, false)

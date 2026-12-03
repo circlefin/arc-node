@@ -17,8 +17,10 @@
 #![cfg(all(test, feature = "integration-remote-signer"))]
 
 use arc_consensus_types::signing::SigningProvider;
+use arc_consensus_types::Height;
 use arc_remote_signer::{RemoteSigningConfig, RemoteSigningError, RemoteSigningProvider};
 use arc_signer::local::LocalSigningProvider;
+use malachitebft_core_types::Round;
 use malachitebft_signing_ed25519::PrivateKey;
 
 async fn remote_provider() -> Result<RemoteSigningProvider, RemoteSigningError> {
@@ -41,7 +43,11 @@ async fn local_verify_remote_signature() {
     let message = b"test message for validation";
 
     // Sign the message
-    let signature = remote.sign_bytes(message).await.unwrap();
+    let signature = remote
+        .sign_proposal_parts(message, Height::new(1), Round::new(0))
+        .await
+        .unwrap()
+        .expect("the signer does not refuse in this test");
 
     // Validate using the local provider
     let result = local
@@ -64,7 +70,11 @@ async fn remote_verify_local_signature() {
     let message = b"another test message for validation";
 
     // Sign the message
-    let signature = local.sign_bytes(message).await.unwrap();
+    let signature = local
+        .sign_proposal_parts(message, Height::new(1), Round::new(0))
+        .await
+        .unwrap()
+        .expect("the signer does not refuse in this test");
 
     // Validate using the remote provider
     let result = remote

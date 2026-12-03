@@ -1,12 +1,73 @@
-# Deterministic 5-validator scenario for reproducible performance benchmarking.
-# No latency emulation, no chaos, no staggered starts.
-latency_emulation = false
+name = "nightly-perf"
 
-# This scenario requires metrics to be collected, action runner cannot connect to 127.0.0.1
+# 10 validators across 4 regions + 2 full nodes. No staggered starts: every node
+# comes up from genesis so each run measures the same steady-state network.
+
+# Action runner scrapes Prometheus over the Docker bridge, not 127.0.0.1.
 monitoring_bind_host = "0.0.0.0"
 
-[nodes.validator1]
-[nodes.validator2]
-[nodes.validator3]
-[nodes.validator4]
-[nodes.validator5]
+# Emulate cross-region latency for mainnet realism. Regions are pinned per node
+# below, so the emulated topology is identical every run.
+latency_emulation = true
+
+# Increase txpool dimensions so saturation test can apply more pressure
+[el.config.txpool]
+pending_max_count = 1000000
+pending_max_size = 200
+queued_max_count = 1000000
+queued_max_size = 200
+max_account_slots = 10000
+
+# us-east-1 validators
+[nodes.validator-1]
+region = "us-east-1"
+cl_persistent_peers = ["ALL_VALIDATORS"]
+
+[nodes.validator-2]
+region = "us-east-1"
+cl_persistent_peers = ["ALL_VALIDATORS"]
+
+[nodes.validator-3]
+region = "us-east-1"
+cl_persistent_peers = ["ALL_VALIDATORS"]
+
+# eu-west-2 validator
+[nodes.validator-4]
+region = "eu-west-2"
+cl_persistent_peers = ["ALL_VALIDATORS"]
+
+# ap-south-1 validators
+[nodes.validator-5]
+region = "ap-south-1"
+cl_persistent_peers = ["ALL_VALIDATORS"]
+
+[nodes.validator-6]
+region = "ap-south-1"
+cl_persistent_peers = ["ALL_VALIDATORS"]
+
+[nodes.validator-7]
+region = "ap-south-1"
+cl_persistent_peers = ["ALL_VALIDATORS"]
+
+# ca-central-1 validators
+[nodes.validator-8]
+region = "ca-central-1"
+cl_persistent_peers = ["ALL_VALIDATORS"]
+
+[nodes.validator-9]
+region = "ca-central-1"
+cl_persistent_peers = ["ALL_VALIDATORS"]
+
+[nodes.validator-10]
+region = "ca-central-1"
+cl_persistent_peers = ["ALL_VALIDATORS"]
+
+# sa-east-1 full node
+[nodes.full-1]
+region = "sa-east-1"
+cl_persistent_peers = ["ALL_VALIDATORS"]
+
+# eu-west-2 full node
+[nodes.full-2]
+region = "eu-west-2"
+cl_persistent_peers = ["ALL_VALIDATORS"]

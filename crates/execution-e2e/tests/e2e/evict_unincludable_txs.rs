@@ -14,6 +14,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use alloy_network::ReceiptResponse;
 use alloy_primitives::{Address, U256};
 use alloy_rpc_types_eth::TransactionRequest;
 use arc_execution_e2e::{ArcSetup, ArcTestNode, TxKind};

@@ -41,8 +41,8 @@ pub struct MigrateCmd {
 
 #[derive(Args, Clone, Debug, Default)]
 pub struct RollbackCmd {
-    /// Number of heights to remove from the tip of the consensus DB.
-    /// Mutually exclusive with --to-height.
+    /// Number of heights to remove, counted down from the highest stored row,
+    /// not from the last certificate. Mutually exclusive with --to-height.
     #[arg(long, value_name = "COUNT", conflicts_with = "to_height")]
     pub num_heights: Option<u64>,
 

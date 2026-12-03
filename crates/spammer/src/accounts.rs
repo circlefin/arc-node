@@ -14,29 +14,71 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use alloy_signer_local::{coins_bip39::English, LocalSigner, MnemonicBuilder};
+use alloy_signer_local::LocalSigner;
 use clap::{builder::PossibleValue, ValueEnum};
-use color_eyre::eyre::{self, Context, Result};
+use color_eyre::eyre::{self, Result};
 use k256::ecdsa::SigningKey;
 use serde::{Deserialize, Serialize};
 use strum_macros::EnumString;
 
+/// Localdev extra-account path. `{index}` is the account index.
+pub const DEFAULT_DERIVATION_PATH: &str = "m/44'/60'/1'/0/{index}";
+
+fn default_derivation_path() -> String {
+    DEFAULT_DERIVATION_PATH.to_string()
+}
+
+/// Substitute `{index}` in a derivation-path template.
+pub(crate) fn format_derivation_path(template: &str, account_index: usize) -> Result<String> {
+    let marker = "{index}";
+    if template.matches(marker).count() != 1 {
+        eyre::bail!("derivation path must contain {{index}} exactly once");
+    }
+    let path = template.replacen(marker, &account_index.to_string(), 1);
+    if !is_bip32_path(&path) {
+        eyre::bail!("derivation path must look like m/44'/60'/0'/0/0");
+    }
+    Ok(path)
+}
+
+/// `m` followed by one or more `/<number>` segments, each optionally hardened.
+fn is_bip32_path(path: &str) -> bool {
+    let Some(rest) = path.strip_prefix("m/") else {
+        return false;
+    };
+    if rest.is_empty() {
+        return false;
+    }
+    rest.split('/').all(|segment| {
+        let body = segment.strip_suffix('\'').unwrap_or(segment);
+        !body.is_empty() && body.chars().all(|c| c.is_ascii_digit())
+    })
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct AccountBuilder {
     mnemonic: String,
+    #[serde(default = "default_derivation_path")]
+    derivation_path: String,
 }
 
 impl AccountBuilder {
     pub fn new(mnemonic: String) -> Self {
-        Self { mnemonic }
+        Self {
+            mnemonic,
+            derivation_path: default_derivation_path(),
+        }
+    }
+
+    pub fn with_derivation_path(mut self, derivation_path: String) -> Result<Self> {
+        format_derivation_path(&derivation_path, 0)?;
+        self.derivation_path = derivation_path;
+        Ok(self)
     }
 
     pub fn build(&self, index: usize) -> Result<LocalSigner<SigningKey>> {
-        let builder = MnemonicBuilder::<English>::default()
-            .phrase(&self.mnemonic)
-            .derivation_path(format!("m/44'/60'/1'/0/{}", index))
-            .with_context(|| format!("Failed to build derivation path for index={index}"))?;
-        builder.build().with_context(|| "Failed to create wallet")
+        let path = format_derivation_path(&self.derivation_path, index)?;
+        crate::transaction::derive_signer_at_path(&self.mnemonic, &path)
     }
 }
 
@@ -187,5 +229,45 @@ mod tests {
             assert_eq!(ranges.ok(), expected);
         }
         Ok(())
+    }
+
+    #[test]
+    fn derivation_path_substitutes_index() {
+        let local = format_derivation_path(DEFAULT_DERIVATION_PATH, 4).unwrap();
+        assert_eq!(local, "m/44'/60'/1'/0/4");
+        let devnet = format_derivation_path("m/44'/60'/{index}'/1/0", 4).unwrap();
+        assert_eq!(devnet, "m/44'/60'/4'/1/0");
+    }
+
+    #[test]
+    fn derivation_path_requires_one_index_marker() {
+        assert!(format_derivation_path("m/44'/60'/1'/0/0", 0).is_err());
+        assert!(format_derivation_path("m/{index}/{index}", 0).is_err());
+    }
+
+    #[test]
+    fn derivation_path_rejects_non_bip32_text() {
+        assert!(format_derivation_path("m/44'/{index};rm", 0).is_err());
+        assert!(format_derivation_path("{index}", 0).is_err());
+    }
+
+    #[test]
+    fn builder_default_path_matches_localdev_signer() {
+        let mnemonic = crate::spammer::TEST_MNEMONIC;
+        let from_builder = AccountBuilder::new(mnemonic.to_string()).build(3).unwrap();
+        let from_helper = crate::transaction::derive_signer(mnemonic, 3).unwrap();
+        assert_eq!(from_builder.address(), from_helper.address());
+    }
+
+    #[test]
+    fn builder_k6_path_differs_from_localdev() {
+        let mnemonic = crate::spammer::TEST_MNEMONIC.to_string();
+        let local = AccountBuilder::new(mnemonic.clone()).build(1).unwrap();
+        let k6 = AccountBuilder::new(mnemonic)
+            .with_derivation_path("m/44'/60'/{index}'/1/0".to_string())
+            .unwrap()
+            .build(1)
+            .unwrap();
+        assert_ne!(local.address(), k6.address());
     }
 }

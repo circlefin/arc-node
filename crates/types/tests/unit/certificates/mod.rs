@@ -197,7 +197,8 @@ where
                     self.validators[idx].address,
                 )));
 
-                self.votes.push(vote.unwrap());
+                self.votes
+                    .push(vote.unwrap().expect("a local key never refuses"));
             }
         }
         self
@@ -220,7 +221,8 @@ where
                     self.validators[idx].address,
                 )));
 
-                self.votes.push(vote.unwrap());
+                self.votes
+                    .push(vote.unwrap().expect("a local key never refuses"));
             }
         }
         self
@@ -238,7 +240,8 @@ where
                 self.validators[index].address,
             )));
 
-            self.votes.push(vote.unwrap());
+            self.votes
+                .push(vote.unwrap().expect("a local key never refuses"));
         }
         self
     }
@@ -291,7 +294,8 @@ where
                 self.validators[index].address,
             )));
 
-            self.votes.push(vote.unwrap());
+            self.votes
+                .push(vote.unwrap().expect("a local key never refuses"));
         }
         self
     }
@@ -308,7 +312,8 @@ where
                 self.validators[index].address,
             )));
 
-            self.votes.push(vote.unwrap());
+            self.votes
+                .push(vote.unwrap().expect("a local key never refuses"));
         }
         self
     }
@@ -324,7 +329,8 @@ where
                 vote_type,
                 self.validators[index].address,
             )))
-            .unwrap();
+            .unwrap()
+            .expect("a local key never refuses");
             vote.signature = Signature::test(); // Set an invalid signature
             self.votes.push(vote);
         }
@@ -342,7 +348,8 @@ where
             vote_type,
             validator.address,
         )));
-        self.votes.push(vote.unwrap());
+        self.votes
+            .push(vote.unwrap().expect("a local key never refuses"));
         self
     }
 

@@ -15,7 +15,8 @@ Consult the table below to confirm which version to run for each network.
 
 | Network     | Version |
 |-------------|---------|
-| Arc Testnet | v0.8.0  |
+| Arc Mainnet | 0.9.0   |
+| Arc Testnet | 0.9.0   |
 
 ## Pre-built Binary
 
@@ -44,7 +45,7 @@ Install the latest release:
 curl -L https://raw.githubusercontent.com/circlefin/arc-node/main/arcup/install | bash
 ```
 
-More precisely, the [configured paths](./running-an-arc-node.md#configure-paths)
+More precisely, the [configured paths](./running-an-arc-node.md#configure-network-and-paths)
 for Arc nodes are based on the `$ARC_HOME` variable, with `~/.arc` as default value.
 If `$ARC_BIN_DIR` is not set, its default value is `$ARC_HOME/bin`, defaulting
 to `~/.arc/bin`.
@@ -61,7 +62,7 @@ source "$ARC_HOME/env"
 To install a specific version, run `arcup` with `--install`:
 
 ```sh
-arcup --install v0.8.0
+arcup --install 0.9.0
 ```
 
 Next, verify that the three Arc binaries are installed:
@@ -79,14 +80,15 @@ and can be used to update Arc binaries:
 arcup
 ```
 
-To update the installer script itself:
+To update the installer script itself (and refresh the doctor companion
+installed beside `arcup`):
 
 ```sh
 arcup --self-update
 ```
 
-To remove `arcup`, the installed Arc binaries, and the generated shell env
-files without deleting node data:
+To remove `arcup`, the doctor companion, the installed Arc binaries, and
+the generated shell env files without deleting node data:
 
 ```sh
 arcup --uninstall
@@ -110,6 +112,63 @@ Troubleshooting:
   run `xattr -dr com.apple.quarantine "$ARC_BIN_DIR"` after reviewing the
   downloaded files.
 
+## Validator doctor
+
+`arcup doctor` is a read-only diagnostic for a local Arc validator. It queries
+the execution JSON-RPC API, the consensus REST API, and an optional reference
+RPC, then prints `PASS` / `WARN` / `FAIL` checks with one overall state:
+`HEALTHY`, `DEGRADED`, `UNHEALTHY`, or `UNKNOWN`.
+
+### Prerequisites
+
+- Python 3.10+ on `PATH` as `python3`
+- Local read-only access to the EL and CL APIs (defaults below)
+- No third-party Python packages. Bootstrap and `--self-update` install
+  `doctor.py` plus the `libdoctor/` package beside `arcup`.
+
+### Defaults and overrides
+
+| Flag | Default | Purpose |
+|------|---------|---------|
+| `--el-url` | `http://127.0.0.1:8545` | Execution JSON-RPC |
+| `--cl-url` | `http://127.0.0.1:31000` | Consensus REST |
+| `--reference-url` | inferred for Arc Testnet only | Public/reference EL for lag comparison |
+| `--observe-seconds` | `15` | Wait between height samples |
+| `--timeout` | `5` | Per-request timeout in seconds |
+| `--format` | `text` | `text` or `json` |
+
+For chain ID `5042002` (Arc Testnet), doctor uses
+`https://rpc.testnet.arc.network` when `--reference-url` is omitted.
+Every other chain ID requires an explicit `--reference-url`.
+
+### Examples
+
+```sh
+arcup doctor
+arcup doctor --format json
+arcup doctor --el-url http://127.0.0.1:8545 --cl-url http://127.0.0.1:31000
+arcup doctor --reference-url https://rpc.example.invalid --observe-seconds 15
+arcup doctor --help
+```
+
+### Exit codes
+
+| Code | Meaning |
+|------|---------|
+| `0` | Overall `HEALTHY` |
+| `1` | Overall `DEGRADED`, `UNHEALTHY`, or `UNKNOWN` |
+| `2` | Invalid arguments or incomplete run |
+
+Missing comparison data (for example an unreachable reference RPC) yields
+`UNKNOWN` rather than `HEALTHY`. Overall `UNKNOWN` uses exit code `1`.
+
+### V1 exclusions
+
+`arcup doctor` does not inspect process or log state, systemd/Docker/Kubernetes
+discovery, host resources, signer or firewall configuration, the transaction
+pool, or support-bundle upload. It does not explain results with AI or load
+plugins.
+
 ## Build from Source
 
 The Arc node source code is available in the
@@ -117,14 +176,14 @@ https://github.com/circlefin/arc-node repository:
 
 **1. Clone `arc-node`**
 
+Set `$ARC_VERSION` to the version from the [Versions](#versions) table,
+for example `0.9.0`. Release tags add a leading `v`.
+
 ```sh
 git clone https://github.com/circlefin/arc-node.git
 cd arc-node
-git checkout $VERSION
+git checkout v$ARC_VERSION
 ```
-
-`$VERSION` is a tag for a released version.
-Refer to the [Versions](#versions) section to find out which one to use.
 
 **2. Install Rust:**
 
@@ -169,6 +228,15 @@ arc-snapshots --version
 arc-node-execution --version
 arc-node-consensus --version
 ```
+
+> **Build one package at a time.** The commands above are package-scoped
+> (`--path crates/...`) deliberately. Cargo unifies features across every package it
+> selects in a single invocation, and `--bin` filters targets rather than packages — so
+> a workspace-wide build enables the test-only `byzantine` fault-injection option in
+> `arc-node-consensus`. Use `cargo install --path crates/malachite-app` or
+> `cargo build --release -p arc-node-consensus` rather than building the workspace.
+> Released binaries and the published container images are built this way and do not
+> expose `--byzantine`.
 
 ## Docker
 

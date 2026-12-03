@@ -1,0 +1,88 @@
+{
+  "experiment_id": "saturation-20260825T044421Z",
+  "status": {
+    "type": "completed"
+  },
+  "started_at": "2026-08-25T04:44:21.697570810Z",
+  "commit": "1978076",
+  "phases": [
+    {
+      "offered_tps": 250,
+      "metrics": {
+        "actual_tps": 249.8054393305439,
+        "latency_p50_ms": 520.0,
+        "latency_p95_ms": 828.0,
+        "avg_block_time_s": 0.5039393495715289,
+        "avg_block_build_time_ms": 28.61917097684211,
+        "avg_block_finalize_time_ms": 232.06470811339287,
+        "fill_pct": 13.458159520800422,
+        "max_mempool": 249.0
+      }
+    },
+    {
+      "offered_tps": 500,
+      "metrics": {
+        "actual_tps": 498.5115062761506,
+        "latency_p50_ms": 582.0,
+        "latency_p95_ms": 854.0,
+        "avg_block_time_s": 0.50697776682747,
+        "avg_block_build_time_ms": 46.665024531779665,
+        "avg_block_finalize_time_ms": 301.96004064715254,
+        "fill_pct": 26.983066573517277,
+        "max_mempool": 486.0
+      }
+    },
+    {
+      "offered_tps": 750,
+      "metrics": {
+        "actual_tps": 747.7597629009763,
+        "latency_p50_ms": 800.0,
+        "latency_p95_ms": 1246.0,
+        "avg_block_time_s": 0.5202284125195924,
+        "avg_block_build_time_ms": 99.64123752723312,
+        "avg_block_finalize_time_ms": 437.5651085762529,
+        "fill_pct": 41.52889716775599,
+        "max_mempool": 1049.0
+      }
+    },
+    {
+      "offered_tps": 1000,
+      "metrics": {
+        "actual_tps": 941.3912537825672,
+        "latency_p50_ms": 6549.0,
+        "latency_p95_ms": 13988.0,
+        "avg_block_time_s": 0.8293120546269704,
+        "avg_block_build_time_ms": 290.4623320304747,
+        "avg_block_finalize_time_ms": 801.6522541830673,
+        "fill_pct": 83.3515919581035,
+        "max_mempool": 7293.0
+      }
+    },
+    {
+      "offered_tps": 1250,
+      "metrics": {
+        "actual_tps": 1116.8493723849372,
+        "latency_p50_ms": 18784.0,
+        "latency_p95_ms": 30060.0,
+        "avg_block_time_s": 0.7937853625719803,
+        "avg_block_build_time_ms": 309.7949369401992,
+        "avg_block_finalize_time_ms": 778.41457921391,
+        "fill_pct": 94.40934126720236,
+        "max_mempool": 28279.0
+      }
+    },
+    {
+      "offered_tps": 1500,
+      "metrics": {
+        "actual_tps": 1139.9121338912132,
+        "latency_p50_ms": 27300.0,
+        "latency_p95_ms": 68959.0,
+        "avg_block_time_s": 0.7881931169010462,
+        "avg_block_build_time_ms": 306.5417239375,
+        "avg_block_finalize_time_ms": 772.9388698509345,
+        "fill_pct": 95.6315557352402,
+        "max_mempool": 48431.0
+      }
+    }
+  ]
+}

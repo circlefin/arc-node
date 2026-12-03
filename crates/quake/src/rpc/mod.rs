@@ -56,8 +56,9 @@ impl RpcClient {
     }
 
     /// Send an HTTP JSON-RPC request with optional retries and return the raw response body.
-    /// HTTP-level failures are propagated as `Err`; JSON-RPC errors are left in the response body.
-    async fn send_raw(
+    /// HTTP-level failures are propagated as `Err`; JSON-RPC errors are left in the response body,
+    /// so callers that need the error code can read it instead of parsing a message.
+    pub(crate) async fn send_raw(
         &self,
         method: &str,
         params: &serde_json::Value,
@@ -109,13 +110,26 @@ impl RpcClient {
         }
     }
 
-    pub async fn get_latest_block_number_with_retries(&self, max_retries: u32) -> Result<u64> {
+    /// Send an RPC request whose result is a `0x`-prefixed hex u64 (the
+    /// canonical Ethereum quantity encoding for `eth_blockNumber`,
+    /// `eth_getTransactionCount`, etc.) and parse it. The `0x` prefix is
+    /// optional — some servers omit it for `0`.
+    async fn rpc_request_hex_u64(
+        &self,
+        method: &str,
+        params: serde_json::Value,
+        max_retries: u32,
+    ) -> Result<u64> {
         let response = self
-            .rpc_request::<String>("eth_blockNumber", json!([]), max_retries)
+            .rpc_request::<String>(method, params, max_retries)
             .await?;
         let hex_str = response.strip_prefix("0x").unwrap_or(&response);
-        let block_number = u64::from_str_radix(hex_str, 16)?;
-        Ok(block_number)
+        Ok(u64::from_str_radix(hex_str, 16)?)
+    }
+
+    pub async fn get_latest_block_number_with_retries(&self, max_retries: u32) -> Result<u64> {
+        self.rpc_request_hex_u64("eth_blockNumber", json!([]), max_retries)
+            .await
     }
 
     pub async fn get_txpool_status(&self) -> Result<TxpoolStatus> {
@@ -123,6 +137,22 @@ impl RpcClient {
             .rpc_request::<TxpoolStatus>("txpool_status", json!([]), 0)
             .await?;
         Ok(response)
+    }
+
+    /// Full txpool contents (same as `eth_txpool` / `txpool_content` in geth; may be large).
+    pub async fn get_txpool_content(&self) -> Result<serde_json::Value> {
+        self.rpc_request("txpool_content", json!([]), 0).await
+    }
+
+    /// Human-readable txpool summary (same as `txpool_inspect`).
+    pub async fn get_txpool_inspect(&self) -> Result<serde_json::Value> {
+        self.rpc_request("txpool_inspect", json!([]), 0).await
+    }
+
+    /// `eth_getTransactionCount` for the given address and block label (`"latest"`, `"pending"`, etc.).
+    pub async fn get_transaction_count_at(&self, address: &str, block: &str) -> Result<u64> {
+        self.rpc_request_hex_u64("eth_getTransactionCount", json!([address, block]), 0)
+            .await
     }
 
     /// Check if the node is syncing.
@@ -179,14 +209,10 @@ impl RpcClient {
         Ok(())
     }
 
-    /// Get the transaction count (nonce) for the given address.
+    /// Get the transaction count (nonce) for the given address at the
+    /// `pending` block tag (i.e. including its in-pool txs).
     pub async fn get_transaction_count(&self, address: &str) -> Result<u64> {
-        let response = self
-            .rpc_request::<String>("eth_getTransactionCount", json!([address, "pending"]), 0)
-            .await?;
-        let hex_str = response.strip_prefix("0x").unwrap_or(&response);
-        let nonce = u64::from_str_radix(hex_str, 16)?;
-        Ok(nonce)
+        self.get_transaction_count_at(address, "pending").await
     }
 
     /// Send a raw signed transaction and return the transaction hash.

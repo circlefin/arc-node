@@ -261,6 +261,79 @@ dashboards, you should see metrics for:
 If some panels show no data immediately after startup, wait a minute and refresh.
 A newly started Prometheus instance needs a short time to collect enough samples.
 
+## Alerting on the remote signer
+
+Validators that sign with a remote signer (started with `--signing.remote`)
+should alert on two specific signals. They complement the dashboards above and
+catch signer problems that otherwise surface only as missed proposals.
+
+### `arc_remote_signer_signer_healthy` gauge
+
+The consensus layer exports a gauge reflecting the outcome of the last
+remote-signer request, labelled by node `moniker`:
+
+- `1` means the last request succeeded or the signer returned a valid refusal.
+- `0` means the last request failed.
+
+With `--signing.protocol-version=v2`, a watermark refusal sets the gauge to `1`
+because the client treats the refusal as a valid signer decision.
+
+The client retries retryable signing failures. When signing proposal parts,
+the round deadline bounds those retries. If the node cannot get a signature,
+it abstains from the proposal or vote and keeps running. The consensus engine
+counts failures to sign proposal messages and votes in
+`malachitebft_core_consensus_signing_errors_total` and explicit refusals in
+`malachitebft_core_consensus_signing_refusals_total`.
+
+Alert only when `arc_remote_signer_signer_healthy` stays at `0` for a
+sustained window (for example, more than a minute), which points to an
+unreachable or unhealthy signer.
+
+```yaml
+- alert: ArcRemoteSignerUnhealthy
+  expr: arc_remote_signer_signer_healthy == 0
+  for: 1m
+  labels:
+    severity: critical
+  annotations:
+    summary: "Arc remote signer unhealthy on {{ $labels.moniker }}"
+```
+
+### `Manual intervention required` log line
+
+If the consensus layer logs:
+
+```
+Manual intervention required! Waiting for termination signal (SIGTERM)...
+```
+
+the node failed to start for a reason that will not clear on its own. With a
+remote signer, this can indicate a permanent signer error such as
+misconfiguration, authentication failure, a malformed response, or a key that
+does not match `--signing.expected-public-key`.
+The process stays alive but idle and produces no blocks until an operator
+fixes the root cause and restarts it. **Page a human on this message; it never
+clears by itself.**
+
+By contrast, a *transient* signer failure at startup (the signer is briefly
+unreachable) makes the node exit non-zero so your process supervisor can restart
+it automatically — no human action required.
+
+### Halted consensus
+
+Consensus should never halt in normal operation. In the rare case that it
+does, the node stays at its current height but the process stays alive, so a
+restart policy that acts only when the process exits does not restart it. Two
+gauges read `1` in that state:
+
+- `malachitebft_core_consensus_node_safety_failure`: the consensus engine
+  stopped on a safety failure, such as a failed flush of its write-ahead log.
+- `arc_malachite_app_finalization_rejected`: the execution layer rejected a
+  block that consensus had already decided.
+
+See the alert rules in
+[Running an Arc Node](./running-an-arc-node.md#halted-consensus-alerts).
+
 ## Troubleshooting
 
 ### Browser shows ERR_CONNECTION_REFUSED

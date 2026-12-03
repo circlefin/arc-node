@@ -32,6 +32,14 @@ use color_eyre::eyre::{bail, Result};
 /// and as the minimum supported version by [`ensure_cl_image_supported`].
 const V0_5_0: (u64, u64, u64) = (0, 5, 0);
 const V0_6_0: (u64, u64, u64) = (0, 6, 0);
+const V0_9_0: (u64, u64, u64) = (0, 9, 0);
+
+struct ImageVersion {
+    release: (u64, u64, u64),
+    /// The tag is a preview build (`-preview...` suffix), cut from a branch
+    /// rather than from the release line.
+    is_preview: bool,
+}
 
 /// Reject any `arc-node-consensus` image that pins a release older than
 /// v0.5.0. Releases before v0.5.0 are driven by a `config.toml`, which Quake
@@ -39,7 +47,7 @@ const V0_6_0: (u64, u64, u64) = (0, 6, 0);
 /// `None`, `"latest"`, and unparsable tags are assumed current and pass.
 pub(crate) fn ensure_cl_image_supported(image_tag: Option<&str>) -> Result<()> {
     if let Some(version) = parse_image_semver(image_tag) {
-        if version < V0_5_0 {
+        if version.release < V0_5_0 {
             bail!(
                 "arc-node-consensus image '{}' predates v0.5.0; releases before \
                  v0.5.0 require a config.toml that Quake no longer generates. \
@@ -51,14 +59,14 @@ pub(crate) fn ensure_cl_image_supported(image_tag: Option<&str>) -> Result<()> {
     Ok(())
 }
 
-/// Extract a `(major, minor, patch)` tuple from an image tag.
+/// Extract the numeric release and preview status from an image tag.
 ///
 /// Returns `Some` only for explicit parseable versions such as `v0.6.0`,
 /// `arc_consensus:v0.5.1-rc1`, or `0.7.0`. Returns `None` for missing tags,
 /// the `"latest"` tag, or tags that do not fit the `MAJOR.MINOR.PATCH[-...]`
 /// pattern. [`apply_version_compat`] treats every `None` uniformly as
 /// "assume the target supports every flag".
-fn parse_image_semver(image_tag: Option<&str>) -> Option<(u64, u64, u64)> {
+fn parse_image_semver(image_tag: Option<&str>) -> Option<ImageVersion> {
     let tag = image_tag?;
     let version_str = tag.rsplit(':').next().unwrap_or(tag);
     if version_str == "latest" {
@@ -71,9 +79,16 @@ fn parse_image_semver(image_tag: Option<&str>) -> Option<(u64, u64, u64)> {
     }
     let major = parts[0].parse::<u64>().ok()?;
     let minor = parts[1].parse::<u64>().ok()?;
-    let patch_str = parts[2].split('-').next().unwrap_or(parts[2]);
+    let (patch_str, is_preview) = parts[2]
+        .split_once('-')
+        .map_or((parts[2], false), |(patch, suffix)| {
+            (patch, suffix.starts_with("preview"))
+        });
     let patch = patch_str.parse::<u64>().ok()?;
-    Some((major, minor, patch))
+    Some(ImageVersion {
+        release: (major, minor, patch),
+        is_preview,
+    })
 }
 
 /// Rewrite the CLI flag list produced by this Quake build so it matches the
@@ -120,7 +135,7 @@ pub(crate) fn apply_version_compat(mut flags: Vec<String>, image_tag: Option<&st
     };
 
     // Apply V0_5_0 compat.
-    if version <= V0_5_0 {
+    if version.release <= V0_5_0 {
         const FLAGS_ADDED_AFTER_V0_5_0: &[&str] = &[
             "--log-level",
             "--log-format",
@@ -128,9 +143,6 @@ pub(crate) fn apply_version_compat(mut flags: Vec<String>, image_tag: Option<&st
             "--gossipsub.explicit-peering",
             "--gossipsub.mesh-prioritization",
             "--gossipsub.load",
-            "--execution-persistence-backpressure",
-            "--execution-persistence-backpressure-threshold",
-            "--execution-ws-endpoint",
             "--full",
             "--minimal",
             "--pprof.heap-prof",
@@ -156,8 +168,25 @@ pub(crate) fn apply_version_compat(mut flags: Vec<String>, image_tag: Option<&st
     }
 
     // Apply V0_6_0 compat.
-    if version <= V0_6_0 {
+    if version.release <= V0_6_0 {
         flags.retain(|f| !flag_matches(f, "--validator"));
+    }
+
+    // The insecure-HTTP override and the expected-key flag first shipped in 0.9.0,
+    // so 0.8.x and 0.9.0 previews lack them.
+    if version.release < V0_9_0 || (version.release == V0_9_0 && version.is_preview) {
+        flags.retain(|f| {
+            !flag_matches(f, "--signing.allow-insecure-http")
+                && !flag_matches(f, "--signing.expected-public-key")
+        });
+    }
+
+    // Apply V0_9_0 compat: the v2 signing flags first shipped in 0.9.0, so all of 0.8.x lacks them.
+    if version.release < V0_9_0 {
+        flags.retain(|f| {
+            !flag_matches(f, "--signing.protocol-version")
+                && !flag_matches(f, "--signing.replica-name")
+        });
     }
 
     flags
@@ -294,6 +323,138 @@ mod tests {
     }
 
     #[test]
+    fn apply_version_compat_drops_expected_signer_key_for_images_before_v0_9_0() {
+        for tag in [
+            "arc_consensus:v0.9.0-preview-byzantine.rc1",
+            "arc_consensus:v0.9.0-preview-telemetry",
+            "arc_consensus:v0.9.0-preview-telemetry.rc2",
+            "arc_consensus:v0.9.0-preview-telemetry.rc3",
+            "arc_consensus:v0.8.1-rc2",
+            "v0.8.0",
+            "0.7.3",
+        ] {
+            assert_compat(
+                tag,
+                &[
+                    "--signing.remote=http://signer:15000",
+                    "--signing.expected-public-key=0x1234",
+                ],
+                &["--signing.remote=http://signer:15000"],
+            );
+        }
+    }
+
+    #[test]
+    fn apply_version_compat_keeps_expected_signer_key_for_v0_9_0_and_later() {
+        for tag in [
+            "arc_consensus:v0.9.0",
+            "arc_consensus:v0.9.0-rc1",
+            "v0.9.0-rc2",
+            "v0.9.1",
+            "1.0.0",
+        ] {
+            assert_compat(
+                tag,
+                &["--signing.expected-public-key=0x1234"],
+                &["--signing.expected-public-key=0x1234"],
+            );
+        }
+    }
+
+    #[test]
+    fn apply_version_compat_drops_insecure_http_flag_for_images_without_it() {
+        for tag in [
+            "arc_consensus:v0.5.0",
+            "arc_consensus:v0.7.3",
+            "arc_consensus:v0.8.0",
+            "arc_consensus:v0.8.1-rc2",
+            "arc_consensus:v0.8.2",
+            "arc_consensus:v0.9.0-preview-byzantine.rc1",
+            "arc_consensus:v0.9.0-preview-telemetry",
+            "arc_consensus:v0.9.0-preview-telemetry.rc3",
+        ] {
+            let result = apply_version_compat(
+                vec![
+                    "--signing.remote=http://validator-1-signer-proxy:50051".to_string(),
+                    "--signing.allow-insecure-http".to_string(),
+                ],
+                Some(tag),
+            );
+
+            assert!(
+                result
+                    .iter()
+                    .any(|flag| flag.starts_with("--signing.remote=")),
+                "remote signer endpoint should remain for {tag}: {result:?}"
+            );
+            assert!(
+                !result
+                    .iter()
+                    .any(|flag| flag_matches(flag, "--signing.allow-insecure-http")),
+                "insecure HTTP flag should be removed for {tag}: {result:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn apply_version_compat_keeps_insecure_http_flag_for_current_images() {
+        for tag in [
+            None,
+            Some("arc_consensus:latest"),
+            Some("arc_consensus:v0.9.0"),
+            Some("arc_consensus:v0.9.0-rc1"),
+            Some("v0.9.1"),
+        ] {
+            let result =
+                apply_version_compat(vec!["--signing.allow-insecure-http".to_string()], tag);
+
+            assert_eq!(result, ["--signing.allow-insecure-http"], "tag {tag:?}");
+        }
+    }
+
+    fn signing_compat_flags(image_tag: &str) -> Vec<String> {
+        let flags = vec![
+            "--signing.remote=http://val-1-signer-proxy:10340".to_string(),
+            "--signing.protocol-version=v2".to_string(),
+            "--signing.replica-name=val-1".to_string(),
+        ];
+        apply_version_compat(flags, Some(image_tag))
+    }
+
+    #[test]
+    fn apply_version_compat_drops_v2_signing_flags_for_images_before_v0_9_0() {
+        for tag in [
+            "arc_consensus:v0.8.2",
+            "arc-consensus:0.8.1-dev",
+            "v0.8.2-rc2",
+            "0.8.0",
+            "arc_consensus:v0.7.0",
+        ] {
+            assert_eq!(
+                signing_compat_flags(tag),
+                vec!["--signing.remote=http://val-1-signer-proxy:10340".to_string()],
+                "v2 signing flags should be dropped for tag {tag:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn apply_version_compat_keeps_v2_signing_flags_from_v0_9_0() {
+        for tag in [
+            "arc_consensus:v0.9.0",
+            "v0.9.0-rc1",
+            "0.9.1",
+            "arc_consensus:v1.0.0",
+        ] {
+            assert_eq!(
+                signing_compat_flags(tag).len(),
+                3,
+                "v2 signing flags should survive compat pass for tag {tag:?}"
+            );
+        }
+    }
+
+    #[test]
     fn flag_matches_handles_boolean_and_value_forms() {
         assert!(flag_matches("--validator", "--validator"));
         assert!(flag_matches("--moniker=val-1", "--moniker"));
@@ -318,9 +479,6 @@ mod tests {
                 "--gossipsub.explicit-peering",
                 "--gossipsub.mesh-prioritization",
                 "--gossipsub.load=high",
-                "--execution-persistence-backpressure",
-                "--execution-persistence-backpressure-threshold=5",
-                "--execution-ws-endpoint=ws://el:8546",
                 "--full",
                 "--minimal",
                 "--pprof.heap-prof",

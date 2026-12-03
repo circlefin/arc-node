@@ -17,31 +17,33 @@
 use eyre::Context as _;
 use tracing::{debug, error, info, warn};
 
-use malachitebft_app_channel::app::streaming::{StreamContent, StreamMessage};
+use malachitebft_app_channel::app::streaming::{StreamContent, StreamId, StreamMessage};
 use malachitebft_app_channel::app::types::core::Validity;
 use malachitebft_app_channel::app::types::{PeerId, ProposedValue};
 use malachitebft_app_channel::Reply;
-use malachitebft_core_types::Height as _;
 
 use arc_consensus_types::proposal_monitor::ProposalMonitor;
 use arc_consensus_types::proposer::ProposerSelector;
 use arc_consensus_types::{ArcContext, Height, ProposalPart, ProposalParts, Round, ValidatorSet};
 use arc_eth_engine::engine::Engine;
 use arc_eth_engine::json_structures::ExecutionBlock;
-use arc_signer::ArcSigningProvider;
 
 use super::skew_gate;
+use crate::admission::{AdmissionSource, ValueGate};
 use crate::block::ConsensusBlock;
-use crate::metrics::{AppMetrics, InvalidPayloadSource, SkewNilVoteSource};
+use crate::metrics::{
+    AppMetrics, InvalidPayloadSource, SkewNilVoteSource, ValueAdmissionRefusalSource,
+};
 use crate::payload::{
     establish_block_validity, persist_invalid_payload_best_effort, EnginePayloadValidator,
+    PayloadOrigin, ProposerCheck,
 };
 use crate::proposal_parts::{
     assemble_block_from_parts, resolve_expected_proposer, validate_proposal_parts,
 };
 use crate::state::State;
 use crate::store::Store;
-use crate::streaming::{InsertResult, PartStreamsMap};
+use crate::streaming::{max_future_height, InsertResult, PartStreamsMap, STREAM_ID_LEN};
 use arc_consensus_db::invalid_payloads::InvalidPayload;
 
 /// Handles the `ReceivedProposalPart` message from the consensus engine.
@@ -56,7 +58,9 @@ use arc_consensus_db::invalid_payloads::InvalidPayload;
 pub async fn handle(
     state: &mut State,
     engine: &Engine,
+    admission: &dyn AdmissionSource,
     from: PeerId,
+    published_by: Option<PeerId>,
     part: StreamMessage<ProposalPart>,
     reply: Reply<Option<ProposedValue<ArcContext>>>,
 ) {
@@ -69,9 +73,9 @@ pub async fn handle(
 
     let context = HandlerContext {
         engine,
+        admission,
         store: state.store().clone(),
         metrics: state.metrics().clone(),
-        signing_provider: state.signing_provider().clone(),
         streams_map: state.streams_map_mut(),
         current_height,
         current_round,
@@ -81,7 +85,7 @@ pub async fn handle(
         previous_block,
     };
 
-    let outcome = on_received_proposal_part(context, from, part)
+    let outcome = on_received_proposal_part(context, from, published_by, part)
         .await
         .inspect_err(|e| {
             error!(%from, "🔴 Error processing proposal part: {e:#}");
@@ -195,9 +199,10 @@ fn record_proposal_in_monitor(
 
 struct HandlerContext<'a, 'b> {
     engine: &'a Engine,
+    /// What consensus would keep at its per-round cap.
+    admission: &'a dyn AdmissionSource,
     store: Store,
     metrics: AppMetrics,
-    signing_provider: ArcSigningProvider,
     streams_map: &'b mut PartStreamsMap,
     current_height: Height,
     current_round: Round,
@@ -211,15 +216,27 @@ struct HandlerContext<'a, 'b> {
 async fn on_received_proposal_part(
     context: HandlerContext<'_, '_>,
     from: PeerId,
+    published_by: Option<PeerId>,
     part: StreamMessage<ProposalPart>,
 ) -> eyre::Result<ReceivedPart> {
+    let publisher = published_by.unwrap_or(from);
     let (part_type, part_size) = match &part.content {
         StreamContent::Data(part) => (part.get_type(), part.size_bytes()),
         StreamContent::Fin => ("end of stream", 0),
     };
 
+    // Log at most STREAM_ID_LEN bytes. Display writes every byte, and the
+    // length is not checked until insert below, so a longer id is logged as
+    // its leading prefix.
+    let bytes = part.stream_id.to_bytes();
+    let logged_stream_id = StreamId::new(bytes.slice(..bytes.len().min(STREAM_ID_LEN)));
     info!(
-        %from, %part.sequence, part.type = %part_type, part.size = %part_size, stream_id = %part.stream_id,
+        %from,
+        %publisher,
+        %part.sequence,
+        part.type = %part_type,
+        part.size = %part_size,
+        stream_id = %logged_stream_id,
         "Received proposal part"
     );
 
@@ -228,14 +245,21 @@ async fn on_received_proposal_part(
     let stream_id = part.stream_id.clone();
 
     // Check if we have a full proposal
-    let parts = match context.streams_map.insert(from, part) {
+    let insert_result = context.streams_map.insert(from, published_by, part);
+    context
+        .metrics
+        .observe_proposal_part_stream_limits(context.streams_map.take_events());
+
+    let parts = match insert_result {
         InsertResult::Complete(parts) => parts,
-        InsertResult::Pending => return Ok(ReceivedPart::None),
-        // Benign: an old proposal part re-circulating on the network. Dropped
-        // without warning — not peer misbehaviour.
-        InsertResult::Stale => return Ok(ReceivedPart::None),
+        // Benign: in-progress, or outside the pending-proposal window.
+        // Dropped without warning. A height above the window leaves the key
+        // open so a later in-window copy can still assemble.
+        InsertResult::Pending | InsertResult::Stale => {
+            return Ok(ReceivedPart::None);
+        }
         InsertResult::Invalid(e) => {
-            warn!(%from, error = %e, "Rejecting stream message");
+            warn!(%from, %publisher, error = %e, "Rejecting stream message");
             return Ok(ReceivedPart::None);
         }
     };
@@ -249,7 +273,7 @@ async fn on_received_proposal_part(
     let disposition = handle_complete_parts(&context, parts, from).await;
 
     if !matches!(disposition, Ok(Disposition::Deferred)) {
-        context.streams_map.mark_closed(from, stream_id);
+        context.streams_map.mark_closed(publisher, stream_id);
     }
 
     match disposition? {
@@ -307,6 +331,23 @@ async fn handle_complete_parts(
         _ => return Ok(Disposition::Deferred),
     };
 
+    let mut gate = ValueGate::seeded(context.admission.check(), &context.store, block.height)
+        .await
+        .wrap_err("Failed to list the undecided values held for the height")?;
+    if !gate.admit(block.round, block.self_reported_block_hash()) {
+        debug!(
+            height = %block.height,
+            round = %block.round,
+            block_hash = %block.self_reported_block_hash(),
+            %from,
+            "Consensus would not keep this value at its per-round cap; not validating or storing it",
+        );
+        context
+            .metrics
+            .inc_value_admission_refused_count(ValueAdmissionRefusalSource::ReceivedProposalPart);
+        return Ok(Disposition::Terminal);
+    }
+
     // Validate the block
     validate_block(
         context.engine,
@@ -337,8 +378,9 @@ async fn handle_complete_parts(
     //
     // The gate re-runs on every offer, including a restreamed re-proposal: the vote
     // must be recomputed against current local time each time (the verdict can relax
-    // to Valid as the clock advances), so it is intentionally not restream-guarded
-    // here or on the `started_round` path.
+    // to Valid as the clock advances). Unlike the #2988 skew histogram, which guards
+    // on `!already_undecided` to avoid re-measuring the proposer's clock as hold time,
+    // it is intentionally not restream-guarded here or on the `started_round` path.
     let validity = skew_gate::validity_for(
         &block,
         skew_gate::local_time_secs(),
@@ -380,16 +422,26 @@ async fn validate_block(
     from: PeerId,
 ) -> eyre::Result<()> {
     let validator = EnginePayloadValidator::new(engine, metrics);
-    let validity = establish_block_validity(&validator, block, previous_block, store, metrics)
-        .await
-        .map(|verdict| verdict.validity())
-        .wrap_err_with(|| {
-            format!(
-                "Payload validation failed on block built after \
+    // A freshly received proposal: its proposer was just validated against the
+    // round, so enforce that the payload commits that same proposer.
+    let validity = establish_block_validity(
+        &validator,
+        block,
+        previous_block,
+        store,
+        metrics,
+        PayloadOrigin::Signed,
+        ProposerCheck::Enforce,
+    )
+    .await
+    .map(|verdict| verdict.validity())
+    .wrap_err_with(|| {
+        format!(
+            "Payload validation failed on block built after \
                  receiving proposal part at height={}, round={} from {}",
-                block.height, block.round, from,
-            )
-        })?;
+            block.height, block.round, from,
+        )
+    })?;
 
     match validity {
         Validity::Invalid => {
@@ -415,7 +467,6 @@ async fn validate_block(
 struct ProcessingContext<'a> {
     store: &'a Store,
     metrics: &'a AppMetrics,
-    signing_provider: &'a ArcSigningProvider,
     current_height: Height,
     current_round: Round,
     current_validator_set: &'a ValidatorSet,
@@ -428,7 +479,6 @@ impl<'a> From<&'a HandlerContext<'_, '_>> for ProcessingContext<'a> {
         Self {
             store: &handler_ctx.store,
             metrics: &handler_ctx.metrics,
-            signing_provider: &handler_ctx.signing_provider,
             current_height: handler_ctx.current_height,
             current_round: handler_ctx.current_round,
             current_validator_set: &handler_ctx.current_validator_set,
@@ -486,6 +536,8 @@ async fn process_proposal_parts(
     ctx: ProcessingContext<'_>,
     parts: ProposalParts,
 ) -> eyre::Result<PartsOutcome> {
+    use crate::store::repositories::UndecidedBlocksRepository as _;
+
     let parts_height = parts.height();
     let parts_round = parts.round();
     let parts_proposer = parts.proposer();
@@ -529,7 +581,7 @@ async fn process_proposal_parts(
     let expected_proposer =
         resolve_expected_proposer(ctx.proposer_selector, ctx.current_validator_set, &parts);
 
-    if !validate_proposal_parts(&parts, expected_proposer, ctx.signing_provider).await {
+    if !validate_proposal_parts(&parts, expected_proposer) {
         return Ok(PartsOutcome::RejectedInvalid);
     }
 
@@ -560,6 +612,38 @@ async fn process_proposal_parts(
 
     debug!("Block hash: {}", block.self_reported_block_hash());
 
+    // Record only the first time this block is assembled. A re-proposal
+    // restreamed after a round timeout re-assembles a block already held as
+    // undecided; its delta is hold time, not the proposer's clock — the same
+    // pollution excluded on the sync and re-validation paths. Recorded before
+    // the engine sees it, so a proposal rejected for a future timestamp still
+    // contributes the observation that explains the rejection.
+    // A store error here only affects a telemetry sample, so warn and treat the
+    // block as not-yet-undecided rather than dropping an otherwise-valid proposal.
+    let already_undecided = match ctx
+        .store
+        .get_by_hash(block.height, block.self_reported_block_hash())
+        .await
+    {
+        Ok(existing) => existing.is_some(),
+        Err(e) => {
+            warn!(
+                height = %parts_height,
+                round = %parts_round,
+                proposer = %parts_proposer,
+                "Failed to check the undecided store before recording proposed-timestamp skew: {e}",
+            );
+            false
+        }
+    };
+    if !already_undecided {
+        ctx.metrics.observe_proposed_timestamp_skew(
+            block.proposer,
+            block.execution_payload.execution_timestamp(),
+            Engine::timestamp_now(),
+        );
+    }
+
     Ok(PartsOutcome::Block(Box::new(block)))
 }
 
@@ -577,19 +661,17 @@ async fn maybe_store_pending_proposal(
     max_pending_proposals: usize,
     parts: ProposalParts,
 ) -> eyre::Result<bool> {
-    // max_pending_proposals > 0 (asserted at construction); fits in u64 on 64-bit targets
-    #[allow(clippy::cast_possible_truncation, clippy::arithmetic_side_effects)]
-    let max_future_height = current_height.increment_by(max_pending_proposals as u64 - 1);
+    let max_future = max_future_height(current_height, max_pending_proposals);
 
     // Check that proposal is not for a height too far in the future
-    if parts.height() > max_future_height {
+    if parts.height() > max_future {
         debug!(
             height = %current_height,
             round = %current_round,
             parts.height = %parts.height(),
             parts.round = %parts.round(),
             parts.proposer = %parts.proposer(),
-            max_height = %max_future_height,
+            max_height = %max_future,
             "Received proposal for a height too far in the future, ignoring"
         );
         return Ok(false);
@@ -624,18 +706,23 @@ async fn maybe_store_pending_proposal(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use arc_signer::ArcSigningProvider;
 
     use alloy_rpc_types_engine::{ExecutionPayloadV3, PayloadStatus, PayloadStatusEnum};
     use arbitrary::{Arbitrary, Unstructured};
     use arc_consensus_db::{DbMetrics, DbUpgrade};
+    use arc_consensus_types::payload::ArcPayload;
     use arc_consensus_types::proposer::RoundRobin;
-    use arc_consensus_types::{Address, Validator};
+    use arc_consensus_types::{Address, Validator, ValueId};
     use arc_eth_engine::engine::{MockEngineAPI, MockEthereumAPI};
     use arc_signer::local::{LocalSigningProvider, PrivateKey};
     use bytesize::ByteSize;
     use tempfile::tempdir;
 
-    use crate::handlers::test_utils::{signed_parts_without_data, signed_stream_without_data};
+    use crate::admission::testing::{real_snapshot, CapCheck};
+    use crate::handlers::test_utils::{
+        signed_parts_for_single_validator, signed_parts_without_data, signed_stream_without_data,
+    };
     use crate::proposal_parts::prepare_stream;
     use crate::streaming::new_stream_id;
 
@@ -769,13 +856,11 @@ mod tests {
         let parts = signed_parts_without_data(height, round, &signing_key).await;
 
         let selector = RoundRobin;
-        let provider = ArcSigningProvider::Local(LocalSigningProvider::new(signing_key));
         let metrics = AppMetrics::default();
 
         let ctx = ProcessingContext {
             store: &store,
             metrics: &metrics,
-            signing_provider: &provider,
             current_height: height,
             current_round: round,
             current_validator_set: &validator_set,
@@ -801,6 +886,10 @@ mod tests {
         provider: ArcSigningProvider,
         validator_set: ValidatorSet,
         signing_key: PrivateKey,
+        /// Admits every value unless a test replaces it.
+        admission: Box<dyn AdmissionSource>,
+        /// Round 0 unless a test replaces it.
+        current_round: Round,
     }
 
     async fn fixtures() -> Fixtures {
@@ -826,7 +915,123 @@ mod tests {
             provider,
             validator_set,
             signing_key,
+            admission: Box::new(CapCheck::default()),
+            current_round: Round::new(0),
         }
+    }
+
+    #[tokio::test]
+    async fn process_proposal_parts_records_timestamp_skew_on_assembly() {
+        // Fresh proposal parts for the current height: the primary path on which
+        // a proposer's clock is observed.
+        let f = fixtures().await;
+        let selector = RoundRobin;
+        let height = Height::new(5);
+        let round = Round::new(0);
+        let ctx = ProcessingContext {
+            store: &f.store,
+            metrics: &f.metrics,
+            current_height: height,
+            current_round: round,
+            current_validator_set: &f.validator_set,
+            proposer_selector: &selector,
+            max_pending_proposals: 10,
+        };
+
+        let (parts, _block_hash) =
+            signed_parts_for_single_validator(height, round, &f.signing_key, 0xAA).await;
+        let outcome = process_proposal_parts(ctx, parts).await.unwrap();
+
+        assert!(
+            matches!(outcome, PartsOutcome::Block(_)),
+            "expected the parts to assemble into a block"
+        );
+        assert!(
+            f.metrics.has_proposed_timestamp_skew_observations(),
+            "assembling a received proposal must record the proposer's timestamp skew",
+        );
+    }
+
+    #[tokio::test]
+    async fn process_proposal_parts_skips_skew_for_restreamed_reproposal() {
+        // A re-proposal restreamed after a round timeout re-assembles a block
+        // already held as undecided. Its delta is hold time, not the proposer's
+        // clock, so the second assembly must not add a skew sample.
+        let f = fixtures().await;
+        let selector = RoundRobin;
+        let height = Height::new(5);
+        let round = Round::new(0);
+
+        let make_ctx = || ProcessingContext {
+            store: &f.store,
+            metrics: &f.metrics,
+            current_height: height,
+            current_round: round,
+            current_validator_set: &f.validator_set,
+            proposer_selector: &selector,
+            max_pending_proposals: 10,
+        };
+
+        let (parts, _block_hash) =
+            signed_parts_for_single_validator(height, round, &f.signing_key, 0xAA).await;
+        let reproposal = parts.clone();
+
+        // First assembly records the observation and, as the real handler does
+        // after validation, stores the block as undecided.
+        let PartsOutcome::Block(block) = process_proposal_parts(make_ctx(), parts).await.unwrap()
+        else {
+            panic!("expected the parts to assemble into a block");
+        };
+        f.store.store_undecided_block(*block).await.unwrap();
+
+        let after_first = f.metrics.encode_proposed_timestamp_skew();
+        assert!(
+            f.metrics.has_proposed_timestamp_skew_observations(),
+            "the first assembly must record the proposer's timestamp skew",
+        );
+
+        // Re-streamed re-proposal: identical parts, same block hash, now present
+        // in the undecided store.
+        let outcome = process_proposal_parts(make_ctx(), reproposal)
+            .await
+            .unwrap();
+        assert!(
+            matches!(outcome, PartsOutcome::Block(_)),
+            "the re-proposal still assembles into a block",
+        );
+        assert_eq!(
+            f.metrics.encode_proposed_timestamp_skew(),
+            after_first,
+            "a re-proposal of an already-stored block must not record a second skew sample",
+        );
+    }
+
+    #[tokio::test]
+    async fn process_proposal_parts_records_no_skew_when_assembly_fails() {
+        // Assembly failure means there is no payload timestamp to observe, so
+        // the histogram must stay empty rather than record a bogus zero.
+        let f = fixtures().await;
+        let selector = RoundRobin;
+        let height = Height::new(5);
+        let round = Round::new(0);
+        let ctx = ProcessingContext {
+            store: &f.store,
+            metrics: &f.metrics,
+            current_height: height,
+            current_round: round,
+            current_validator_set: &f.validator_set,
+            proposer_selector: &selector,
+            max_pending_proposals: 10,
+        };
+
+        let parts = signed_parts_without_data(height, round, &f.signing_key).await;
+        let outcome = process_proposal_parts(ctx, parts).await.unwrap();
+
+        assert!(matches!(outcome, PartsOutcome::AssemblyFailed));
+        assert!(
+            !f.metrics.has_proposed_timestamp_skew_observations(),
+            "a proposal that never assembled has no timestamp to record",
+        );
     }
 
     #[tokio::test]
@@ -836,7 +1041,6 @@ mod tests {
         let ctx = ProcessingContext {
             store: &f.store,
             metrics: &f.metrics,
-            signing_provider: &f.provider,
             current_height: Height::new(5),
             current_round: Round::new(0),
             current_validator_set: &f.validator_set,
@@ -859,7 +1063,6 @@ mod tests {
         let ctx = ProcessingContext {
             store: &f.store,
             metrics: &f.metrics,
-            signing_provider: &f.provider,
             current_height: Height::new(5),
             current_round: Round::new(0),
             current_validator_set: &f.validator_set,
@@ -883,7 +1086,6 @@ mod tests {
         let ctx = ProcessingContext {
             store: &f.store,
             metrics: &f.metrics,
-            signing_provider: &f.provider,
             current_height: Height::new(5),
             current_round: Round::new(0),
             current_validator_set: &f.validator_set,
@@ -925,7 +1127,6 @@ mod tests {
         let ctx = ProcessingContext {
             store: &f.store,
             metrics: &f.metrics,
-            signing_provider: &f.provider,
             current_height: Height::new(5),
             current_round: Round::new(0),
             current_validator_set: &f.validator_set,
@@ -957,15 +1158,20 @@ mod tests {
     // key open. The current-height path also drives block validation through a
     // mocked Engine API.
 
-    /// A small, deterministic execution payload that SSZ round-trips through
-    /// `assemble_block_from_parts`.
-    /// Builds a payload that carries `height` as its block number, so a block
-    /// built from it is bound to that height.
-    fn dummy_payload(height: Height) -> ExecutionPayloadV3 {
+    /// Builds a small deterministic payload for `height` that SSZ round-trips
+    /// through `assemble_block_from_parts`.
+    fn dummy_payload(height: Height) -> ArcPayload {
         let mut u = Unstructured::new(&[0u8; 1024]);
         let mut payload = ExecutionPayloadV3::arbitrary(&mut u).unwrap();
         payload.payload_inner.payload_inner.block_number = height.as_u64();
-        payload
+        ArcPayload::Legacy(payload)
+    }
+
+    fn legacy_payload_mut(payload: &mut ArcPayload) -> &mut ExecutionPayloadV3 {
+        let ArcPayload::Legacy(inner) = payload else {
+            panic!("test payload must be Legacy");
+        };
+        inner
     }
 
     /// Build a [`ConsensusBlock`] proposed by the fixtures' single validator, so
@@ -983,7 +1189,7 @@ mod tests {
     }
 
     fn make_ctx<'a, 'b>(
-        f: &Fixtures,
+        f: &'a Fixtures,
         engine: &'a Engine,
         selector: &'a dyn ProposerSelector,
         streams_map: &'b mut PartStreamsMap,
@@ -993,12 +1199,12 @@ mod tests {
     ) -> HandlerContext<'a, 'b> {
         HandlerContext {
             engine,
+            admission: f.admission.as_ref(),
             store: f.store.clone(),
             metrics: f.metrics.clone(),
-            signing_provider: f.provider.clone(),
             streams_map,
             current_height,
-            current_round: Round::new(0),
+            current_round: f.current_round,
             current_validator_set: f.validator_set.clone(),
             proposer_selector: selector,
             max_pending_proposals,
@@ -1058,7 +1264,7 @@ mod tests {
                 max_pending,
                 previous_block,
             );
-            last = on_received_proposal_part(ctx, from, msg.clone()).await?;
+            last = on_received_proposal_part(ctx, from, None, msg.clone()).await?;
         }
         Ok(last)
     }
@@ -1080,25 +1286,26 @@ mod tests {
         // The payload reports block number 2. Its self-reported hash is canonical,
         // so the row can still be keyed under it.
         let mut block = block_from(&f, height, round);
-        block
-            .execution_payload
+        legacy_payload_mut(&mut block.execution_payload)
             .payload_inner
             .payload_inner
             .block_number = 2;
-        block
+        let canonical = block
             .execution_payload
+            .canonical_block_hash()
+            .expect("recompute canonical hash");
+        legacy_payload_mut(&mut block.execution_payload)
             .payload_inner
             .payload_inner
-            .block_hash =
-            arc_consensus_types::block::canonical_block_hash(&block.execution_payload)
-                .expect("recompute canonical hash");
+            .block_hash = canonical;
 
         let stream_id = new_stream_id(height, round, 0);
         let (messages, _sig) = prepare_stream(stream_id.clone(), &f.provider, &block)
             .await
-            .unwrap();
+            .unwrap()
+            .expect("the test signer does not refuse");
 
-        let mut streams_map = PartStreamsMap::new(height, 1);
+        let mut streams_map = PartStreamsMap::new(height, 1, 10);
         let result = feed_stream(
             &f,
             &engine,
@@ -1143,30 +1350,26 @@ mod tests {
         };
 
         let mut block = block_from(&f, height, round);
-        block
+        let inner = legacy_payload_mut(&mut block.execution_payload);
+        inner.payload_inner.payload_inner.block_number = height.as_u64();
+        inner.payload_inner.payload_inner.parent_hash =
+            arc_consensus_types::B256::repeat_byte(0xCD);
+        let canonical = block
             .execution_payload
+            .canonical_block_hash()
+            .expect("recompute canonical hash");
+        legacy_payload_mut(&mut block.execution_payload)
             .payload_inner
             .payload_inner
-            .block_number = height.as_u64();
-        block
-            .execution_payload
-            .payload_inner
-            .payload_inner
-            .parent_hash = arc_consensus_types::B256::repeat_byte(0xCD);
-        block
-            .execution_payload
-            .payload_inner
-            .payload_inner
-            .block_hash =
-            arc_consensus_types::block::canonical_block_hash(&block.execution_payload)
-                .expect("recompute canonical hash");
+            .block_hash = canonical;
 
         let stream_id = new_stream_id(height, round, 0);
         let (messages, _sig) = prepare_stream(stream_id.clone(), &f.provider, &block)
             .await
-            .unwrap();
+            .unwrap()
+            .expect("the test signer does not refuse");
 
-        let mut streams_map = PartStreamsMap::new(height, 1);
+        let mut streams_map = PartStreamsMap::new(height, 1, 10);
         let result = feed_stream_with_previous_block(
             &f,
             &engine,
@@ -1214,9 +1417,10 @@ mod tests {
         let stream_id = new_stream_id(height, round, 0);
         let (messages, _sig) = prepare_stream(stream_id.clone(), &f.provider, &block)
             .await
-            .unwrap();
+            .unwrap()
+            .expect("the test signer does not refuse");
 
-        let mut streams_map = PartStreamsMap::new(height, 1);
+        let mut streams_map = PartStreamsMap::new(height, 1, 10);
         let result = feed_stream(
             &f,
             &engine,
@@ -1244,7 +1448,309 @@ mod tests {
         // does not reopen a slot.
         let straggler = messages[1].clone();
         let ctx = make_ctx(&f, &engine, &selector, &mut streams_map, height, 10, None);
-        assert!(on_received_proposal_part(ctx, from, straggler)
+        assert!(on_received_proposal_part(ctx, from, None, straggler)
+            .await
+            .unwrap()
+            .is_none());
+    }
+
+    /// [`block_from`] with the given self-reported hash, so tests can tell values apart.
+    fn block_with_hash(f: &Fixtures, height: Height, round: Round, byte: u8) -> ConsensusBlock {
+        let mut block = block_from(f, height, round);
+        legacy_payload_mut(&mut block.execution_payload)
+            .payload_inner
+            .payload_inner
+            .block_hash = BlockHash::repeat_byte(byte);
+        block
+    }
+
+    fn engine_accepting(times: usize) -> Engine {
+        let mut engine_mock = MockEngineAPI::new();
+        engine_mock
+            .expect_new_payload()
+            .times(times)
+            .returning(|_, _, _, _| {
+                Ok(PayloadStatus {
+                    status: PayloadStatusEnum::Valid,
+                    latest_valid_hash: None,
+                })
+            });
+        Engine::new(Box::new(engine_mock), Box::new(MockEthereumAPI::new()))
+    }
+
+    /// Feeds a freshly signed stream for a value with hash `byte` at the current
+    /// height and round, after two other values were stored as undecided there.
+    async fn feed_third_value(
+        f: &Fixtures,
+        engine: &Engine,
+        streams_map: &mut PartStreamsMap,
+        from: PeerId,
+        byte: u8,
+    ) -> (ReceivedPart, StreamId) {
+        let (height, round) = (Height::new(5), Round::new(0));
+        for held in [0x01, 0x02] {
+            f.store
+                .store_undecided_block(block_with_hash(f, height, round, held))
+                .await
+                .unwrap();
+        }
+
+        let block = block_with_hash(f, height, round, byte);
+        let stream_id = new_stream_id(height, round, 0);
+        let (messages, _sig) = prepare_stream(stream_id.clone(), &f.provider, &block)
+            .await
+            .unwrap()
+            .expect("the test signer does not refuse");
+        let result = feed_stream(
+            f,
+            engine,
+            &RoundRobin,
+            streams_map,
+            height,
+            10,
+            from,
+            &messages,
+        )
+        .await
+        .unwrap();
+        (result, stream_id)
+    }
+
+    /// With two values held for the round, a third distinct one is past the cap:
+    /// it costs no engine call and no undecided write, and its key is closed.
+    #[tokio::test]
+    async fn on_received_proposal_part_skips_a_value_consensus_would_not_keep() {
+        let mut f = fixtures().await;
+        let (height, round) = (Height::new(5), Round::new(0));
+        f.admission = Box::new(CapCheck::at(height, 2));
+        let engine = engine_accepting(0);
+        let from = PeerId::random();
+        let mut streams_map = PartStreamsMap::new(height, 1, 10);
+
+        let (result, stream_id) = feed_third_value(&f, &engine, &mut streams_map, from, 0x03).await;
+
+        assert!(result.is_none());
+        assert!(streams_map.is_closed(from, &stream_id));
+        assert!(f
+            .store
+            .get_undecided_block(height, round, BlockHash::repeat_byte(0x03))
+            .await
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            f.metrics.get_value_admission_refused_count(
+                ValueAdmissionRefusalSource::ReceivedProposalPart
+            ),
+            1
+        );
+    }
+
+    /// A value consensus keeps past the cap, through a polka or a matching entry at
+    /// another round, is validated and stored as before.
+    #[tokio::test]
+    async fn on_received_proposal_part_validates_a_value_consensus_keeps_beyond_the_cap() {
+        let mut f = fixtures().await;
+        let (height, round) = (Height::new(5), Round::new(0));
+        let mut check = CapCheck::at(height, 2);
+        check
+            .beyond_cap
+            .insert(ValueId::new(BlockHash::repeat_byte(0x03)));
+        f.admission = Box::new(check);
+        let engine = engine_accepting(1);
+        let mut streams_map = PartStreamsMap::new(height, 1, 10);
+
+        let (result, _) =
+            feed_third_value(&f, &engine, &mut streams_map, PeerId::random(), 0x03).await;
+
+        assert!(result.as_assembled().is_some());
+        assert!(f
+            .store
+            .get_undecided_block(height, round, BlockHash::repeat_byte(0x03))
+            .await
+            .unwrap()
+            .is_some());
+        assert_eq!(
+            f.metrics.get_value_admission_refused_count(
+                ValueAdmissionRefusalSource::ReceivedProposalPart
+            ),
+            0
+        );
+    }
+
+    /// Against consensus's own snapshot, two held values fill the round, so a
+    /// third distinct one costs no engine call and no undecided write.
+    #[tokio::test]
+    async fn on_received_proposal_part_skips_a_third_value_at_the_real_cap() {
+        let mut f = fixtures().await;
+        let (height, round) = (Height::new(5), Round::new(0));
+        f.admission = Box::new(real_snapshot(height, &f.validator_set, &[]));
+        let engine = engine_accepting(0);
+        let mut streams_map = PartStreamsMap::new(height, 1, 10);
+
+        let (result, _) =
+            feed_third_value(&f, &engine, &mut streams_map, PeerId::random(), 0x03).await;
+
+        assert!(result.is_none());
+        assert!(f
+            .store
+            .get_undecided_block(height, round, BlockHash::repeat_byte(0x03))
+            .await
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            f.metrics.get_value_admission_refused_count(
+                ValueAdmissionRefusalSource::ReceivedProposalPart
+            ),
+            1
+        );
+    }
+
+    /// A value with a polka in consensus's own snapshot is kept past a full
+    /// round, so it is validated and stored. The polka names the value id the
+    /// block hands to consensus.
+    #[tokio::test]
+    async fn on_received_proposal_part_validates_a_value_with_a_real_polka_beyond_the_cap() {
+        let mut f = fixtures().await;
+        let (height, round) = (Height::new(5), Round::new(0));
+        let value_id = block_with_hash(&f, height, round, 0x03)
+            .to_proposed_value_with_validity(Validity::Valid)
+            .value
+            .id();
+        f.admission = Box::new(real_snapshot(
+            height,
+            &f.validator_set,
+            &[(round, value_id)],
+        ));
+        let engine = engine_accepting(1);
+        let mut streams_map = PartStreamsMap::new(height, 1, 10);
+
+        let (result, _) =
+            feed_third_value(&f, &engine, &mut streams_map, PeerId::random(), 0x03).await;
+
+        assert!(result.as_assembled().is_some());
+        assert!(f
+            .store
+            .get_undecided_block(height, round, BlockHash::repeat_byte(0x03))
+            .await
+            .unwrap()
+            .is_some());
+    }
+
+    /// Against consensus's own snapshot, a value held at round 0 is kept past a
+    /// full round 1, so it is validated and stored there, while a fresh value
+    /// streamed at round 1 costs no engine call.
+    #[tokio::test]
+    async fn on_received_proposal_part_validates_a_value_held_at_another_round() {
+        let mut f = fixtures().await;
+        let (height, round) = (Height::new(5), Round::new(1));
+        f.current_round = round;
+        f.admission = Box::new(real_snapshot(height, &f.validator_set, &[]));
+        f.store
+            .store_undecided_block(block_with_hash(&f, height, Round::new(0), 0x03))
+            .await
+            .unwrap();
+        for held in [0x01, 0x02] {
+            f.store
+                .store_undecided_block(block_with_hash(&f, height, round, held))
+                .await
+                .unwrap();
+        }
+        let engine = engine_accepting(1);
+        let from = PeerId::random();
+        let mut streams_map = PartStreamsMap::new(height, 1, 10);
+
+        let mut results = Vec::new();
+        for (nonce, byte) in [(0, 0x03), (1, 0x04)] {
+            let block = block_with_hash(&f, height, round, byte);
+            let (messages, _sig) =
+                prepare_stream(new_stream_id(height, round, nonce), &f.provider, &block)
+                    .await
+                    .unwrap()
+                    .expect("the test signer does not refuse");
+            let result = feed_stream(
+                &f,
+                &engine,
+                &RoundRobin,
+                &mut streams_map,
+                height,
+                10,
+                from,
+                &messages,
+            )
+            .await
+            .unwrap();
+            results.push(result);
+        }
+
+        assert!(results[0].as_assembled().is_some());
+        assert!(f
+            .store
+            .get_undecided_block(height, round, BlockHash::repeat_byte(0x03))
+            .await
+            .unwrap()
+            .is_some());
+        assert!(results[1].is_none());
+        assert_eq!(
+            f.metrics.get_value_admission_refused_count(
+                ValueAdmissionRefusalSource::ReceivedProposalPart
+            ),
+            1
+        );
+    }
+
+    /// Until consensus runs, its snapshot covers no height and every value is
+    /// validated and stored, whatever is already held.
+    #[tokio::test]
+    async fn on_received_proposal_part_validates_every_value_before_consensus_runs() {
+        let f = fixtures().await;
+        assert_eq!(f.admission.check().height(), None);
+        let engine = engine_accepting(1);
+        let mut streams_map = PartStreamsMap::new(Height::new(5), 1, 10);
+
+        let (result, _) =
+            feed_third_value(&f, &engine, &mut streams_map, PeerId::random(), 0x03).await;
+
+        assert!(result.as_assembled().is_some());
+    }
+
+    /// Arc's round is nil from a new height until `StartedRound`, which consensus
+    /// sends after publishing the height's snapshot, so until then the parts wait
+    /// in the pending table, unvalidated, even against the previous height's one.
+    #[tokio::test]
+    async fn on_received_proposal_part_keeps_parts_pending_until_the_round_starts() {
+        let mut f = fixtures().await;
+        let (height, round) = (Height::new(5), Round::new(0));
+        f.current_round = Round::Nil;
+        f.admission = Box::new(CapCheck::at(Height::new(4), 0));
+        let engine = engine_accepting(0);
+        let from = PeerId::random();
+
+        let block = block_with_hash(&f, height, round, 0x03);
+        let stream_id = new_stream_id(height, round, 0);
+        let (messages, _sig) = prepare_stream(stream_id.clone(), &f.provider, &block)
+            .await
+            .unwrap()
+            .expect("the test signer does not refuse");
+        let mut streams_map = PartStreamsMap::new(height, 1, 10);
+        let result = feed_stream(
+            &f,
+            &engine,
+            &RoundRobin,
+            &mut streams_map,
+            height,
+            10,
+            from,
+            &messages,
+        )
+        .await
+        .unwrap();
+
+        assert!(result.is_none());
+        assert!(streams_map.is_closed(from, &stream_id));
+        assert_eq!(f.store.get_pending_proposal_parts_count().await.unwrap(), 1);
+        assert!(f
+            .store
+            .get_undecided_block(height, round, BlockHash::repeat_byte(0x03))
             .await
             .unwrap()
             .is_none());
@@ -1281,9 +1787,10 @@ mod tests {
         let stream_id = new_stream_id(height, round, 0);
         let (messages, _sig) = prepare_stream(stream_id.clone(), &f.provider, &block)
             .await
-            .unwrap();
+            .unwrap()
+            .expect("the test signer does not refuse");
 
-        let mut streams_map = PartStreamsMap::new(height, 1);
+        let mut streams_map = PartStreamsMap::new(height, 1, 10);
         let result = feed_stream(
             &f,
             &engine,
@@ -1334,9 +1841,10 @@ mod tests {
         let stream_id = new_stream_id(future_height, Round::new(0), 0);
         let (messages, _sig) = prepare_stream(stream_id.clone(), &f.provider, &block)
             .await
-            .unwrap();
+            .unwrap()
+            .expect("the test signer does not refuse");
 
-        let mut streams_map = PartStreamsMap::new(current_height, 1);
+        let mut streams_map = PartStreamsMap::new(current_height, 1, 10);
         let result = feed_stream(
             &f,
             &engine,
@@ -1363,7 +1871,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn on_received_proposal_part_too_far_future_is_deferred_and_key_left_open() {
+    async fn on_received_proposal_part_too_far_future_is_outside_window_and_key_left_open() {
         let f = fixtures().await;
         let selector = RoundRobin;
         let from = PeerId::random();
@@ -1379,9 +1887,10 @@ mod tests {
         let stream_id = new_stream_id(too_far_height, Round::new(0), 0);
         let (messages, _sig) = prepare_stream(stream_id.clone(), &f.provider, &block)
             .await
-            .unwrap();
+            .unwrap()
+            .expect("the test signer does not refuse");
 
-        let mut streams_map = PartStreamsMap::new(current_height, 1);
+        let mut streams_map = PartStreamsMap::new(current_height, 1, 2);
         let result = feed_stream(
             &f,
             &engine,
@@ -1396,14 +1905,25 @@ mod tests {
         .unwrap();
 
         assert!(result.is_none());
+        assert_eq!(
+            streams_map.active_stream_count(),
+            0,
+            "a beyond-window stream must not occupy a relay slot"
+        );
         assert!(
             !streams_map.is_closed(from, &stream_id),
-            "a transiently-deferred (Deferred) stream key must stay open"
+            "a beyond-window stream key must stay open for a later in-window copy"
         );
         assert_eq!(
             f.store.get_pending_proposal_parts_count().await.unwrap(),
             0,
             "a too-far proposal must not be stored"
+        );
+        assert!(
+            f.metrics.get_proposal_part_stream_limit_count(
+                crate::streaming::StreamLimitReason::BeyondWindow
+            ) >= 1,
+            "beyond-window drops must be counted"
         );
     }
 
@@ -1426,7 +1946,7 @@ mod tests {
         let messages =
             signed_stream_without_data(stream_id.clone(), height, round, &f.signing_key).await;
 
-        let mut streams_map = PartStreamsMap::new(height, 1);
+        let mut streams_map = PartStreamsMap::new(height, 1, 10);
         let result = feed_stream(
             &f,
             &engine,
@@ -1458,7 +1978,7 @@ mod tests {
         // reopen a slot.
         let straggler = messages[1].clone();
         let ctx = make_ctx(&f, &engine, &selector, &mut streams_map, height, 10, None);
-        assert!(on_received_proposal_part(ctx, from, straggler)
+        assert!(on_received_proposal_part(ctx, from, None, straggler)
             .await
             .unwrap()
             .is_none());
@@ -1484,9 +2004,10 @@ mod tests {
         let stream_id = new_stream_id(height, round, 0);
         let (messages, _sig) = prepare_stream(stream_id.clone(), &f.provider, &block)
             .await
-            .unwrap();
+            .unwrap()
+            .expect("the test signer does not refuse");
 
-        let mut streams_map = PartStreamsMap::new(height, 1);
+        let mut streams_map = PartStreamsMap::new(height, 1, 10);
         let result = feed_stream(
             &f,
             &engine,
@@ -1536,18 +2057,17 @@ mod tests {
             .unwrap()
             .as_secs();
         let mut block = block_from(&f, height, round);
-        block
-            .execution_payload
-            .payload_inner
-            .payload_inner
-            .timestamp = now + 3600;
+        let mut inner = block.execution_payload.payload_inner().clone();
+        inner.payload_inner.payload_inner.timestamp = now + 3600;
+        block.execution_payload = ArcPayload::Legacy(inner);
 
         let stream_id = new_stream_id(height, round, 0);
         let (messages, _sig) = prepare_stream(stream_id.clone(), &f.provider, &block)
             .await
-            .unwrap();
+            .unwrap()
+            .expect("the test signer does not refuse");
 
-        let mut streams_map = PartStreamsMap::new(height, 1);
+        let mut streams_map = PartStreamsMap::new(height, 1, 10);
         let result = feed_stream(
             &f,
             &engine,

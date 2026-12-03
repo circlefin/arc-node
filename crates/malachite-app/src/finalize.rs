@@ -15,15 +15,74 @@
 // limitations under the License.
 
 use ssz::Encode;
-use tracing::{debug, info};
+use tracing::{debug, error, info};
 
-use alloy_rpc_types_engine::ExecutionPayloadV3;
+use arc_consensus_types::payload::ArcPayload;
 use arc_consensus_types::{BlockHash, Height};
-use arc_eth_engine::engine::Engine;
+use arc_eth_engine::engine::{Engine, ForkchoiceNotApplied};
 use arc_eth_engine::json_structures::ExecutionBlock;
 
 use crate::metrics::AppMetrics;
 use crate::stats::Stats;
+use crate::utils::HaltAndWait;
+
+/// Why finalizing an already-decided block failed, and therefore how the node
+/// must end the height.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FinalizationFailure {
+    /// The execution layer rejected the block. The verdict is a function of the
+    /// block and the chain, so every retry and every restart re-derives it.
+    Rejected,
+    /// The execution layer is behind and has no verdict yet. A restart lets the
+    /// boot handshake replay the missing heights.
+    NotReady,
+    /// The call itself did not complete: transport error, timeout, or an
+    /// unexpected response.
+    Unavailable,
+}
+
+impl FinalizationFailure {
+    pub fn classify(error: &eyre::Report) -> Self {
+        let verdict = error
+            .chain()
+            .find_map(|cause| cause.downcast_ref::<ForkchoiceNotApplied>());
+
+        match verdict {
+            Some(rejection) if rejection.verdict.is_invalid() => Self::Rejected,
+            Some(_) => Self::NotReady,
+            None => Self::Unavailable,
+        }
+    }
+
+    /// Whether waiting or restarting cannot change the outcome, so the node
+    /// must stop for an operator instead of exiting into a crash loop.
+    pub fn is_terminal(self) -> bool {
+        matches!(self, Self::Rejected)
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Rejected => "rejected",
+            Self::NotReady => "not_ready",
+            Self::Unavailable => "unavailable",
+        }
+    }
+}
+
+/// Parks the node on a decided block the execution layer rejected.
+pub fn halt_on_rejected_block(
+    metrics: &AppMetrics,
+    height: Height,
+    reason: impl std::fmt::Display,
+) -> eyre::Report {
+    metrics.set_finalization_rejected();
+    error!(%height, "🛑 Execution layer rejected an already-decided block; halting: {reason}");
+
+    HaltAndWait::new(format!(
+        "execution layer rejected the decided block at height {height}: {reason}"
+    ))
+    .into()
+}
 
 /// Abstracts the finalization of decided blocks by the execution engine.
 ///
@@ -34,7 +93,7 @@ pub trait BlockFinalizer {
     async fn finalize_decided_block(
         &self,
         height: Height,
-        execution_payload: &ExecutionPayloadV3,
+        execution_payload: &ArcPayload,
     ) -> Result<(ExecutionBlock, BlockHash), eyre::Report>;
 }
 
@@ -45,7 +104,7 @@ where
     async fn finalize_decided_block(
         &self,
         height: Height,
-        execution_payload: &ExecutionPayloadV3,
+        execution_payload: &ArcPayload,
     ) -> Result<(ExecutionBlock, BlockHash), eyre::Report> {
         (**self)
             .finalize_decided_block(height, execution_payload)
@@ -73,7 +132,7 @@ impl BlockFinalizer for EngineBlockFinalizer<'_> {
     async fn finalize_decided_block(
         &self,
         height: Height,
-        execution_payload: &ExecutionPayloadV3,
+        execution_payload: &ArcPayload,
     ) -> Result<(ExecutionBlock, BlockHash), eyre::Report> {
         finalize_decided_block(
             self.engine,
@@ -92,19 +151,16 @@ async fn finalize_decided_block(
     stats: &Stats,
     metrics: &AppMetrics,
     height: Height,
-    execution_payload: &ExecutionPayloadV3,
+    execution_payload: &ArcPayload,
 ) -> Result<(ExecutionBlock, BlockHash), eyre::Report> {
-    let payload_inner = &execution_payload.payload_inner.payload_inner;
-
-    // Decode bytes into execution payload (a block)
-    let new_block_hash = payload_inner.block_hash;
-    let new_block_number = payload_inner.block_number;
-    let new_block_timestamp = execution_payload.timestamp();
+    let new_block_hash = execution_payload.block_hash();
+    let new_block_number = execution_payload.execution_block_number();
+    let new_block_timestamp = execution_payload.execution_timestamp();
 
     // Log stats
-    let tx_count = payload_inner.transactions.len() as u64;
-    let block_size = execution_payload.ssz_bytes_len() as u64;
-    let gas_used = payload_inner.gas_used;
+    let tx_count = execution_payload.transactions().len() as u64;
+    let block_size = execution_payload.payload_inner().ssz_bytes_len() as u64;
+    let gas_used = execution_payload.gas_used();
 
     stats.add_txs_count(tx_count);
     stats.add_chain_bytes(block_size);
@@ -134,7 +190,7 @@ async fn finalize_decided_block(
     let new_latest_block = ExecutionBlock {
         block_hash: new_block_hash,
         block_number: new_block_number,
-        parent_hash: payload_inner.parent_hash,
+        parent_hash: execution_payload.parent_hash(),
         timestamp: new_block_timestamp,
     };
 
@@ -147,7 +203,8 @@ mod tests {
 
     use alloy_primitives::{Address as AlloyAddress, Bloom, Bytes as AlloyBytes, U256};
     use alloy_rpc_types_engine::{
-        ExecutionPayloadV1, ExecutionPayloadV2, ForkchoiceUpdated, PayloadStatus, PayloadStatusEnum,
+        ExecutionPayloadV1, ExecutionPayloadV2, ExecutionPayloadV3, ForkchoiceUpdated,
+        PayloadStatus, PayloadStatusEnum,
     };
 
     use arc_consensus_types::B256;
@@ -156,8 +213,8 @@ mod tests {
     use crate::metrics::app::AppMetrics;
     use crate::stats::Stats;
 
-    fn make_payload(parent_hash: B256, block_hash: B256) -> ExecutionPayloadV3 {
-        ExecutionPayloadV3 {
+    fn make_payload(parent_hash: B256, block_hash: B256) -> ArcPayload {
+        ArcPayload::Legacy(ExecutionPayloadV3 {
             payload_inner: ExecutionPayloadV2 {
                 payload_inner: ExecutionPayloadV1 {
                     parent_hash,
@@ -179,7 +236,30 @@ mod tests {
             },
             blob_gas_used: 0,
             excess_blob_gas: 0,
-        }
+        })
+    }
+
+    #[tokio::test]
+    async fn finalize_decided_block_propagates_engine_error() {
+        let parent_hash = B256::with_last_byte(0x11);
+        let block_hash = B256::with_last_byte(0x22);
+
+        let mut mock_engine = MockEngineAPI::new();
+        mock_engine
+            .expect_forkchoice_updated()
+            .times(1)
+            .returning(|_, _, _| Err(eyre::eyre!("engine unavailable")));
+
+        let engine = Engine::new(Box::new(mock_engine), Box::new(MockEthereumAPI::new()));
+        let stats = Stats::default();
+        let metrics = AppMetrics::default();
+        let payload = make_payload(parent_hash, block_hash);
+
+        let result =
+            finalize_decided_block(&engine, &stats, &metrics, Height::new(1), &payload).await;
+
+        let err = result.unwrap_err();
+        assert!(err.to_string().contains("engine unavailable"), "got: {err}");
     }
 
     /// finalize_decided_block must set parent_hash from the payload,

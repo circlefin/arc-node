@@ -53,6 +53,11 @@ message ValidatorEvidence {
   arc.consensus.v1.Address address = 1;
   repeated DoubleVote double_votes = 2;
   repeated DoubleProposal double_proposals = 3;
+  // Ed25519 public key of the signer, resolved from the validator set when the
+  // equivocation was detected. Absent on records written before store V2, whose
+  // signatures cannot be verified: the address is keccak256(pubkey)[..20] and is
+  // not invertible.
+  optional bytes public_key = 4;
 }
 
 // Misbehavior evidence collected during a height

@@ -28,7 +28,7 @@ Each node N in test T gets:
 | Consensus P2P | `26000 + T × 100 + N × 10` |
 | Consensus RPC | `31000 + T × 100 + N × 10` |
 | Reth ports | default + `T × 100 + N × 10` offset |
-| Execution IPC | `<temp_dir>/reth.ipc`, `<temp_dir>/auth.ipc` |
+| Execution IPC | `<temp_dir>/reth.ipc`, `<temp_dir>/consensus.ipc` (consensus `--eth-socket`), `<temp_dir>/auth.ipc` |
 
 ## Running
 

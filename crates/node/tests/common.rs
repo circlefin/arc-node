@@ -27,7 +27,6 @@ use alloy_sol_types::sol;
 use arc_node_execution::{ArcEvmConfig, ArcEvmFactory};
 use reth_chainspec::EthChainSpec;
 use reth_e2e_test_utils::wallet::Wallet;
-use reth_ethereum::evm::EthEvmConfig;
 use reth_evm::{ConfigureEvm, EvmEnv, EvmFactory, InspectorFor};
 use revm::{
     context::{BlockEnv, CfgEnv},
@@ -101,10 +100,7 @@ pub fn setup_evm_env_with_chainspec(
         .with_spec_and_mainnet_gas_params(SpecId::PRAGUE);
 
     cfg_env.disable_base_fee = true;
-    let evm_config = ArcEvmConfig::new(EthEvmConfig::new_with_evm_factory(
-        chain_spec.clone(),
-        ArcEvmFactory::new(chain_spec.clone()),
-    ));
+    let evm_config = ArcEvmConfig::new(chain_spec.clone(), ArcEvmFactory::new(chain_spec.clone()));
 
     let block_env = BlockEnv::default();
     let evm_env = EvmEnv { cfg_env, block_env };

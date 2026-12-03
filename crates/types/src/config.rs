@@ -28,6 +28,9 @@ pub use malachitebft_app::config::{
 #[cfg(feature = "byzantine")]
 pub use malachitebft_engine_byzantine::{ByzantineConfig, Trigger as ByzantineTrigger};
 
+pub use crate::telemetry_config::{redact_endpoint_for_log, TelemetryConfig};
+
+use crate::signing::PublicKey;
 use crate::Height;
 
 /// Base port for consensus (p2p) communication. Actual port is base port + node index.
@@ -73,6 +76,9 @@ pub struct Config {
     /// Signing config
     pub signing: SigningConfig,
 
+    /// Call-home telemetry config (ADR-0008)
+    pub telemetry: TelemetryConfig,
+
     /// Byzantine behavior configuration (testnet only).
     /// When present and active, the node exhibits configurable Byzantine faults.
     #[cfg(feature = "byzantine")]
@@ -85,9 +91,43 @@ impl Config {
         if self.value_sync.enabled && self.value_sync.batch_size == 0 {
             bail!("when value_sync is enabled, batch_size must be greater than 0");
         }
-        if self.execution.persistence_backpressure_threshold == 0 {
-            bail!("execution.persistence_backpressure_threshold must be greater than 0");
+        if self.execution.pipeline_sync {
+            if !self.value_sync.enabled {
+                bail!(
+                    "execution.pipeline_sync requires value_sync.enabled \
+                     so the sync actor can probe peer tips. \
+                     Enable value sync or disable pipeline_sync"
+                );
+            }
+            if !self.prune.enabled() {
+                bail!(
+                    "execution.pipeline_sync requires CL certificate pruning \
+                     (prune.certificates_distance > 0 or prune.certificates_before > 0). \
+                     Archive nodes cannot skip certificate history; \
+                     disable pipeline_sync or enable pruning"
+                );
+            }
+            if self.execution.pipeline_sync_min_gap == 0 {
+                bail!(
+                    "execution.pipeline_sync_min_gap must be greater than 0 \
+                     when pipeline_sync is enabled"
+                );
+            }
+            if self.execution.pipeline_sync_peer_probe_timeout.is_zero() {
+                bail!(
+                    "execution.pipeline_sync_peer_probe_timeout must be greater than 0 \
+                     when pipeline_sync is enabled"
+                );
+            }
+            if self.execution.pipeline_sync_max_passes == 0 {
+                bail!(
+                    "execution.pipeline_sync_max_passes must be greater than 0 \
+                     when pipeline_sync is enabled"
+                );
+            }
         }
+        self.telemetry.validate()?;
+
         #[cfg(feature = "byzantine")]
         if let Some(ref byz) = self.byzantine {
             byz.validate()?;
@@ -126,16 +166,20 @@ impl NodeConfig for Config {
 /// Default: No pruning, run as archive node.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct PruningConfig {
-    /// Keep certificates for the last N heights. Certificates for heights older than
-    /// `current_height - certificates_distance` will be pruned.
+    /// Keep certificates from `current_height - certificates_distance` through
+    /// `current_height`, inclusive. When the chain is long enough that window is
+    /// `certificates_distance + 1` heights, because the cutoff height is kept.
     ///
-    /// Mirrors reth's `--prune.*.distance` semantics: "keep last N blocks".
+    /// Certificates at heights strictly below
+    /// `current_height - certificates_distance` are pruned.
     /// Mutually exclusive with `certificates_before`.
     /// Setting this to 0 disables distance-based pruning.
     #[serde(default)]
     pub certificates_distance: u64,
 
-    /// Prune all certificates at heights strictly below this value.
+    /// Prune certificates at heights strictly below this value, but only once the
+    /// committed height passes it — inert (prunes nothing) until reached, so it never
+    /// drops the node's own tip when set above the current height.
     ///
     /// Mutually exclusive with `certificates_distance`.
     /// Setting this to 0 disables height-based pruning.
@@ -149,11 +193,21 @@ impl PruningConfig {
         self.certificates_distance > 0 || self.certificates_before > Height::ZERO
     }
 
-    /// Calculates the effective minimum certificates height to keep based on
-    /// the current height.
+    /// Calculates the effective minimum certificates height to keep based on the
+    /// current height.
+    ///
+    /// The absolute `certificates_before` floor is inert until the committed height
+    /// passes it: below that, nothing is pruned, so a node never drops certificates
+    /// at or above heights it has not reached (its own tip included). The distance
+    /// path gets the same safety from `saturating_sub`.
     pub fn effective_certificates_min_height(&self, current_height: Height) -> Height {
         if self.certificates_before > Height::ZERO {
-            self.certificates_before
+            // Inert until reached: retain the floor only once the chain commits past it.
+            if current_height > self.certificates_before {
+                self.certificates_before
+            } else {
+                Height::ZERO
+            }
         } else if self.certificates_distance > 0 {
             current_height.saturating_sub(self.certificates_distance)
         } else {
@@ -196,34 +250,103 @@ impl Default for RpcConfig {
 /// Execution-layer tuning parameters.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ExecutionConfig {
-    /// Whether persistence backpressure is enabled.
-    #[serde(default)]
-    pub persistence_backpressure: bool,
-
-    /// Maximum canonical-minus-persisted gap the EL may have before
-    /// persistence backpressure is applied during startup replay.
+    /// Enable EL pipeline-sync for fast catch-up to the chain tip during
+    /// startup. When enabled, at consensus startup the CL polls the consensus
+    /// sync actor for the tips advertised by its libp2p peers (via their
+    /// `Status` broadcasts), corroborates across peers, and — if the local EL
+    /// is far enough behind — drives the EL into Reth's staged pipeline sync
+    /// with a single Engine API `forkchoice_updated`. The EL downloads blocks
+    /// over devp2p from its `--trusted-peers` and executes them in staged
+    /// batches, avoiding the in-memory accumulation of per-block live-sync
+    /// replay.
     ///
-    /// Backpressure begins once the gap reaches this threshold.
-    /// Only takes effect when `persistence_backpressure` is true.
-    #[serde(default = "ExecutionConfig::default_persistence_backpressure_threshold")]
-    pub persistence_backpressure_threshold: u64,
+    /// Requires value-sync to be enabled (so the sync actor is running), the
+    /// EL to have devp2p peers to backfill (via `--trusted-peers`), and CL
+    /// certificate pruning (`--full`, `--minimal`, or `--prune.certificates.*`).
+    /// Rejected at start on archive nodes (the skipped certificate range is
+    /// never backfilled).
+    ///
+    /// A drive waits until the EL Finish stage / `latest` reaches the target;
+    /// there is no wall-clock abort. If the drive never starts — no peer tip,
+    /// gap below the minimum, or a rejected forkchoice status — consensus
+    /// starts at the current EL height. A drive that fails after the EL
+    /// accepted the forkchoice, or after the forkchoice call never returned a
+    /// status, is fatal, because the EL may still be executing toward that
+    /// target. Default: off.
+    #[serde(default)]
+    pub pipeline_sync: bool,
+
+    /// Minimum local-EL-to-network-tip gap (in blocks) below which pipeline
+    /// sync is skipped and consensus starts at the current EL height. Only used
+    /// when `pipeline_sync` is enabled.
+    #[serde(default = "ExecutionConfig::default_pipeline_sync_min_gap")]
+    pub pipeline_sync_min_gap: u64,
+
+    /// Upper bound, per pass, on the loop polling the consensus sync actor for a
+    /// tip advertised by a libp2p peer. If the window elapses without one, that
+    /// pass drives nothing and consensus starts at the current EL height (or at
+    /// the tip an earlier pass drove to). Only used when `pipeline_sync` is
+    /// enabled.
+    ///
+    /// Bounds only peer probing; once a drive is kicked off the CL polls the EL
+    /// until Finish / `latest` reaches the target.
+    #[serde(
+        with = "humantime_serde",
+        default = "ExecutionConfig::default_pipeline_sync_peer_probe_timeout"
+    )]
+    pub pipeline_sync_peer_probe_timeout: Duration,
+
+    /// Maximum number of back-to-back pipeline-sync passes before starting
+    /// consensus at the driven tip. Each pass re-probes the (now higher) tip
+    /// and drives the EL again, shrinking the gap that accrued during the
+    /// previous pass. 1 = single pass (original behavior). Only used when
+    /// `pipeline_sync` is enabled.
+    #[serde(default = "ExecutionConfig::default_pipeline_sync_max_passes")]
+    pub pipeline_sync_max_passes: u64,
 }
 
 impl ExecutionConfig {
-    const fn default_persistence_backpressure_threshold() -> u64 {
-        16
+    pub const DEFAULT_PIPELINE_SYNC_MIN_GAP: u64 = 256;
+
+    pub const DEFAULT_PIPELINE_SYNC_PEER_PROBE_TIMEOUT: Duration = Duration::from_secs(30);
+
+    pub const DEFAULT_PIPELINE_SYNC_MAX_PASSES: u64 = 2;
+
+    /// Humantime-formatted form of [`Self::DEFAULT_PIPELINE_SYNC_PEER_PROBE_TIMEOUT`].
+    ///
+    /// Kept as a separate `&'static str` so it can be referenced directly from
+    /// clap's `default_value` attribute (which requires an `OsStr`-convertible
+    /// expression, not a `Duration`). The
+    /// `pipeline_sync_default_timeout_string_matches_const` test in
+    /// `crates/malachite-cli` asserts the two stay in sync.
+    pub const DEFAULT_PIPELINE_SYNC_PEER_PROBE_TIMEOUT_STR: &'static str = "30s";
+
+    const fn default_pipeline_sync_min_gap() -> u64 {
+        Self::DEFAULT_PIPELINE_SYNC_MIN_GAP
+    }
+
+    const fn default_pipeline_sync_peer_probe_timeout() -> Duration {
+        Self::DEFAULT_PIPELINE_SYNC_PEER_PROBE_TIMEOUT
+    }
+
+    const fn default_pipeline_sync_max_passes() -> u64 {
+        Self::DEFAULT_PIPELINE_SYNC_MAX_PASSES
     }
 }
 
 impl Default for ExecutionConfig {
     fn default() -> Self {
         Self {
-            persistence_backpressure: false,
-            persistence_backpressure_threshold: Self::default_persistence_backpressure_threshold(),
+            pipeline_sync: false,
+            pipeline_sync_min_gap: Self::default_pipeline_sync_min_gap(),
+            pipeline_sync_peer_probe_timeout: Self::default_pipeline_sync_peer_probe_timeout(),
+            pipeline_sync_max_passes: Self::default_pipeline_sync_max_passes(),
         }
     }
 }
 
+// Built once at startup, so the size of the `Remote` variant has no cost.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum SigningConfig {
@@ -232,10 +355,117 @@ pub enum SigningConfig {
     Remote(RemoteSigningConfig),
 }
 
+/// Which `arc.signer` service version the node signs against.
+///
+/// Migration control for ADR-0007. `V2` opts into equivocation watermarking and
+/// requires a signer that serves `arc.signer.v2`; the node refuses to validate if
+/// it does not.
+///
+/// The two must never be active for the same validator key at the same time: a v1
+/// request carries no metadata and so bypasses the watermark entirely.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SignerProtocolVersion {
+    #[default]
+    V1,
+    V2,
+}
+
+impl SignerProtocolVersion {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::V1 => "v1",
+            Self::V2 => "v2",
+        }
+    }
+}
+
+impl std::fmt::Display for SignerProtocolVersion {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for SignerProtocolVersion {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "v1" => Ok(Self::V1),
+            "v2" => Ok(Self::V2),
+            other => Err(format!("expected \"v1\" or \"v2\", got \"{other}\"")),
+        }
+    }
+}
+
+/// The stable name a node declares to a v2 signer as its node identity (ADR-0007).
+///
+/// The signer records it as the owner of the highest signed height and refuses a
+/// different name at or below that height (`OtherReplicaSigned`), so it must be
+/// unique per node and stable across restarts. The rules mirror the signer's own:
+/// 1 to 255 bytes of printable ASCII, space excluded.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct ReplicaName(String);
+
+impl ReplicaName {
+    /// Longest name the signer accepts, in bytes.
+    pub const MAX_LEN: usize = 255;
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl TryFrom<String> for ReplicaName {
+    type Error = String;
+
+    fn try_from(name: String) -> Result<Self, Self::Error> {
+        if name.is_empty() || name.len() > Self::MAX_LEN {
+            return Err(format!(
+                "replica name must be 1 to {} bytes, got {}",
+                Self::MAX_LEN,
+                name.len()
+            ));
+        }
+
+        if let Some(c) = name.chars().find(|c| !matches!(c, '!'..='~')) {
+            return Err(format!(
+                "replica name must be printable ASCII without spaces, got {c:?}"
+            ));
+        }
+
+        Ok(Self(name))
+    }
+}
+
+impl std::str::FromStr for ReplicaName {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::try_from(s.to_string())
+    }
+}
+
+impl From<ReplicaName> for String {
+    fn from(name: ReplicaName) -> Self {
+        name.0
+    }
+}
+
+impl std::fmt::Display for ReplicaName {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
 /// Configuration for the consensus remote signing client
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RemoteSigningConfig {
     pub endpoint: String,
+    /// Reviewed Ed25519 public key that the remote signer must return, when pinned.
+    #[serde(default)]
+    pub expected_public_key: Option<PublicKey>,
     #[serde(with = "humantime_serde", default = "default_remote_signing_timeout")]
     pub timeout: Duration,
     #[serde(default)]
@@ -244,21 +474,63 @@ pub struct RemoteSigningConfig {
     pub enable_tls: bool,
     #[serde(default)]
     pub tls_cert_path: Option<String>,
+    #[serde(default)]
+    pub allow_insecure_http: bool,
+    #[serde(default)]
+    pub protocol_version: SignerProtocolVersion,
+    /// Required by [`SignerProtocolVersion::V2`]; unused by v1.
+    #[serde(default)]
+    pub replica_name: Option<ReplicaName>,
 }
 
+/// Default timeout for remote signing requests.
+///
+/// Bounded to fit within a consensus round (propose timeout defaults to 3s): a
+/// single signing attempt must not block the consensus loop for tens of seconds
+/// when the signer is hung or partitioned. The proposer abstains and rotates to
+/// the next round rather than stalling.
+pub const DEFAULT_REMOTE_SIGNING_TIMEOUT: Duration = Duration::from_secs(2);
+
 fn default_remote_signing_timeout() -> Duration {
-    Duration::from_secs(30)
+    DEFAULT_REMOTE_SIGNING_TIMEOUT
 }
 
 impl Default for RemoteSigningConfig {
     fn default() -> Self {
         Self {
-            endpoint: "http://0.0.0.0:10340".to_string(),
+            endpoint: "http://127.0.0.1:10340".to_string(),
+            expected_public_key: None,
             timeout: default_remote_signing_timeout(),
             retry: RetryConfig::default(),
             enable_tls: false,
             tls_cert_path: None,
+            allow_insecure_http: false,
+            protocol_version: SignerProtocolVersion::default(),
+            replica_name: None,
         }
+    }
+}
+
+/// Endpoint tonic should dial: `http://` becomes `https://` when TLS is on.
+///
+/// Scheme comparison is case-insensitive (RFC 3986). Tonic picks TLS from the
+/// scheme, so an `http://` URL stays plaintext even after a CA is loaded.
+pub fn tls_transport_endpoint(endpoint: &str, enable_tls: bool) -> String {
+    const HTTP_SCHEME: &str = "http://";
+    if enable_tls
+        && endpoint.len() >= HTTP_SCHEME.len()
+        && endpoint[..HTTP_SCHEME.len()].eq_ignore_ascii_case(HTTP_SCHEME)
+    {
+        format!("https://{}", &endpoint[HTTP_SCHEME.len()..])
+    } else {
+        endpoint.to_string()
+    }
+}
+
+impl RemoteSigningConfig {
+    /// Endpoint tonic actually dials when this config is used as-is.
+    pub fn transport_endpoint(&self) -> String {
+        tls_transport_endpoint(&self.endpoint, self.enable_tls)
     }
 }
 
@@ -288,6 +560,179 @@ impl Default for RetryConfig {
 mod tests {
     use super::*;
 
+    mod replica_name {
+        use super::*;
+
+        #[test]
+        fn accepts_the_signer_alphabet_at_both_length_limits() {
+            for name in ["a", "validator-0.backup_A", "!~", &"x".repeat(255)] {
+                let parsed: ReplicaName = name.parse().expect(name);
+                assert_eq!(parsed.as_str(), name);
+            }
+        }
+
+        #[test]
+        fn rejects_what_the_signer_rejects() {
+            // Space is below '!' and excluded by the signer's `^[!-~]+$`; a name the
+            // signer refuses would fail every Sign with INVALID_ARGUMENT at runtime.
+            for name in [
+                "",
+                &"x".repeat(256),
+                "validator 0",
+                "tab\there",
+                "del\u{7f}",
+                "café",
+            ] {
+                assert!(name.parse::<ReplicaName>().is_err(), "{name:?}");
+            }
+        }
+
+        #[test]
+        fn serde_applies_the_same_rules() {
+            let name: ReplicaName = serde_json::from_str("\"node-a\"").expect("valid");
+            assert_eq!(
+                serde_json::to_string(&name).expect("serializes"),
+                "\"node-a\""
+            );
+
+            assert!(serde_json::from_str::<ReplicaName>("\"node a\"").is_err());
+        }
+    }
+
+    mod tls_transport_endpoint {
+        use super::*;
+
+        #[test]
+        fn upgrades_http_when_tls_enabled() {
+            assert_eq!(
+                tls_transport_endpoint("http://signer:10340", true),
+                "https://signer:10340"
+            );
+            assert_eq!(
+                tls_transport_endpoint("HTTP://signer:10340", true),
+                "https://signer:10340"
+            );
+            assert_eq!(
+                tls_transport_endpoint("Http://signer:10340", true),
+                "https://signer:10340"
+            );
+            assert_eq!(
+                tls_transport_endpoint("https://signer:10340", true),
+                "https://signer:10340"
+            );
+            assert_eq!(
+                tls_transport_endpoint("HTTPS://signer:10340", true),
+                "HTTPS://signer:10340"
+            );
+            assert_eq!(
+                tls_transport_endpoint("http://signer:10340", false),
+                "http://signer:10340"
+            );
+        }
+    }
+
+    mod signer_protocol_version {
+        use crate::config::{RemoteSigningConfig, SignerProtocolVersion};
+
+        #[test]
+        fn defaults_to_v1() {
+            // An existing config must keep its current behavior: opting into the
+            // watermark is explicit.
+            assert_eq!(
+                RemoteSigningConfig::default().protocol_version,
+                SignerProtocolVersion::V1
+            );
+        }
+
+        #[test]
+        fn deserializes_from_its_lowercase_name() {
+            let parsed: RemoteSigningConfig = serde_json::from_str(
+                r#"{"endpoint": "http://signer:10340", "protocol_version": "v2"}"#,
+            )
+            .expect("valid config");
+
+            assert_eq!(parsed.protocol_version, SignerProtocolVersion::V2);
+        }
+
+        /// The respawn path formats the flag with `Display` and the child parses it
+        /// with `FromStr`; if those disagree the flag silently resets to v1 on
+        /// restart, which is the failure the reconstruction list exists to prevent.
+        #[test]
+        fn display_and_from_str_round_trip() {
+            for version in [SignerProtocolVersion::V1, SignerProtocolVersion::V2] {
+                let rendered = version.to_string();
+
+                assert_eq!(
+                    rendered.parse::<SignerProtocolVersion>().expect("parses"),
+                    version,
+                    "{rendered} must survive a respawn"
+                );
+            }
+        }
+
+        #[test]
+        fn from_str_agrees_with_serde() {
+            // A config file and the CLI flag must mean the same thing.
+            for version in [SignerProtocolVersion::V1, SignerProtocolVersion::V2] {
+                let via_serde: SignerProtocolVersion =
+                    serde_json::from_str(&format!("\"{version}\"")).expect("valid");
+
+                assert_eq!(via_serde, version);
+            }
+        }
+
+        #[test]
+        fn from_str_rejects_anything_else() {
+            for bad in ["v3", "V1", "", "1"] {
+                assert!(
+                    bad.parse::<SignerProtocolVersion>().is_err(),
+                    "{bad} must not parse"
+                );
+            }
+        }
+
+        #[test]
+        fn omitted_field_parses_as_v1() {
+            let parsed: RemoteSigningConfig =
+                serde_json::from_str(r#"{"endpoint": "http://signer:10340"}"#)
+                    .expect("valid config");
+
+            assert_eq!(parsed.protocol_version, SignerProtocolVersion::V1);
+        }
+
+        #[test]
+        fn expected_public_key_is_optional() {
+            let parsed: RemoteSigningConfig =
+                serde_json::from_str(r#"{"endpoint": "http://signer:10340"}"#)
+                    .expect("legacy remote signing config remains valid");
+
+            assert_eq!(parsed.expected_public_key, None);
+        }
+    }
+
+    mod remote_signing_config {
+        use super::RemoteSigningConfig;
+
+        #[test]
+        fn insecure_http_override_defaults_to_false() {
+            let parsed: RemoteSigningConfig =
+                serde_json::from_str(r#"{"endpoint": "http://signer:10340"}"#)
+                    .expect("valid config");
+
+            assert!(!parsed.allow_insecure_http);
+        }
+
+        #[test]
+        fn insecure_http_override_deserializes() {
+            let parsed: RemoteSigningConfig = serde_json::from_str(
+                r#"{"endpoint": "http://signer:10340", "allow_insecure_http": true}"#,
+            )
+            .expect("valid config");
+
+            assert!(parsed.allow_insecure_http);
+        }
+    }
+
     mod pruning {
         use super::Config;
         use crate::config::PruningConfig;
@@ -312,17 +757,18 @@ mod tests {
                 config.effective_certificates_min_height(Height::new(80)),
                 Height::new(50)
             );
+            // current == floor is still inert (>, not >=); at/below the floor prunes nothing.
             assert_eq!(
                 config.effective_certificates_min_height(Height::new(50)),
-                Height::new(50)
+                Height::new(0)
             );
             assert_eq!(
                 config.effective_certificates_min_height(Height::new(10)),
-                Height::new(50)
+                Height::new(0)
             );
             assert_eq!(
                 config.effective_certificates_min_height(Height::new(0)),
-                Height::new(50)
+                Height::new(0)
             );
         }
 
@@ -345,17 +791,18 @@ mod tests {
                 config_no_interval.effective_certificates_min_height(Height::new(80)),
                 Height::new(50)
             );
+            // current == floor is still inert (>, not >=); at/below the floor prunes nothing.
             assert_eq!(
                 config_no_interval.effective_certificates_min_height(Height::new(50)),
-                Height::new(50)
+                Height::new(0)
             );
             assert_eq!(
                 config_no_interval.effective_certificates_min_height(Height::new(10)),
-                Height::new(50)
+                Height::new(0)
             );
             assert_eq!(
                 config_no_interval.effective_certificates_min_height(Height::new(0)),
-                Height::new(50)
+                Height::new(0)
             );
         }
 
@@ -393,6 +840,43 @@ mod tests {
         }
 
         #[test]
+        fn effective_certificates_min_height_before_unreached_is_inert() {
+            // A floor above the current height must prune nothing: the node has no
+            // historical certs below a height it has not reached, so retaining `before`
+            // would drop its own tip.
+            let config = PruningConfig {
+                certificates_distance: 0,
+                certificates_before: Height::new(939),
+            };
+
+            for current in [0u64, 1, 100, 140, 938, 939] {
+                assert_eq!(
+                    config.effective_certificates_min_height(Height::new(current)),
+                    Height::new(0),
+                    "floor 939 must be inert at height {current} (<= floor)"
+                );
+            }
+        }
+
+        #[test]
+        fn effective_certificates_min_height_before_reached_prunes_below() {
+            // Once the committed height passes the floor, retain the floor and prune
+            // everything below it.
+            let config = PruningConfig {
+                certificates_distance: 0,
+                certificates_before: Height::new(939),
+            };
+
+            for current in [940u64, 1_000, 10_000] {
+                assert_eq!(
+                    config.effective_certificates_min_height(Height::new(current)),
+                    Height::new(939),
+                    "floor 939 must be active at height {current} (> floor)"
+                );
+            }
+        }
+
+        #[test]
         fn config_validates_batch_size() {
             let mut config = Config::default();
             assert!(config.validate().is_ok());
@@ -411,12 +895,91 @@ mod tests {
         }
 
         #[test]
-        fn config_rejects_zero_persistence_backpressure_threshold() {
-            let mut config = Config::default();
-            assert!(config.validate().is_ok());
+        fn config_default_has_pipeline_sync_off() {
+            let config = Config::default();
+            assert!(!config.execution.pipeline_sync);
+            assert_eq!(
+                config.execution.pipeline_sync_min_gap,
+                crate::config::ExecutionConfig::DEFAULT_PIPELINE_SYNC_MIN_GAP,
+            );
+            assert_eq!(
+                config.execution.pipeline_sync_peer_probe_timeout,
+                crate::config::ExecutionConfig::DEFAULT_PIPELINE_SYNC_PEER_PROBE_TIMEOUT,
+            );
+            assert_eq!(
+                config.execution.pipeline_sync_max_passes,
+                crate::config::ExecutionConfig::DEFAULT_PIPELINE_SYNC_MAX_PASSES,
+            );
+        }
 
-            config.execution.persistence_backpressure_threshold = 0;
+        #[test]
+        fn config_rejects_pipeline_sync_on_archive() {
+            let mut config = Config::default();
+            config.execution.pipeline_sync = true;
+            let err = config.validate().unwrap_err().to_string();
+            assert!(err.contains("pipeline_sync requires CL certificate pruning"));
+
+            config.execution.pipeline_sync = false;
+            assert!(config.validate().is_ok());
+        }
+
+        #[test]
+        fn config_accepts_pipeline_sync_with_certificates_distance() {
+            let mut config = Config::default();
+            config.execution.pipeline_sync = true;
+            config.prune.certificates_distance = 1000;
+            assert!(config.validate().is_ok());
+        }
+
+        #[test]
+        fn config_rejects_pipeline_sync_without_value_sync() {
+            let mut config = Config::default();
+            config.execution.pipeline_sync = true;
+            config.prune.certificates_distance = 1000;
+            config.value_sync.enabled = false;
+            let err = config.validate().unwrap_err().to_string();
+            assert!(err.contains("pipeline_sync requires value_sync.enabled"));
+
+            config.value_sync.enabled = true;
+            assert!(config.validate().is_ok());
+        }
+
+        #[test]
+        fn config_rejects_zero_pipeline_sync_max_passes_when_enabled() {
+            let mut config = Config::default();
+            config.execution.pipeline_sync = true;
+            config.prune.certificates_distance = 1000;
+            config.execution.pipeline_sync_max_passes = 0;
             assert!(config.validate().is_err());
+
+            // Disabling the feature removes the constraint.
+            config.execution.pipeline_sync = false;
+            assert!(config.validate().is_ok());
+        }
+
+        #[test]
+        fn config_rejects_zero_pipeline_sync_min_gap_when_enabled() {
+            let mut config = Config::default();
+            config.execution.pipeline_sync = true;
+            config.prune.certificates_distance = 1000;
+            config.execution.pipeline_sync_min_gap = 0;
+            assert!(config.validate().is_err());
+
+            // Disabling the feature removes the constraint.
+            config.execution.pipeline_sync = false;
+            assert!(config.validate().is_ok());
+        }
+
+        #[test]
+        fn config_rejects_zero_pipeline_sync_peer_probe_timeout_when_enabled() {
+            let mut config = Config::default();
+            config.execution.pipeline_sync = true;
+            config.prune.certificates_distance = 1000;
+            config.execution.pipeline_sync_peer_probe_timeout = std::time::Duration::ZERO;
+            assert!(config.validate().is_err());
+
+            config.execution.pipeline_sync = false;
+            assert!(config.validate().is_ok());
         }
 
         #[cfg(feature = "byzantine")]

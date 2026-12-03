@@ -23,7 +23,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use arc_checks::{
-    check_mempool, compute_health_deltas, fetch_all_metrics, parse_all_health_metrics,
+    check_mempool, compute_health_deltas, fetch_all_text, parse_all_health_metrics,
     parse_perf_metrics_delta, NodeHealthDelta, NodePerfData,
 };
 use chrono::{DateTime, Utc};
@@ -81,7 +81,7 @@ fn format_guzzler_fn_weights(w: &spammer::GuzzlerFnWeights) -> String {
 /// These cover exactly the signals used for inline detection plus consensus latency.
 // Prometheus metric names to download at experiment end.
 //
-// All CL metrics use prometheus-client 0.23, which exposes:
+// All CL metrics use prometheus-client, which exposes:
 //   - Histograms as <name>_sum, <name>_count (no queryable base name)
 //   - Counters as <name>_total
 // Querying the bare histogram base name (e.g. "arc_malachite_app_block_time")
@@ -99,10 +99,11 @@ pub(crate) const DOWNLOAD_METRICS: &[&str] = &[
     "malachitebft_core_consensus_consensus_round_sum",
     "malachitebft_core_consensus_consensus_time_sum",
     // Counters
-    "arc_malachite_app_height_restart_count_total",
     "arc_malachite_app_sync_fell_behind_count_total",
     // EL process CPU — counter (seconds), compute rate() for utilisation %
     "reth_process_cpu_seconds_total",
+    // CL gauge — 1 once a node halted on a rejected block
+    "arc_malachite_app_finalization_rejected",
     // EL txpool — gauges; pending = executable now, queued = waiting on a nonce gap
     "reth_transaction_pool_pending_pool_transactions",
     "reth_transaction_pool_queued_pool_transactions",
@@ -1257,6 +1258,11 @@ async fn run_rampup_phase(ctx: &SaturationCtx<'_>, first_rate: u64) -> Result<Ph
         guzzler_fn_weights: ctx.guzzler_fn_weights,
         erc20_fn_weights: ctx.erc20_fn_weights,
         csv_dir: None,
+        mnemonic: spammer::TEST_MNEMONIC.to_string(),
+        derivation_path: spammer::DEFAULT_DERIVATION_PATH.to_string(),
+        chain_id: None,
+        max_fee_per_gas: spammer::MAX_FEE_PER_GAS,
+        max_priority_fee_per_gas: spammer::MAX_PRIORITY_FEE_PER_GAS,
     };
     warmup_config.validate()?;
 
@@ -1346,9 +1352,14 @@ async fn run_one_phase(
         guzzler_fn_weights: ctx.guzzler_fn_weights,
         erc20_fn_weights: ctx.erc20_fn_weights,
         csv_dir: Some(phase_csv_dir.clone()),
+        mnemonic: spammer::TEST_MNEMONIC.to_string(),
+        derivation_path: spammer::DEFAULT_DERIVATION_PATH.to_string(),
+        chain_id: None,
+        max_fee_per_gas: spammer::MAX_FEE_PER_GAS,
+        max_priority_fee_per_gas: spammer::MAX_PRIORITY_FEE_PER_GAS,
     };
     spammer_config.validate()?;
-    let raw_before = fetch_all_metrics(&ctx.metrics_urls).await;
+    let raw_before = fetch_all_text(&ctx.metrics_urls).await;
     let load_started_at = Utc::now();
 
     let phase_outcome = if ctx.is_remote {
@@ -1473,7 +1484,7 @@ async fn run_one_phase(
         max_blob_size_bytes,
         avg_blob_size_bytes,
     ) = join!(
-        fetch_all_metrics(&ctx.metrics_urls),
+        fetch_all_text(&ctx.metrics_urls),
         query_el_cpu_pct(&ctx.prometheus_url, phase_duration_secs, eval_time_secs),
         query_cl_cpu_pct(&ctx.prometheus_url, phase_duration_secs, eval_time_secs),
         query_el_memory_mb(&ctx.prometheus_url, eval_time_secs),
@@ -1803,6 +1814,11 @@ fn build_phase_spammer_args(
         tx_type_mix: Some(tx_type_mix),
         guzzler_fn_weights,
         erc20_fn_weights: Some(erc20_fn_weights),
+        mnemonic: config.mnemonic.clone(),
+        derivation_path: config.derivation_path.clone(),
+        chain_id: config.chain_id,
+        max_fee_per_gas: config.max_fee_per_gas,
+        max_priority_fee_per_gas: config.max_priority_fee_per_gas,
     }
 }
 
@@ -1824,7 +1840,7 @@ async fn run_phase_remote(
         cli_args.push(spammer_nodes.join(","));
     }
     let cmd_parts = crate::load::build_remote_spammer_cmd(&testnet.manifest, &cli_args, true)?;
-    let cmd = cmd_parts.join(" ");
+    let cmd = crate::load::shell_join(&cmd_parts);
 
     let remote_csv_dir = spammer_args
         .csv_dir

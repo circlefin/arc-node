@@ -20,10 +20,7 @@ use alloy_sol_types::{sol, SolCall};
 use color_eyre::eyre::Result;
 
 use crate::config::Erc20Function;
-use crate::generator::{
-    TxGenerator, GAS_ESTIMATE_MARGIN_DEN, GAS_ESTIMATE_MARGIN_NUM, MAX_FEE_PER_GAS,
-    MAX_PRIORITY_FEE_PER_GAS, TESTNET_CHAIN_ID,
-};
+use crate::generator::{TxGenerator, TxPricing, GAS_ESTIMATE_MARGIN_DEN, GAS_ESTIMATE_MARGIN_NUM};
 use crate::ws::WsClient;
 
 /// TestToken ERC-20 contract address (deterministic deployment in genesis).
@@ -54,6 +51,7 @@ pub(crate) fn encode_transfer_from(from: Address, to: Address, amount: U256) -> 
 }
 
 /// Prepare an ERC-20 tx with the given function: encode calldata, estimate gas, and build the tx.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn prepare_erc20_tx(
     ws_clients: &mut [WsClient],
     signer_addr: Address,
@@ -61,6 +59,8 @@ pub(crate) async fn prepare_erc20_tx(
     nonce: u64,
     function: Erc20Function,
     cached_gas: Option<u64>,
+    chain_id: u64,
+    pricing: TxPricing,
 ) -> Result<TxEip1559> {
     let amount = U256::from(1_000_000_000_000_000_000u64); // 1 token (1e18)
     let calldata = match function {
@@ -83,10 +83,10 @@ pub(crate) async fn prepare_erc20_tx(
             .unwrap_or(ERC20_GAS_FALLBACK)
     };
     Ok(TxEip1559 {
-        chain_id: TESTNET_CHAIN_ID,
+        chain_id,
         nonce,
-        max_priority_fee_per_gas: MAX_PRIORITY_FEE_PER_GAS,
-        max_fee_per_gas: MAX_FEE_PER_GAS,
+        max_priority_fee_per_gas: pricing.max_priority_fee_per_gas,
+        max_fee_per_gas: pricing.max_fee_per_gas,
         gas_limit,
         to: Some(TEST_TOKEN_ADDRESS).into(),
         value: U256::ZERO,

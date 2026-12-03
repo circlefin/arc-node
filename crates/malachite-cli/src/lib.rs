@@ -18,6 +18,7 @@ pub mod args;
 pub mod cmd;
 pub mod error;
 pub mod file;
+pub mod http;
 pub mod logging;
 pub mod metrics;
 pub mod new;

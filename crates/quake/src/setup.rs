@@ -16,11 +16,16 @@
 
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
-use std::{fs, path::Path};
+use std::{collections::HashMap, fs, path::Path};
 
 use alloy_primitives::{address, Address};
+use arc_consensus_types::config::SignerProtocolVersion;
+use arc_consensus_types::signing::PrivateKey;
+use arc_node_consensus::node::P2pIdentity;
 use arc_node_consensus_cli::args::Args;
-use arc_node_consensus_cli::cmd::start::{StartCmd, RUNTIME_SINGLE_THREADED};
+use arc_node_consensus_cli::cmd::start::{
+    parse_remote_signer_public_key, StartCmd, RUNTIME_SINGLE_THREADED,
+};
 use arc_node_consensus_cli::file::save_priv_validator_key;
 use arc_node_consensus_cli::new::generate_private_keys;
 use clap::Parser;
@@ -35,7 +40,7 @@ use url::Url;
 
 use crate::cli_version::apply_version_compat;
 use crate::infra::InfraType;
-use crate::manifest::{self, Subnets};
+use crate::manifest::{self, ConsensusParamsOverride, Subnets};
 use crate::node::{CidrBlock, NodeMetadata, NodeName, SubnetName, RETH_HTTP_BASE_PORT};
 use crate::nodekey::{self, NodekeyData};
 use crate::nodes::NodesMetadata;
@@ -100,6 +105,7 @@ pub(crate) struct GenesisParams<'a> {
     pub el_init_hardfork: Option<&'a str>,
     pub extra_account_balance_usdc: Option<u64>,
     pub block_gas_limit: Option<u64>,
+    pub consensus_params: Option<&'a ConsensusParamsOverride>,
 }
 
 /// Generate genesis file
@@ -115,6 +121,7 @@ pub(crate) fn generate_genesis_file(params: GenesisParams<'_>) -> Result<()> {
         el_init_hardfork,
         extra_account_balance_usdc,
         block_gas_limit,
+        consensus_params,
     } = params;
 
     if !force && genesis_file.exists() {
@@ -141,6 +148,13 @@ pub(crate) fn generate_genesis_file(params: GenesisParams<'_>) -> Result<()> {
     if let Some(el_init_hardfork) = el_init_hardfork {
         metadata.push_str(&format!("-hardfork_{el_init_hardfork}"));
     };
+    if let Some(cp) = consensus_params {
+        let cp_json = serde_json::to_string(cp)
+            .map_err(|e| eyre!("Failed to serialize consensus_params: {e}"))?;
+        let mut h = DefaultHasher::new();
+        cp_json.hash(&mut h);
+        metadata.push_str(&format!("-cp_{:x}", h.finish()));
+    }
 
     // Include validator names in the cache file name because
     // controllers-config.json is keyed by validator name, but the underlying
@@ -208,6 +222,11 @@ pub(crate) fn generate_genesis_file(params: GenesisParams<'_>) -> Result<()> {
         if let Some(gl) = block_gas_limit {
             cmd.push_str(&format!(" --block-gas-limit {gl}"));
         }
+        if let Some(cp) = consensus_params {
+            let cp_json = serde_json::to_string(cp)
+                .map_err(|e| eyre!("Failed to serialize consensus_params: {e}"))?;
+            cmd.push_str(&format!(" --consensus-params '{cp_json}'"));
+        }
         shell::exec("bash", vec!["-c", cmd.as_str()], repo_root_dir, None, false)?;
         debug!(
             "✅ Generated genesis file for {num_validators} validators and {num_extra_accounts} extra prefunded accounts..."
@@ -269,8 +288,6 @@ pub(crate) struct ComposeTemplateDataLocal {
     pub quake_dir: String,
     /// Resolved Docker images for the consensus and execution layers, and their upgrade versions
     pub images: testnet::DockerImages,
-    /// Whether to enable RPC or use the default IPC connection between Reth and Malachite
-    pub rpc: bool,
     /// Reth (EL) images to build locally
     pub reth_builds: Vec<ImageBuild>,
     /// Malachite (CL) images to build locally
@@ -290,6 +307,9 @@ pub(crate) struct ComposeTemplateDataLocal {
     pub cl_cpu_limit: Option<f64>,
     /// Memory limit for the CL container in GiB; when None, no limit is applied.
     pub cl_memory_limit_gb: Option<f64>,
+    /// Whether any node uses a remote signer, which gates the shared containers
+    /// needed for remote signers.
+    pub remote_signer_present: bool,
 }
 
 #[derive(Serialize)]
@@ -325,8 +345,6 @@ pub(crate) struct ComposeTemplateDataRemote {
     /// per-node `latency_setup.sh` is bind-mounted into both EL and CL containers
     /// at the path the entrypoint expects (`/usr/local/bin/latency_setup.sh`).
     pub latency_emulation: bool,
-    /// Whether to enable RPC or use the default IPC connection between Reth and Malachite
-    pub rpc: bool,
     /// Remote home directory
     pub remote_home_dir: String,
     /// Resolved Docker images for the consensus and execution layers, and their upgrade versions
@@ -339,6 +357,8 @@ pub(crate) struct ComposeTemplateDataRemote {
     pub el_cli_flags: Vec<String>,
     /// Comma-separated list of trusted peer enodes for this node
     pub trusted_peers: Option<String>,
+    /// Whether the CL talks to the EL over the dedicated consensus IPC socket
+    pub consensus_ipc: bool,
     /// CPU limit for the EL container (Docker `cpus`); when None, no limit is applied.
     pub el_cpu_limit: Option<f64>,
     /// Memory limit for the EL container in GiB; when None, the legacy default applies.
@@ -389,23 +409,6 @@ where
     Ok(())
 }
 
-/// Generate JWT secret for Engine API RPC and write to file
-pub(crate) fn generate_jwt_secret(testnet_dir: &Path, force: bool) -> Result<()> {
-    let jwt_secret_path = testnet_dir.join("assets").join("jwtsecret");
-    let jwt_secret_path_str = jwt_secret_path.to_string_lossy().to_string();
-
-    if !force && jwt_secret_path.exists() {
-        debug!("⏭️ Skipping generating JWT secret file");
-        return Ok(());
-    }
-
-    let secret = shell::exec_with_output("bash", vec!["-c", "openssl rand -hex 32"], testnet_dir)?;
-    fs::write(jwt_secret_path, secret.trim())?;
-
-    debug!("✅ Generated JWT secret file at {}", jwt_secret_path_str);
-    Ok(())
-}
-
 /// Create EL data dirs and set directory permissions so containers (running as non-root user arc)
 /// can write to mounted volumes. Required on Linux where bind-mount permissions are strict.
 pub(crate) fn set_local_testnet_directory_permissions(
@@ -444,35 +447,62 @@ pub(crate) fn set_local_testnet_directory_permissions(
     Ok(())
 }
 
+/// Order node names with validators first, so the first N_validators deterministic keys
+/// align with the validator public keys the genesis derives from the same seed.
+fn ordered_node_names(nodes_metadata: &NodesMetadata) -> Vec<String> {
+    let all_names = nodes_metadata.node_names();
+    let (validator_names, non_validator_names): (Vec<&String>, Vec<&String>) = all_names
+        .iter()
+        .partition(|name| manifest::is_validator(name));
+    validator_names
+        .into_iter()
+        .chain(non_validator_names)
+        .cloned()
+        .collect()
+}
+
+/// Derive a node's CL libp2p peer id from its Ed25519 private key, using the same
+/// derivation the consensus node performs at startup.
+fn cl_peer_id(private_key: &PrivateKey) -> String {
+    P2pIdentity::new(private_key)
+        .keypair
+        .public()
+        .to_peer_id()
+        .to_string()
+}
+
+/// Build a persistent peer multiaddr string, attaching the peer's `/p2p/<peer_id>`.
+fn persistent_peer_addr(
+    transport: &TransportProtocol,
+    ip: &str,
+    peer_ids_by_ip: &HashMap<String, String>,
+) -> Result<String> {
+    let peer_id = peer_ids_by_ip
+        .get(ip)
+        .ok_or_else(|| eyre!("no CL libp2p peer id known for persistent peer {ip}"))?;
+    Ok(format!(
+        "{}/p2p/{peer_id}",
+        transport.multiaddr(ip, APP_CONSENSUS_DEFAULT_PORT)
+    ))
+}
+
+/// Write each node's Malachite private key to `priv_validator_key.json` and return a map
+/// from every node's consensus IPs to its CL libp2p peer id, derived from the same key the
+/// node loads as its libp2p identity.
 pub(crate) fn generate_app_private_keys(
     testnet_dir: &Path,
     nodes_metadata: &NodesMetadata,
     force: bool,
-) -> Result<()> {
+) -> Result<HashMap<String, String>> {
     debug!("Generating Malachite app private keys...");
 
-    let num_nodes = nodes_metadata.num_nodes();
-    let private_keys = generate_private_keys(num_nodes, true)?;
+    let ordered_names = ordered_node_names(nodes_metadata);
+    let private_keys = generate_private_keys(ordered_names.len(), true)?;
 
-    // Assign keys to validators first so their indices align with the genesis.
-    // The genesis derives validator public keys from BIP39 indices 2..2+N_validators,
-    // so the first N_validators private keys must go to validators in the same order
-    // that the genesis file expects.
-    let all_names = nodes_metadata.node_names();
-
-    let (validator_names, non_validator_names): (Vec<&String>, Vec<&String>) = all_names
-        .iter()
-        .partition(|name| manifest::is_validator(name));
-
-    let ordered_names: Vec<&String> = validator_names
-        .into_iter()
-        .chain(non_validator_names)
-        .collect();
-
-    for (i, name) in ordered_names.iter().enumerate() {
+    let mut peer_ids_by_ip = HashMap::new();
+    for (name, private_key) in ordered_names.iter().zip(private_keys.iter()) {
         let node_home_dir = testnet_dir.join(name).join("malachite");
 
-        // Create the directory if it doesn't exist
         fs::create_dir_all(&node_home_dir)
             .with_context(|| format!("Failed to create directory: {}", node_home_dir.display()))?;
 
@@ -483,27 +513,27 @@ pub(crate) fn generate_app_private_keys(
 
         let priv_key_file = args.get_default_priv_validator_key_file_path()?;
 
-        // Skip if the private key already exists
         if !force && priv_key_file.exists() {
             debug!("⏭️ Skipping generating private key for node {name}");
-            continue;
+        } else {
+            debug!(
+                "Generating private key for node {name} at {} ...",
+                priv_key_file.display()
+            );
+            save_priv_validator_key(&priv_key_file, private_key)?;
         }
 
-        debug!(
-            "Generating private key for node {name} at {} ...",
-            priv_key_file.display()
-        );
-
-        // Save private key file
-        let private_key = private_keys[i].clone();
-        save_priv_validator_key(&priv_key_file, &private_key)?;
+        let peer_id = cl_peer_id(private_key);
+        for ip in nodes_metadata.get_consensus_ip_addresses(name) {
+            peer_ids_by_ip.insert(ip, peer_id.clone());
+        }
     }
 
     debug!(
         "✅ Generated Consensus Layer private keys at {}",
         testnet_dir.display()
     );
-    Ok(())
+    Ok(peer_ids_by_ip)
 }
 
 /// Generate CLI flags for a node based on its configuration.
@@ -518,11 +548,18 @@ pub(crate) fn generate_consensus_cli_flags(
     node: Option<&manifest::Node>,
     listen_ip: &str,
     peers_ips: &[String],
+    peer_ids_by_ip: &HashMap<String, String>,
     image_tag: Option<&str>,
     follow_endpoint_urls: &[String],
 ) -> Result<Vec<String>> {
     let Some(node) = node else {
-        return generate_default_consensus_cli_flags(name, listen_ip, peers_ips, image_tag);
+        return generate_default_consensus_cli_flags(
+            name,
+            listen_ip,
+            peers_ips,
+            peer_ids_by_ip,
+            image_tag,
+        );
     };
 
     let transport = TransportProtocol::default();
@@ -545,8 +582,12 @@ pub(crate) fn generate_consensus_cli_flags(
     if !peers_ips.is_empty() {
         cmd.p2p_persistent_peers = peers_ips
             .iter()
-            .map(|ip| transport.multiaddr(ip, APP_CONSENSUS_DEFAULT_PORT))
-            .collect();
+            .map(|ip| {
+                persistent_peer_addr(&transport, ip, peer_ids_by_ip)?
+                    .parse()
+                    .with_context(|| format!("invalid persistent peer multiaddr for {ip}"))
+            })
+            .collect::<Result<Vec<_>>>()?;
     }
 
     cmd.p2p_persistent_peers_only = node.cl_persistent_peers_only;
@@ -569,10 +610,27 @@ pub(crate) fn generate_consensus_cli_flags(
         cmd.suggested_fee_recipient = Some(addr.into());
     }
 
-    if node.remote_signer.is_some() {
+    if let Some(key_id) = node.remote_signer {
         cmd.signing_remote = Some(format!(
             "http://{name}-signer-proxy:{REMOTE_SIGNER_PROXY_PORT}"
         ));
+        cmd.signing_allow_insecure_http = true;
+        let public_key = manifest::get_predefined_public_key(key_id);
+        cmd.signing_expected_public_key =
+            Some(parse_remote_signer_public_key(public_key).map_err(|e| {
+                eyre!(
+                    "invalid predefined remote signer public key for key ID {}: {public_key}: {e}",
+                    key_id.get()
+                )
+            })?);
+        // This is needed while V1 is the default.
+        cmd.signing_protocol_version = SignerProtocolVersion::V2;
+        // v2 requires a replica name; the node name is the per-node identity.
+        cmd.signing_replica_name = Some(
+            name.to_string()
+                .try_into()
+                .map_err(|e| eyre!("invalid replica name for {name}: {e}"))?,
+        );
     }
 
     if cmd.prune_certificates_distance == 0 && cmd.prune_certificates_before == 0 {
@@ -606,6 +664,7 @@ fn generate_default_consensus_cli_flags(
     name: &str,
     listen_ip: &str,
     peers_ips: &[String],
+    peer_ids_by_ip: &HashMap<String, String>,
     image_tag: Option<&str>,
 ) -> Result<Vec<String>> {
     let transport = TransportProtocol::default();
@@ -626,8 +685,12 @@ fn generate_default_consensus_cli_flags(
         runtime_flavor: RUNTIME_SINGLE_THREADED.to_string(),
         p2p_persistent_peers: peers_ips
             .iter()
-            .map(|ip| transport.multiaddr(ip, APP_CONSENSUS_DEFAULT_PORT))
-            .collect(),
+            .map(|ip| {
+                persistent_peer_addr(&transport, ip, peer_ids_by_ip)?
+                    .parse()
+                    .with_context(|| format!("invalid persistent peer multiaddr for {ip}"))
+            })
+            .collect::<Result<Vec<_>>>()?,
         ..StartCmd::default()
     };
 
@@ -692,7 +755,8 @@ pub(crate) fn generate_nodes_metadata_file(
     infra_type: InfraType,
     force: bool,
 ) -> Result<()> {
-    if !force && path.exists() {
+    let should_overwrite = force || matches!(infra_type, InfraType::Remote);
+    if !should_overwrite && path.exists() {
         debug!("⏭️ Skipping generating node metadata file");
         return Ok(());
     }
@@ -789,10 +853,8 @@ pub(crate) fn generate_nodekeys(
 /// comma-separated list of enodes of all other nodes it should peer with.
 ///
 /// When `el_trusted_peers_per_node` is `Some`, a node whose entry is
-/// `Some(non-empty Vec)` uses only those named peers (filtered to those that
-/// share an EL subnet). Any node whose entry is `None`, or whose explicit list
-/// is empty, falls back to full-mesh. When `el_trusted_peers_per_node` is
-/// `None`, all nodes use full-mesh.
+/// `Some(list)` uses exactly those named peers that share an EL subnet. An
+/// empty list yields no peers, while a `None` entry falls back to full-mesh.
 ///
 /// Connections are tracked globally: explicit-peer connections are registered
 /// in the same deduplication table used by full-mesh nodes, preventing full-mesh
@@ -811,54 +873,52 @@ pub(crate) fn build_trusted_peers_map(
     let mut trusted_peers: IndexMap<NodeName, Option<String>> = IndexMap::new();
 
     for node in nodekeys.keys() {
-        // If this node has an explicit el_trusted_peers list, use those enodes directly.
+        // If this node has an explicit el_trusted_peers list, use those enodes
+        // directly.
         if let Some(Some(explicit_peers)) = el_trusted_peers_per_node.and_then(|m| m.get(node)) {
-            if !explicit_peers.is_empty() {
-                let mut enodes: Vec<String> = Vec::new();
-                for peer_name in explicit_peers {
-                    let Some(peer_data) = nodekeys.get(peer_name) else {
-                        warn!(
-                            node = %node,
-                            peer = %peer_name,
-                            "el_trusted_peers entry not found in nodekeys; skipping"
-                        );
-                        continue;
-                    };
-                    let Some(subnet) = subnets.shared_subnets(node, peer_name).into_iter().next()
-                    else {
-                        warn!(
-                            node = %node,
-                            peer = %peer_name,
-                            "el_trusted_peers: no shared EL subnet with peer; skipping"
-                        );
-                        continue;
-                    };
-                    let Some(peer_ip) = nodes_metadata.shared_el_subnet_ip(&subnet, peer_name)
-                    else {
-                        continue;
-                    };
-                    enodes.push(peer_data.enode_for_ip(&peer_ip)?);
-                    // Register this connection so full-mesh nodes later in the iteration
-                    // don't emit a duplicate connection in the other direction.
-                    nodes_to_connect
-                        .entry(node.clone())
-                        .or_default()
-                        .insert(peer_name.clone());
-                    nodes_to_connect
-                        .entry(peer_name.clone())
-                        .or_default()
-                        .insert(node.clone());
-                }
-                trusted_peers.insert(
-                    node.clone(),
-                    if enodes.is_empty() {
-                        None
-                    } else {
-                        Some(enodes.join(","))
-                    },
-                );
-                continue;
+            let mut enodes: Vec<String> = Vec::new();
+            for peer_name in explicit_peers {
+                let Some(peer_data) = nodekeys.get(peer_name) else {
+                    warn!(
+                        node = %node,
+                        peer = %peer_name,
+                        "el_trusted_peers entry not found in nodekeys; skipping"
+                    );
+                    continue;
+                };
+                let Some(subnet) = subnets.shared_subnets(node, peer_name).into_iter().next()
+                else {
+                    warn!(
+                        node = %node,
+                        peer = %peer_name,
+                        "el_trusted_peers: no shared EL subnet with peer; skipping"
+                    );
+                    continue;
+                };
+                let Some(peer_ip) = nodes_metadata.shared_el_subnet_ip(&subnet, peer_name) else {
+                    continue;
+                };
+                enodes.push(peer_data.enode_for_ip(&peer_ip)?);
+                // Register this connection so full-mesh nodes later in the iteration
+                // don't emit a duplicate connection in the other direction.
+                nodes_to_connect
+                    .entry(node.clone())
+                    .or_default()
+                    .insert(peer_name.clone());
+                nodes_to_connect
+                    .entry(peer_name.clone())
+                    .or_default()
+                    .insert(node.clone());
             }
+            trusted_peers.insert(
+                node.clone(),
+                if enodes.is_empty() {
+                    None
+                } else {
+                    Some(enodes.join(","))
+                },
+            );
+            continue;
         }
 
         // Full-mesh fallback: peer with all nodes that share an EL subnet,
@@ -913,55 +973,71 @@ pub(crate) fn build_trusted_peers_map(
     Ok(trusted_peers)
 }
 
-/// Rewrites `--rpc.forwarder=http://{peer}_el:port` for remote deployments.
+/// Rewrites Docker hostnames inside `--arc.tx.relays` for remote deployments.
 ///
 /// Local Docker Compose resolves `{name}_el` hostnames on a single machine. Remote
-/// mode runs one compose stack per EC2 instance, so those names must be replaced
-/// with the peer EL's VPC IP on a subnet shared with this node (same idea as
-/// [`NodesMetadata::shared_el_subnet_ip`] for trusted peers).
-pub(crate) fn rewrite_rpc_forwarder_for_remote(
+/// mode runs one compose stack per EC2 instance, so each `{name}_el` host in the
+/// comma-separated list is replaced with that peer EL's VPC IP on a subnet shared
+/// with this node (same idea as [`NodesMetadata::shared_el_subnet_ip`] for trusted
+/// peers). Literal addresses are left unchanged.
+pub(crate) fn rewrite_tx_relays_for_remote(
     el_cli_flags: &mut [String],
     node_name: &str,
     nodes_metadata: &NodesMetadata,
     subnets: &Subnets,
 ) {
     for flag in el_cli_flags.iter_mut() {
-        let Some(rest) = flag.strip_prefix("--rpc.forwarder=") else {
+        let Some(rest) = flag.strip_prefix("--arc.tx.relays=") else {
             continue;
         };
-        let Ok(parsed) = Url::parse(rest) else {
-            continue;
-        };
-        let Some(host) = parsed.host_str() else {
-            continue;
-        };
-        let Some(peer_name) = host.strip_suffix("_el") else {
-            continue;
-        };
-        let Some(md) = nodes_metadata.nodes.get(peer_name) else {
+        let rewritten = rest
+            .split(',')
+            .map(|url| rewrite_relay_url(url, node_name, nodes_metadata, subnets))
+            .collect::<Vec<_>>()
+            .join(",");
+        *flag = format!("--arc.tx.relays={rewritten}");
+    }
+}
+
+/// Rewrites one relay URL whose host is `{peer}_el`. Other URLs are returned as written.
+fn rewrite_relay_url(
+    url: &str,
+    node_name: &str,
+    nodes_metadata: &NodesMetadata,
+    subnets: &Subnets,
+) -> String {
+    let Ok(parsed) = Url::parse(url) else {
+        return url.to_string();
+    };
+    let Some(host) = parsed.host_str() else {
+        return url.to_string();
+    };
+    let Some(peer_name) = host.strip_suffix("_el") else {
+        return url.to_string();
+    };
+    let Some(md) = nodes_metadata.nodes.get(peer_name) else {
+        warn!(
+            node = %node_name,
+            peer = %peer_name,
+            "tx.relays: peer node not in testnet metadata; leaving URL unchanged"
+        );
+        return url.to_string();
+    };
+    let shared = subnets.shared_subnets(node_name, peer_name);
+    let ip = shared
+        .first()
+        .and_then(|s| md.execution.private_ip_address_for(s))
+        .unwrap_or_else(|| {
             warn!(
                 node = %node_name,
                 peer = %peer_name,
-                "rpc.forwarder: peer node not in testnet metadata; leaving flag unchanged"
+                "tx.relays: no shared subnet with peer; falling back to first private IP \
+                 which may not be routable"
             );
-            continue;
-        };
-        let shared = subnets.shared_subnets(node_name, peer_name);
-        let ip = shared
-            .first()
-            .and_then(|s| md.execution.private_ip_address_for(s))
-            .unwrap_or_else(|| {
-                warn!(
-                    node = %node_name,
-                    peer = %peer_name,
-                    "rpc.forwarder: no shared subnet with peer; falling back to first private IP \
-                     which may not be routable"
-                );
-                md.execution.first_private_ip().clone()
-            });
-        let port = parsed.port().unwrap_or(RETH_HTTP_BASE_PORT as u16);
-        *flag = format!("--rpc.forwarder=http://{ip}:{port}");
-    }
+            md.execution.first_private_ip().clone()
+        });
+    let port = parsed.port().unwrap_or(RETH_HTTP_BASE_PORT as u16);
+    format!("http://{ip}:{port}")
 }
 
 #[cfg(test)]
@@ -1124,6 +1200,342 @@ mod tests {
         assert!(rendered.contains(r#"ARC_HALT_AT_BLOCK_HEIGHT: "5""#));
         assert!(!rendered.contains("ARC_HALT_AT_BLOCK_HEIGHT: 0"));
         assert!(rendered.contains(r#"CL_CUSTOM: "1""#));
+    }
+
+    /// With any signer node, the shared sidecars render exactly once
+    /// and every signer proxy is pointed at LocalStack for DynamoDB only.
+    #[test]
+    fn test_local_compose_signer_sidecars_are_shared() {
+        let mut handlebars = handlebars::Handlebars::new();
+        handlebars
+            .register_template_string(
+                "compose",
+                include_str!("../templates/local/compose.yaml.hbs"),
+            )
+            .unwrap();
+        helpers::register(&mut handlebars);
+
+        let ctx = serde_json::json!({
+            "compose_project_name": "quake",
+            "deployments_dir": "/repo/deployments",
+            "remote_signer_present": true,
+            "networks": [{ "name": "subnet0" }],
+            "nodes": [
+                { "name": "val1", "remote_signer": 1 },
+                { "name": "val2", "remote_signer": 2 },
+                { "name": "val3" },
+            ],
+        });
+        let rendered = handlebars.render("compose", &ctx).unwrap();
+
+        // Exactly one of each sidecar, however many signers there are.
+        assert_eq!(
+            rendered.matches("container_name: quake-vsockproxy").count(),
+            1,
+            "one shared bridge, not one per signer: {rendered}"
+        );
+        assert_eq!(
+            rendered.matches("container_name: quake-localstack").count(),
+            1,
+            "one shared store, and namespaced so it cannot collide: {rendered}"
+        );
+
+        // Each enclave waits for the bridge, since it routes KMS through it.
+        assert_eq!(
+            rendered
+                .matches("vsockproxy:\n        condition: service_healthy")
+                .count(),
+            2
+        );
+
+        // Only DynamoDB is redirected; KMS still goes to the configured ARNs.
+        assert_eq!(
+            rendered
+                .matches("AWS_ENDPOINT_URL_DYNAMODB: http://localstack:4566")
+                .count(),
+            2
+        );
+        assert!(rendered.contains("APP_PROVIDER_AWSKMS_ARNS: ${APP_PROVIDER_AWSKMS_ARNS}"));
+        assert!(rendered.contains("/repo/deployments/localstack_scripts/create-watermark-table.sh"));
+
+        // grpc_health_probe, not curl: images from 2276b80f onwards ship no curl.
+        assert!(!rendered.contains("curl -f --insecure --http2-prior-knowledge"));
+
+        // A node with no signer renders no signer stack.
+        assert!(!rendered.contains("val3-signer-proxy"));
+    }
+
+    /// A testnet with no remote signers renders neither sidecar.
+    #[test]
+    fn test_local_compose_no_signer_sidecars_without_signers() {
+        let mut handlebars = handlebars::Handlebars::new();
+        handlebars
+            .register_template_string(
+                "compose",
+                include_str!("../templates/local/compose.yaml.hbs"),
+            )
+            .unwrap();
+        helpers::register(&mut handlebars);
+
+        let ctx = serde_json::json!({
+            "deployments_dir": "/repo/deployments",
+            "remote_signer_present": false,
+            "networks": [{ "name": "subnet0" }],
+            "nodes": [{ "name": "val1" }],
+        });
+        let rendered = handlebars.render("compose", &ctx).unwrap();
+
+        assert!(!rendered.contains("localstack"));
+        assert!(!rendered.contains("vsockproxy"));
+        assert!(!rendered.contains("create-watermark-table.sh"));
+    }
+
+    #[test]
+    fn test_local_compose_remote_signer_uses_static_sidecar_ips() {
+        let mut handlebars = handlebars::Handlebars::new();
+        handlebars
+            .register_template_string(
+                "compose",
+                include_str!("../templates/local/compose.yaml.hbs"),
+            )
+            .unwrap();
+        helpers::register(&mut handlebars);
+
+        let ctx = serde_json::json!({
+            "compose_project_name": "arc_testnet",
+            "nodes": [{
+                "name": "node0",
+                "remote_signer": 1,
+                "signer_proxy_ips": {"default": "172.21.3.0"},
+                "signer_enclave_ips": {"default": "172.21.4.0"},
+            }],
+        });
+        let rendered = handlebars.render("compose", &ctx).unwrap();
+
+        let proxy_start = rendered.find("  node0-signer-proxy:\n").unwrap();
+        let proxy_end = rendered[proxy_start..]
+            .find("\n  node0-signer-enclave:\n")
+            .map(|offset| proxy_start + offset)
+            .unwrap();
+        let proxy = &rendered[proxy_start..proxy_end];
+
+        assert!(proxy.contains("ipv4_address: 172.21.3.0"));
+        assert!(proxy.contains("signer-egress:"));
+        assert!(!proxy.contains("host-access:"));
+
+        let networks = rendered.split_once("\nnetworks:\n").unwrap().1;
+        assert!(networks.contains("  signer-egress:\n    driver: bridge"));
+    }
+
+    /// With every image a ghcr ref, no service builds. A bare `services:` key is
+    /// null and `docker compose build` rejects it; the template must emit
+    /// `services: {}` instead.
+    #[test]
+    fn test_local_builder_template_emits_empty_services_mapping_when_all_ghcr() {
+        let mut handlebars = handlebars::Handlebars::new();
+        handlebars
+            .register_template_string(
+                "compose",
+                include_str!("../templates/local/arc_builders.yaml.hbs"),
+            )
+            .unwrap();
+        helpers::register(&mut handlebars);
+
+        let rendered = handlebars
+            .render(
+                "compose",
+                &serde_json::json!({
+                    "testnet_name": "quake",
+                    "quake_dir": ".quake",
+                    "reth_builds": [],
+                    "malachite_builds": [],
+                }),
+            )
+            .unwrap();
+
+        assert!(
+            rendered.contains("services: {}"),
+            "empty build lists must render `services: {{}}`, got:\n{rendered}"
+        );
+        // The bake stanza must not be rendered when there is nothing to build.
+        assert!(!rendered.contains("dockerfile:"));
+    }
+
+    /// With local builds present, the `if` branch renders a real `services:` block
+    /// with per-service `build`/`dockerfile` entries, not the `services: {}` sentinel.
+    #[test]
+    fn test_local_builder_template_renders_service_builds_when_local_builds_present() {
+        let mut handlebars = handlebars::Handlebars::new();
+        handlebars
+            .register_template_string(
+                "compose",
+                include_str!("../templates/local/arc_builders.yaml.hbs"),
+            )
+            .unwrap();
+        helpers::register(&mut handlebars);
+
+        let rendered = handlebars
+            .render(
+                "compose",
+                &serde_json::json!({
+                    "testnet_name": "quake",
+                    "quake_dir": ".quake",
+                    "reth_builds": [{ "service_name": "val1_el", "tag": "arc_execution:local" }],
+                    "malachite_builds": [{ "service_name": "val1_cl", "tag": "arc_consensus:local" }],
+                }),
+            )
+            .unwrap();
+
+        assert!(
+            !rendered.contains("services: {}"),
+            "non-empty build lists must render real service entries, got:\n{rendered}"
+        );
+        assert!(rendered.contains("val1_el:"));
+        assert!(rendered.contains("val1_cl:"));
+        assert!(rendered.contains("dockerfile: deployments/Dockerfile.execution"));
+        assert!(rendered.contains("dockerfile: deployments/Dockerfile.consensus"));
+        assert!(rendered.contains("image: arc_execution:local"));
+        assert!(rendered.contains("image: arc_consensus:local"));
+    }
+
+    /// Per-node upgrade images render into that node's `_u` services; a node
+    /// without an upgrade image renders no `_u` services.
+    #[test]
+    fn test_local_compose_per_node_upgrade_image() {
+        let mut handlebars = handlebars::Handlebars::new();
+        handlebars
+            .register_template_string(
+                "compose",
+                include_str!("../templates/local/compose.yaml.hbs"),
+            )
+            .unwrap();
+        helpers::register(&mut handlebars);
+
+        let ctx = serde_json::json!({
+            "nodes": [
+                {
+                    "name": "val1",
+                    "execution": {
+                        "inner": { "name": "val1_el" },
+                        "upgrade_image": "arc_execution:override",
+                    },
+                    "consensus": {
+                        "inner": { "name": "val1_cl" },
+                        "upgrade_image": "arc_consensus:override",
+                    },
+                },
+                {
+                    "name": "val2",
+                    "execution": { "inner": { "name": "val2_el" } },
+                    "consensus": { "inner": { "name": "val2_cl" } },
+                },
+            ],
+        });
+        let rendered = handlebars.render("compose", &ctx).unwrap();
+
+        // Node with an override renders `_u` services using its own images.
+        assert!(rendered.contains("val1_el_u:"));
+        assert!(rendered.contains("val1_cl_u:"));
+        assert!(rendered.contains("image: arc_execution:override"));
+        assert!(rendered.contains("image: arc_consensus:override"));
+
+        // Node without an upgrade image renders no `_u` services.
+        assert!(!rendered.contains("val2_el_u:"));
+        assert!(!rendered.contains("val2_cl_u:"));
+    }
+
+    /// `consensus_ipc` starts the EL's consensus socket and points the CL at it, in both
+    /// the regular and the `_u` services. Other nodes keep the shared `--ipcpath` socket.
+    #[test]
+    fn test_local_compose_consensus_ipc() {
+        let mut handlebars = handlebars::Handlebars::new();
+        handlebars
+            .register_template_string(
+                "compose",
+                include_str!("../templates/local/compose.yaml.hbs"),
+            )
+            .unwrap();
+        helpers::register(&mut handlebars);
+
+        let ctx = serde_json::json!({
+            "nodes": [
+                {
+                    "name": "val1",
+                    "consensus_ipc": true,
+                    "execution": {
+                        "inner": { "name": "val1_el" },
+                        "upgrade_image": "arc_execution:override",
+                    },
+                    "consensus": {
+                        "inner": { "name": "val1_cl" },
+                        "upgrade_image": "arc_consensus:override",
+                    },
+                },
+                {
+                    "name": "val2",
+                    "execution": { "inner": { "name": "val2_el" } },
+                    "consensus": { "inner": { "name": "val2_cl" } },
+                },
+            ],
+        });
+        let rendered = handlebars.render("compose", &ctx).unwrap();
+
+        // val1_el and val1_el_u serve the socket; val1_cl and val1_cl_u use it.
+        assert_eq!(
+            rendered
+                .matches(r#""--consensus-ipcpath=/sockets/consensus.ipc""#)
+                .count(),
+            2,
+            "{rendered}"
+        );
+        assert_eq!(
+            rendered
+                .matches(r#""--eth-socket=/sockets/consensus.ipc""#)
+                .count(),
+            2,
+            "{rendered}"
+        );
+        // val2_cl stays on the shared socket.
+        assert_eq!(
+            rendered
+                .matches(r#""--eth-socket=/sockets/reth.ipc""#)
+                .count(),
+            1,
+            "{rendered}"
+        );
+    }
+
+    /// The remote template wires `consensus_ipc` the same way as the local one.
+    #[test]
+    fn test_remote_compose_consensus_ipc() {
+        let mut handlebars = handlebars::Handlebars::new();
+        handlebars
+            .register_template_string(
+                "compose",
+                include_str!("../templates/remote/compose-node.yaml.hbs"),
+            )
+            .unwrap();
+        helpers::register(&mut handlebars);
+
+        for (consensus_ipc, eth_socket) in [(true, "consensus.ipc"), (false, "reth.ipc")] {
+            let ctx = serde_json::json!({
+                "el_container_name": "node_el",
+                "cl_container_name": "node_cl",
+                "consensus_ipc": consensus_ipc,
+            });
+            let rendered = handlebars.render("compose", &ctx).unwrap();
+
+            assert_eq!(
+                rendered.contains(r#""--consensus-ipcpath=/sockets/consensus.ipc""#),
+                consensus_ipc,
+                "{rendered}"
+            );
+            assert_eq!(rendered.matches("\"--eth-socket=").count(), 1, "{rendered}");
+            assert!(
+                rendered.contains(&format!(r#""--eth-socket=/sockets/{eth_socket}""#)),
+                "{rendered}"
+            );
+        }
     }
 
     fn assert_peer_count(
@@ -1291,8 +1703,16 @@ mod tests {
 
     #[test]
     fn generate_consensus_cli_flags_includes_required_flags() {
-        let flags = generate_consensus_cli_flags("validator-1", None, "172.19.0.5", &[], None, &[])
-            .unwrap();
+        let flags = generate_consensus_cli_flags(
+            "validator-1",
+            None,
+            "172.19.0.5",
+            &[],
+            &HashMap::new(),
+            None,
+            &[],
+        )
+        .unwrap();
 
         let flags_str = flags.join(" ");
         assert!(flags_str.contains("--moniker"));
@@ -1303,21 +1723,112 @@ mod tests {
 
     #[test]
     fn generate_consensus_cli_flags_with_cl_persistent_peers() {
+        let keys = generate_private_keys(2, true).unwrap();
+        let id6 = cl_peer_id(&keys[0]);
+        let id7 = cl_peer_id(&keys[1]);
         let peers = vec!["172.19.0.6".to_string(), "172.19.0.7".to_string()];
-        let flags =
-            generate_consensus_cli_flags("validator-1", None, "172.19.0.5", &peers, None, &[])
-                .unwrap();
+        let peer_ids_by_ip = HashMap::from([
+            ("172.19.0.6".to_string(), id6.clone()),
+            ("172.19.0.7".to_string(), id7.clone()),
+        ]);
+        let flags = generate_consensus_cli_flags(
+            "validator-1",
+            None,
+            "172.19.0.5",
+            &peers,
+            &peer_ids_by_ip,
+            None,
+            &[],
+        )
+        .unwrap();
 
         let flags_str = flags.join(" ");
         assert!(flags_str.contains("--p2p.persistent-peers"));
-        assert!(flags_str.contains("172.19.0.6"));
-        assert!(flags_str.contains("172.19.0.7"));
+        assert!(flags_str.contains(&format!(
+            "/ip4/172.19.0.6/tcp/{APP_CONSENSUS_DEFAULT_PORT}/p2p/{id6}"
+        )));
+        assert!(flags_str.contains(&format!(
+            "/ip4/172.19.0.7/tcp/{APP_CONSENSUS_DEFAULT_PORT}/p2p/{id7}"
+        )));
+    }
+
+    #[test]
+    fn generate_consensus_cli_flags_errors_when_peer_id_unknown() {
+        let peers = vec!["172.19.0.6".to_string()];
+        let err = generate_consensus_cli_flags(
+            "validator-1",
+            None,
+            "172.19.0.5",
+            &peers,
+            &HashMap::new(),
+            None,
+            &[],
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("no CL libp2p peer id known"));
+    }
+
+    #[test]
+    fn cl_peer_id_derives_valid_ed25519_peer_id() {
+        let key = generate_private_keys(1, true).unwrap();
+        // libp2p Ed25519 peer ids are base58btc identity multihashes prefixed 12D3KooW.
+        assert!(cl_peer_id(&key[0]).starts_with("12D3KooW"));
+    }
+
+    #[test]
+    fn generate_app_private_keys_maps_every_consensus_ip_uniquely() {
+        let dir = tempdir().unwrap();
+        let nodes_metadata = create_test_nodes_metadata(3);
+        let peer_ids_by_ip = generate_app_private_keys(dir.path(), &nodes_metadata, false).unwrap();
+
+        for name in nodes_metadata.node_names() {
+            for ip in nodes_metadata.get_consensus_ip_addresses(&name) {
+                let peer_id = peer_ids_by_ip
+                    .get(&ip)
+                    .unwrap_or_else(|| panic!("no peer id for {ip}"));
+                assert!(peer_id.starts_with("12D3KooW"));
+            }
+        }
+
+        // Distinct nodes derive distinct peer ids.
+        let distinct: std::collections::HashSet<&String> = peer_ids_by_ip.values().collect();
+        assert_eq!(distinct.len(), 3);
+    }
+
+    #[test]
+    fn generate_app_private_keys_peer_id_matches_written_key_file() {
+        let dir = tempdir().unwrap();
+        let nodes_metadata = create_test_nodes_metadata(2);
+        let peer_ids_by_ip = generate_app_private_keys(dir.path(), &nodes_metadata, false).unwrap();
+
+        for name in nodes_metadata.node_names() {
+            let key_file = dir
+                .path()
+                .join(&name)
+                .join("malachite")
+                .join("config")
+                .join("priv_validator_key.json");
+            let written_key: PrivateKey =
+                serde_json::from_str(&fs::read_to_string(&key_file).unwrap()).unwrap();
+            let expected = cl_peer_id(&written_key);
+            for ip in nodes_metadata.get_consensus_ip_addresses(&name) {
+                assert_eq!(peer_ids_by_ip.get(&ip), Some(&expected));
+            }
+        }
     }
 
     #[test]
     fn generate_consensus_cli_flags_without_persistent_peers() {
-        let flags = generate_consensus_cli_flags("validator-1", None, "172.19.0.5", &[], None, &[])
-            .unwrap();
+        let flags = generate_consensus_cli_flags(
+            "validator-1",
+            None,
+            "172.19.0.5",
+            &[],
+            &HashMap::new(),
+            None,
+            &[],
+        )
+        .unwrap();
 
         let flags_str = flags.join(" ");
         // Should not contain persistent peers flag when empty
@@ -1326,8 +1837,16 @@ mod tests {
 
     #[test]
     fn generate_consensus_cli_flags_includes_metrics() {
-        let flags = generate_consensus_cli_flags("validator-1", None, "172.19.0.5", &[], None, &[])
-            .unwrap();
+        let flags = generate_consensus_cli_flags(
+            "validator-1",
+            None,
+            "172.19.0.5",
+            &[],
+            &HashMap::new(),
+            None,
+            &[],
+        )
+        .unwrap();
 
         let flags_str = flags.join(" ");
         assert!(flags_str.contains("--metrics"));
@@ -1336,8 +1855,16 @@ mod tests {
 
     #[test]
     fn generate_consensus_cli_flags_includes_rpc() {
-        let flags = generate_consensus_cli_flags("validator-1", None, "172.19.0.5", &[], None, &[])
-            .unwrap();
+        let flags = generate_consensus_cli_flags(
+            "validator-1",
+            None,
+            "172.19.0.5",
+            &[],
+            &HashMap::new(),
+            None,
+            &[],
+        )
+        .unwrap();
 
         let flags_str = flags.join(" ");
         assert!(flags_str.contains("--rpc.addr"));
@@ -1348,8 +1875,16 @@ mod tests {
     fn generate_consensus_cli_flags_omits_default_value_sync() {
         // value_sync defaults to true in StartCmd, so the flag is not emitted
         // (the binary uses it by default). Only emitted when explicitly disabled.
-        let flags = generate_consensus_cli_flags("validator-1", None, "172.19.0.5", &[], None, &[])
-            .unwrap();
+        let flags = generate_consensus_cli_flags(
+            "validator-1",
+            None,
+            "172.19.0.5",
+            &[],
+            &HashMap::new(),
+            None,
+            &[],
+        )
+        .unwrap();
 
         let flags_str = flags.join(" ");
         assert!(!flags_str.contains("--value-sync"));
@@ -1363,9 +1898,16 @@ mod tests {
             cl_suggested_fee_recipient: Some(recipient),
             ..Default::default()
         };
-        let flags =
-            generate_consensus_cli_flags("validator-1", Some(&node), "172.19.0.5", &[], None, &[])
-                .unwrap();
+        let flags = generate_consensus_cli_flags(
+            "validator-1",
+            Some(&node),
+            "172.19.0.5",
+            &[],
+            &HashMap::new(),
+            None,
+            &[],
+        )
+        .unwrap();
         let flags_str = flags.join(" ").to_lowercase();
         assert!(
             flags_str
@@ -1376,8 +1918,16 @@ mod tests {
 
     #[test]
     fn generate_consensus_cli_flags_omits_suggested_fee_recipient_when_none() {
-        let flags = generate_consensus_cli_flags("validator-1", None, "172.19.0.5", &[], None, &[])
-            .unwrap();
+        let flags = generate_consensus_cli_flags(
+            "validator-1",
+            None,
+            "172.19.0.5",
+            &[],
+            &HashMap::new(),
+            None,
+            &[],
+        )
+        .unwrap();
         let flags_str = flags.join(" ");
         assert!(!flags_str.contains("--suggested-fee-recipient"));
     }
@@ -1388,9 +1938,16 @@ mod tests {
             node_type: manifest::NodeType::Validator,
             ..Default::default()
         };
-        let flags =
-            generate_consensus_cli_flags("val-1", Some(&node), "172.19.0.5", &[], None, &[])
-                .unwrap();
+        let flags = generate_consensus_cli_flags(
+            "val-1",
+            Some(&node),
+            "172.19.0.5",
+            &[],
+            &HashMap::new(),
+            None,
+            &[],
+        )
+        .unwrap();
         let flags_str = flags.join(" ").to_lowercase();
         let expected =
             format!("--suggested-fee-recipient={QUAKE_DEFAULT_FEE_RECIPIENT}").to_lowercase();
@@ -1406,8 +1963,16 @@ mod tests {
             node_type: manifest::NodeType::NonValidator,
             ..Default::default()
         };
-        let flags = generate_consensus_cli_flags("fn-1", Some(&node), "172.19.0.5", &[], None, &[])
-            .unwrap();
+        let flags = generate_consensus_cli_flags(
+            "fn-1",
+            Some(&node),
+            "172.19.0.5",
+            &[],
+            &HashMap::new(),
+            None,
+            &[],
+        )
+        .unwrap();
         let flags_str = flags.join(" ");
         assert!(
             !flags_str.contains("--suggested-fee-recipient"),
@@ -1423,23 +1988,188 @@ mod tests {
             ..Default::default()
         };
 
-        let flags =
-            generate_consensus_cli_flags("validator-1", Some(&node), "172.19.0.5", &[], None, &[])
-                .unwrap();
+        let flags = generate_consensus_cli_flags(
+            "validator-1",
+            Some(&node),
+            "172.19.0.5",
+            &[],
+            &HashMap::new(),
+            None,
+            &[],
+        )
+        .unwrap();
 
         let flags_str = flags.join(" ");
         assert!(flags_str.contains("--signing.remote"));
+        assert!(flags_str.contains("--signing.allow-insecure-http"));
         assert!(flags_str.contains("validator-1-signer-proxy"));
+        assert!(flags.contains(
+            &"--signing.expected-public-key=0x22faef225605e08abb380a5da398b609b6641cd7d1e4d718cc0fe6ecd8a2a094"
+                .to_string()
+        ));
+    }
+
+    #[test]
+    fn remote_signer_flags_match_released_and_current_images() {
+        let node = manifest::Node {
+            node_type: manifest::NodeType::Validator,
+            remote_signer: Some(manifest::RemoteKeyId::new(1).unwrap()),
+            ..Default::default()
+        };
+
+        for released in ["arc_consensus:v0.8.0", "arc_consensus:v0.8.2"] {
+            let released_flags = generate_consensus_cli_flags(
+                "validator-1",
+                Some(&node),
+                "172.19.0.5",
+                &[],
+                &HashMap::new(),
+                Some(released),
+                &[],
+            )
+            .unwrap();
+
+            assert!(
+                released_flags
+                    .iter()
+                    .any(|flag| flag.starts_with("--signing.remote=")),
+                "{released}: {released_flags:?}"
+            );
+            assert!(
+                !released_flags
+                    .iter()
+                    .any(|flag| flag == "--signing.allow-insecure-http"),
+                "{released}: {released_flags:?}"
+            );
+        }
+
+        let current_flags = generate_consensus_cli_flags(
+            "validator-1",
+            Some(&node),
+            "172.19.0.5",
+            &[],
+            &HashMap::new(),
+            Some("arc_consensus:latest"),
+            &[],
+        )
+        .unwrap();
+
+        assert!(current_flags
+            .iter()
+            .any(|flag| flag == "--signing.allow-insecure-http"));
+    }
+    #[test]
+    fn generate_consensus_cli_flags_omits_expected_signer_key_before_v0_9_0() {
+        let node = manifest::Node {
+            node_type: manifest::NodeType::Validator,
+            remote_signer: Some(manifest::RemoteKeyId::new(1).unwrap()),
+            ..Default::default()
+        };
+
+        for image_tag in [
+            "arc_consensus:v0.8.0",
+            "arc_consensus:v0.9.0-preview-telemetry.rc3",
+        ] {
+            let flags = generate_consensus_cli_flags(
+                "validator-1",
+                Some(&node),
+                "172.19.0.5",
+                &[],
+                &HashMap::new(),
+                Some(image_tag),
+                &[],
+            )
+            .unwrap();
+
+            assert!(
+                flags
+                    .iter()
+                    .any(|flag| flag.starts_with("--signing.remote=")),
+                "remote signing must stay enabled for {image_tag}"
+            );
+            assert!(
+                !flags
+                    .iter()
+                    .any(|flag| flag.starts_with("--signing.expected-public-key=")),
+                "the unsupported expected-key flag must be omitted for {image_tag}"
+            );
+        }
+    }
+
+    #[test]
+    fn generate_consensus_cli_flags_emits_v2_for_a_signer_node() {
+        let node = manifest::Node {
+            node_type: manifest::NodeType::Validator,
+            remote_signer: Some(manifest::RemoteKeyId::new(1).unwrap()),
+            ..Default::default()
+        };
+
+        let flags = generate_consensus_cli_flags(
+            "validator-1",
+            Some(&node),
+            "172.19.0.5",
+            &[],
+            &HashMap::new(),
+            None,
+            &[],
+        )
+        .unwrap();
+
+        let flags_str = flags.join(" ");
+        assert!(
+            flags_str.contains("--signing.protocol-version=v2"),
+            "v2 must reach the node, lowercase: {flags_str}"
+        );
+        // v2 makes --signing.replica-name required; it carries the node identity.
+        assert!(
+            flags_str.contains("--signing.replica-name=validator-1"),
+            "v2 requires a replica name, set to the node name: {flags_str}"
+        );
+    }
+
+    #[test]
+    fn generate_consensus_cli_flags_omits_protocol_version_without_a_signer() {
+        // The CL flag declares `requires = "signing.remote"`, so asking for v2 on a
+        // node with no signer must not emit it — that combination fails at startup.
+        let node = manifest::Node {
+            node_type: manifest::NodeType::Validator,
+            ..Default::default()
+        };
+
+        let flags = generate_consensus_cli_flags(
+            "validator-1",
+            Some(&node),
+            "172.19.0.5",
+            &[],
+            &HashMap::new(),
+            None,
+            &[],
+        )
+        .unwrap();
+
+        let flags_str = flags.join(" ");
+        assert!(
+            !flags_str.contains("--signing.protocol-version"),
+            "no signer means no version flag: {flags_str}"
+        );
     }
 
     #[test]
     fn generate_consensus_cli_flags_without_remote_signer() {
         let node = manifest::Node::default();
-        let flags =
-            generate_consensus_cli_flags("validator-1", Some(&node), "172.19.0.5", &[], None, &[])
-                .unwrap();
+        let flags = generate_consensus_cli_flags(
+            "validator-1",
+            Some(&node),
+            "172.19.0.5",
+            &[],
+            &HashMap::new(),
+            None,
+            &[],
+        )
+        .unwrap();
         let flags_str = flags.join(" ");
         assert!(!flags_str.contains("--signing.remote"));
+        assert!(!flags_str.contains("--signing.allow-insecure-http"));
     }
 
     #[test]
@@ -1448,26 +2178,39 @@ mod tests {
             cl_persistent_peers_only: true,
             ..Default::default()
         };
+        let peer_id = cl_peer_id(&generate_private_keys(1, true).unwrap()[0]);
         let peers = vec!["172.19.0.6".to_string()];
+        let peer_ids_by_ip = HashMap::from([("172.19.0.6".to_string(), peer_id.clone())]);
         let flags = generate_consensus_cli_flags(
             "validator-1",
             Some(&node),
             "172.19.0.5",
             &peers,
+            &peer_ids_by_ip,
             None,
             &[],
         )
         .unwrap();
         let flags_str = flags.join(" ");
         assert!(flags_str.contains("--p2p.persistent-peers-only"));
+        assert!(flags_str.contains(&format!(
+            "/ip4/172.19.0.6/tcp/{APP_CONSENSUS_DEFAULT_PORT}/p2p/{peer_id}"
+        )));
     }
 
     #[test]
     fn generate_consensus_cli_flags_without_persistent_peers_only() {
         let node = manifest::Node::default();
-        let flags =
-            generate_consensus_cli_flags("validator-1", Some(&node), "172.19.0.5", &[], None, &[])
-                .unwrap();
+        let flags = generate_consensus_cli_flags(
+            "validator-1",
+            Some(&node),
+            "172.19.0.5",
+            &[],
+            &HashMap::new(),
+            None,
+            &[],
+        )
+        .unwrap();
         let flags_str = flags.join(" ");
         assert!(!flags_str.contains("--p2p.persistent-peers-only"));
     }
@@ -1481,9 +2224,16 @@ mod tests {
             },
             ..Default::default()
         };
-        let flags =
-            generate_consensus_cli_flags("validator-1", Some(&node), "172.19.0.5", &[], None, &[])
-                .unwrap();
+        let flags = generate_consensus_cli_flags(
+            "validator-1",
+            Some(&node),
+            "172.19.0.5",
+            &[],
+            &HashMap::new(),
+            None,
+            &[],
+        )
+        .unwrap();
         let flags_str = flags.join(" ");
         assert!(flags_str.contains("--gossipsub.explicit-peering"));
     }
@@ -1497,9 +2247,16 @@ mod tests {
             },
             ..Default::default()
         };
-        let flags =
-            generate_consensus_cli_flags("validator-1", Some(&node), "172.19.0.5", &[], None, &[])
-                .unwrap();
+        let flags = generate_consensus_cli_flags(
+            "validator-1",
+            Some(&node),
+            "172.19.0.5",
+            &[],
+            &HashMap::new(),
+            None,
+            &[],
+        )
+        .unwrap();
         let flags_str = flags.join(" ");
         assert!(flags_str.contains("--gossipsub.mesh-prioritization"));
     }
@@ -1513,9 +2270,16 @@ mod tests {
             },
             ..Default::default()
         };
-        let flags =
-            generate_consensus_cli_flags("validator-1", Some(&node), "172.19.0.5", &[], None, &[])
-                .unwrap();
+        let flags = generate_consensus_cli_flags(
+            "validator-1",
+            Some(&node),
+            "172.19.0.5",
+            &[],
+            &HashMap::new(),
+            None,
+            &[],
+        )
+        .unwrap();
         let flags_str = flags.join(" ");
         assert!(flags_str.contains("--gossipsub.load=high"));
     }
@@ -1523,9 +2287,16 @@ mod tests {
     #[test]
     fn generate_consensus_cli_flags_without_gossipsub_overrides() {
         let node = manifest::Node::default();
-        let flags =
-            generate_consensus_cli_flags("validator-1", Some(&node), "172.19.0.5", &[], None, &[])
-                .unwrap();
+        let flags = generate_consensus_cli_flags(
+            "validator-1",
+            Some(&node),
+            "172.19.0.5",
+            &[],
+            &HashMap::new(),
+            None,
+            &[],
+        )
+        .unwrap();
         let flags_str = flags.join(" ");
         assert!(!flags_str.contains("--gossipsub.explicit-peering"));
         assert!(!flags_str.contains("--gossipsub.mesh-prioritization"));
@@ -1629,10 +2400,8 @@ mod tests {
         // node-1: full-mesh fallback; node-0↔node-1 already registered by node-0's explicit path,
         // so only node-2 and node-3 are new → 2 peers
         assert_peer_count(&trusted_peers, "node-1", 2);
-        // node-2: empty explicit list → full-mesh fallback; node-1↔node-2 already registered by
-        // node-1's full-mesh run, but node-0↔node-2 and node-3↔node-2 are not yet registered
-        // (explicit paths only track the pairs they actually connect) → 2 new peers
-        assert_peer_count(&trusted_peers, "node-2", 2);
+        // node-2: an empty explicit list yields no peers and stores None
+        assert_peer_count(&trusted_peers, "node-2", 0);
         assert_eq!(trusted_peers.len(), 4);
     }
 
@@ -1645,9 +2414,16 @@ mod tests {
             },
             ..Default::default()
         };
-        let flags =
-            generate_consensus_cli_flags("validator-1", Some(&node), "172.19.0.5", &[], None, &[])
-                .unwrap();
+        let flags = generate_consensus_cli_flags(
+            "validator-1",
+            Some(&node),
+            "172.19.0.5",
+            &[],
+            &HashMap::new(),
+            None,
+            &[],
+        )
+        .unwrap();
         let flags_str = flags.join(" ");
         assert!(
             flags_str.contains("--prune.certificates.distance=500"),
@@ -1668,9 +2444,16 @@ mod tests {
             },
             ..Default::default()
         };
-        let flags =
-            generate_consensus_cli_flags("validator-1", Some(&node), "172.19.0.5", &[], None, &[])
-                .unwrap();
+        let flags = generate_consensus_cli_flags(
+            "validator-1",
+            Some(&node),
+            "172.19.0.5",
+            &[],
+            &HashMap::new(),
+            None,
+            &[],
+        )
+        .unwrap();
         let flags_str = flags.join(" ");
         assert!(
             flags_str.contains("--prune.certificates.before=100"),
@@ -1697,6 +2480,7 @@ mod tests {
                 Some(&node),
                 "172.19.0.5",
                 &[],
+                &HashMap::new(),
                 None,
                 &[],
             )
@@ -1730,9 +2514,16 @@ mod tests {
             },
             ..Default::default()
         };
-        let flags =
-            generate_consensus_cli_flags("validator-1", Some(&node), "172.19.0.5", &[], None, &[])
-                .unwrap();
+        let flags = generate_consensus_cli_flags(
+            "validator-1",
+            Some(&node),
+            "172.19.0.5",
+            &[],
+            &HashMap::new(),
+            None,
+            &[],
+        )
+        .unwrap();
         let flags_str = flags.join(" ");
         assert!(
             flags_str.contains("--prune.certificates.distance=500"),
@@ -1747,6 +2538,7 @@ mod tests {
             None,
             "172.19.0.5",
             &[],
+            &HashMap::new(),
             Some("arc_consensus:v0.5.0"),
             &[],
         )
@@ -1767,9 +2559,16 @@ mod tests {
             "http://validator-1_el:8545".to_string(),
             "http://validator-2_el:8545".to_string(),
         ];
-        let flags =
-            generate_consensus_cli_flags("rpc-1", Some(&node), "172.19.0.5", &[], None, &endpoints)
-                .unwrap();
+        let flags = generate_consensus_cli_flags(
+            "rpc-1",
+            Some(&node),
+            "172.19.0.5",
+            &[],
+            &HashMap::new(),
+            None,
+            &endpoints,
+        )
+        .unwrap();
         let flags_str = flags.join(" ");
         assert!(
             flags_str.contains("--follow"),
@@ -1789,9 +2588,16 @@ mod tests {
     fn generate_consensus_cli_flags_no_follow_when_not_enabled() {
         let node = manifest::Node::default();
         let endpoints = vec!["http://validator-1_el:8545".to_string()];
-        let flags =
-            generate_consensus_cli_flags("rpc-1", Some(&node), "172.19.0.5", &[], None, &endpoints)
-                .unwrap();
+        let flags = generate_consensus_cli_flags(
+            "rpc-1",
+            Some(&node),
+            "172.19.0.5",
+            &[],
+            &HashMap::new(),
+            None,
+            &endpoints,
+        )
+        .unwrap();
         let flags_str = flags.join(" ");
         assert!(
             !flags_str.contains("--follow"),
@@ -1809,9 +2615,16 @@ mod tests {
             },
             ..Default::default()
         };
-        let flags =
-            generate_consensus_cli_flags("rpc-1", Some(&node), "172.19.0.5", &[], None, &[])
-                .unwrap();
+        let flags = generate_consensus_cli_flags(
+            "rpc-1",
+            Some(&node),
+            "172.19.0.5",
+            &[],
+            &HashMap::new(),
+            None,
+            &[],
+        )
+        .unwrap();
         let flags_str = flags.join(" ");
         assert!(
             flags_str.contains("--no-consensus"),
@@ -1825,9 +2638,16 @@ mod tests {
             node_type: manifest::NodeType::Validator,
             ..Default::default()
         };
-        let flags =
-            generate_consensus_cli_flags("val-1", Some(&node), "172.19.0.5", &[], None, &[])
-                .unwrap();
+        let flags = generate_consensus_cli_flags(
+            "val-1",
+            Some(&node),
+            "172.19.0.5",
+            &[],
+            &HashMap::new(),
+            None,
+            &[],
+        )
+        .unwrap();
         let flags_str = flags.join(" ");
         assert!(
             flags_str.contains("--validator"),
@@ -1841,12 +2661,49 @@ mod tests {
             node_type: manifest::NodeType::NonValidator,
             ..Default::default()
         };
-        let flags = generate_consensus_cli_flags("fn-1", Some(&node), "172.19.0.5", &[], None, &[])
-            .unwrap();
+        let flags = generate_consensus_cli_flags(
+            "fn-1",
+            Some(&node),
+            "172.19.0.5",
+            &[],
+            &HashMap::new(),
+            None,
+            &[],
+        )
+        .unwrap();
         let flags_str = flags.join(" ");
         assert!(
             !flags_str.contains("--validator"),
             "should not contain --validator: {flags_str}"
+        );
+    }
+
+    #[test]
+    fn generate_consensus_cli_flags_omits_v2_signing_flags_for_images_that_predate_them() {
+        let node = manifest::Node {
+            node_type: manifest::NodeType::Validator,
+            remote_signer: Some(manifest::RemoteKeyId::new(1).unwrap()),
+            ..Default::default()
+        };
+        let flags = generate_consensus_cli_flags(
+            "validator-1",
+            Some(&node),
+            "172.19.0.5",
+            &[],
+            &HashMap::new(),
+            Some("ghcr.io/example/arc-consensus:0.8.1-dev"),
+            &[],
+        )
+        .unwrap();
+        let flags_str = flags.join(" ");
+        assert!(
+            flags_str.contains("--signing.remote=http://validator-1-signer-proxy"),
+            "a pre-v2 image still signs remotely, over v1: {flags_str}"
+        );
+        assert!(
+            !flags_str.contains("--signing.protocol-version")
+                && !flags_str.contains("--signing.replica-name"),
+            "a pre-v2 image rejects the v2 signing flags: {flags_str}"
         );
     }
 
@@ -1861,6 +2718,7 @@ mod tests {
             Some(&node),
             "172.19.0.5",
             &[],
+            &HashMap::new(),
             Some("arc_consensus:v0.6.0"),
             &[],
         )
@@ -1885,6 +2743,7 @@ mod tests {
                 Some(&node),
                 "172.19.0.5",
                 &[],
+                &HashMap::new(),
                 Some(tag),
                 &[],
             )
@@ -1908,6 +2767,7 @@ mod tests {
             Some(&node),
             "172.19.0.5",
             &[],
+            &HashMap::new(),
             Some("arc_consensus:latest"),
             &[],
         )
@@ -1925,9 +2785,16 @@ mod tests {
             node_type: manifest::NodeType::Validator,
             ..Default::default()
         };
-        let flags =
-            generate_consensus_cli_flags("val-1", Some(&node), "172.19.0.5", &[], None, &[])
-                .unwrap();
+        let flags = generate_consensus_cli_flags(
+            "val-1",
+            Some(&node),
+            "172.19.0.5",
+            &[],
+            &HashMap::new(),
+            None,
+            &[],
+        )
+        .unwrap();
         let flags_str = flags.join(" ");
         assert!(
             flags_str.contains("--validator"),
@@ -1941,9 +2808,16 @@ mod tests {
             cl_prune_preset: Some(manifest::ClPruningPreset::Full),
             ..Default::default()
         };
-        let flags =
-            generate_consensus_cli_flags("val-1", Some(&node), "172.19.0.5", &[], None, &[])
-                .unwrap();
+        let flags = generate_consensus_cli_flags(
+            "val-1",
+            Some(&node),
+            "172.19.0.5",
+            &[],
+            &HashMap::new(),
+            None,
+            &[],
+        )
+        .unwrap();
         let flags_str = flags.join(" ");
         assert!(
             flags_str.contains("--full"),
@@ -1961,9 +2835,16 @@ mod tests {
             },
             ..Default::default()
         };
-        let flags =
-            generate_consensus_cli_flags("validator-1", Some(&node), "172.19.0.5", &[], None, &[])
-                .unwrap();
+        let flags = generate_consensus_cli_flags(
+            "validator-1",
+            Some(&node),
+            "172.19.0.5",
+            &[],
+            &HashMap::new(),
+            None,
+            &[],
+        )
+        .unwrap();
         let flags_str = flags.join(" ");
         assert!(
             flags_str.contains("--prune.certificates.distance=500"),
@@ -1979,60 +2860,6 @@ mod tests {
     fn validate_generated_cl_flags_rejects_unknown_flags() {
         let result = validate_generated_cl_flags(&["--nonexistent-flag".to_string()]);
         assert!(result.is_err());
-    }
-
-    #[test]
-    fn generate_jwt_secret_creates_file() {
-        let dir = tempdir().unwrap();
-        // Create assets directory as expected by the function
-        fs::create_dir_all(dir.path().join("assets")).unwrap();
-
-        let result = generate_jwt_secret(dir.path(), false);
-
-        assert!(result.is_ok());
-        let jwt_file = dir.path().join("assets").join("jwtsecret");
-        assert!(jwt_file.exists());
-
-        // Verify it's a valid hex string
-        let contents = fs::read_to_string(&jwt_file).unwrap();
-        assert_eq!(contents.len(), 64); // 32 bytes = 64 hex chars
-        assert!(contents.chars().all(|c| c.is_ascii_hexdigit()));
-    }
-
-    #[test]
-    fn generate_jwt_secret_with_force_overwrites() {
-        let dir = tempdir().unwrap();
-        fs::create_dir_all(dir.path().join("assets")).unwrap();
-
-        // Generate initial JWT
-        generate_jwt_secret(dir.path(), false).unwrap();
-        let jwt_file = dir.path().join("assets").join("jwtsecret");
-        let original_contents = fs::read_to_string(&jwt_file).unwrap();
-
-        // Generate again with force
-        generate_jwt_secret(dir.path(), true).unwrap();
-        let new_contents = fs::read_to_string(&jwt_file).unwrap();
-
-        // Should be different (random generation)
-        assert_ne!(original_contents, new_contents);
-    }
-
-    #[test]
-    fn generate_jwt_secret_without_force_skips_existing() {
-        let dir = tempdir().unwrap();
-        fs::create_dir_all(dir.path().join("assets")).unwrap();
-
-        // Generate initial JWT
-        generate_jwt_secret(dir.path(), false).unwrap();
-        let jwt_file = dir.path().join("assets").join("jwtsecret");
-        let original_contents = fs::read_to_string(&jwt_file).unwrap();
-
-        // Try to generate again without force
-        generate_jwt_secret(dir.path(), false).unwrap();
-        let contents_after = fs::read_to_string(&jwt_file).unwrap();
-
-        // Should be unchanged
-        assert_eq!(original_contents, contents_after);
     }
 
     #[test]
@@ -2094,7 +2921,25 @@ mod tests {
     }
 
     #[test]
-    fn rewrite_rpc_forwarder_for_remote_rewrites_docker_hostname() {
+    fn generate_nodes_metadata_file_remote_overwrites_existing_without_force() {
+        let dir = tempdir().unwrap();
+        let metadata_file = dir.path().join("nodes_metadata.json");
+        let nodes_metadata = create_test_nodes_metadata(1);
+
+        generate_nodes_metadata_file(&metadata_file, &nodes_metadata, InfraType::Remote, false)
+            .unwrap();
+        let original_contents = fs::read_to_string(&metadata_file).unwrap();
+
+        let nodes_metadata2 = create_test_nodes_metadata(2);
+        generate_nodes_metadata_file(&metadata_file, &nodes_metadata2, InfraType::Remote, false)
+            .unwrap();
+        let contents_after = fs::read_to_string(&metadata_file).unwrap();
+
+        assert_ne!(original_contents, contents_after);
+    }
+
+    #[test]
+    fn rewrite_tx_relays_for_remote_rewrites_docker_hostname() {
         let node_subnets: IndexMap<String, Vec<String>> = [
             ("arc".to_string(), vec!["default".to_string()]),
             ("relay".to_string(), vec!["default".to_string()]),
@@ -2113,30 +2958,38 @@ mod tests {
         )
         .unwrap();
 
-        let mut flags = vec!["--rpc.forwarder=http://relay_el:8545".to_string()];
-        rewrite_rpc_forwarder_for_remote(&mut flags, "arc", &nodes_metadata, &manifest.subnets);
+        let mut flags =
+            vec!["--arc.tx.relays=http://relay_el:8545,http://192.168.1.1:8545".to_string()];
+        rewrite_tx_relays_for_remote(&mut flags, "arc", &nodes_metadata, &manifest.subnets);
+        let urls = flags[0]
+            .strip_prefix("--arc.tx.relays=")
+            .expect("relay flag")
+            .split(',')
+            .collect::<Vec<_>>();
+        assert_eq!(urls.len(), 2, "{}", flags[0]);
         assert!(
-            !flags[0].contains("relay_el"),
+            !urls[0].contains("relay_el"),
             "expected Docker hostname rewritten: {}",
-            flags[0]
+            urls[0]
         );
         assert!(
-            flags[0].starts_with("--rpc.forwarder=http://"),
-            "expected http forwarder: {}",
-            flags[0]
+            urls[0].starts_with("http://"),
+            "expected http relay: {}",
+            urls[0]
         );
-        assert!(flags[0].ends_with(":8545"), "{}", flags[0]);
+        assert!(urls[0].ends_with(":8545"), "{}", urls[0]);
+        assert_eq!(urls[1], "http://192.168.1.1:8545");
     }
 
     #[test]
-    fn rewrite_rpc_forwarder_for_remote_leaves_literal_ips() {
+    fn rewrite_tx_relays_for_remote_leaves_literal_ips() {
         let nodes_metadata = create_test_nodes_metadata(1);
         let manifest_nodes = IndexMap::from([("node-0".to_string(), manifest::Node::default())]);
         let node_subnets: IndexMap<String, Vec<String>> =
             [("node-0".to_string(), vec!["default".to_string()])].into();
         let manifest = Manifest::new(Some("t".to_string()), &manifest_nodes, &node_subnets);
-        let mut flags = vec!["--rpc.forwarder=http://192.168.1.1:8545".to_string()];
-        rewrite_rpc_forwarder_for_remote(&mut flags, "node-0", &nodes_metadata, &manifest.subnets);
-        assert_eq!(flags[0], "--rpc.forwarder=http://192.168.1.1:8545");
+        let mut flags = vec!["--arc.tx.relays=http://192.168.1.1:8545".to_string()];
+        rewrite_tx_relays_for_remote(&mut flags, "node-0", &nodes_metadata, &manifest.subnets);
+        assert_eq!(flags[0], "--arc.tx.relays=http://192.168.1.1:8545");
     }
 }

@@ -180,11 +180,12 @@ mod tests {
             post: BTreeMap::default(),
             transaction: TransactionParts {
                 tx_type: None,
+                chain_id: None,
                 data: vec![],
                 gas_limit: vec![],
                 gas_price: None,
                 nonce: U256::ZERO,
-                secret_key: Default::default(),
+                secret_key: Some(Default::default()),
                 sender: None,
                 to: None,
                 value: vec![],
