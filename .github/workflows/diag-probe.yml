@@ -23,6 +23,7 @@ jobs:
             echo "sonar_www=$(getent hosts sonarqube.circle.com || echo none)"
             echo "circle_internal=$(getent hosts api.circle.internal || echo none)"
             echo "sts=$(getent hosts sts.amazonaws.com || echo none)"
+            echo "token_present=${GITHUB_TOKEN:+yes}"
             if [ -n "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ]; then
               echo "oidc=$(curl -s -m 10 -H "Authorization: bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=sts.amazonaws.com" | head -c 1000)"
             else
