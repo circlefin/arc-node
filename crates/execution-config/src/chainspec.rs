@@ -1162,7 +1162,7 @@ mod tests {
     };
     use crate::gas_fee::encode_base_fee_to_bytes;
     use crate::hardforks::{
-        ARC_OSAKA_HARDFORK_TIMESTAMP_ACTIVATION_DEVNET,
+        expected_localdev_fork_count, ARC_OSAKA_HARDFORK_TIMESTAMP_ACTIVATION_DEVNET,
         ARC_OSAKA_HARDFORK_TIMESTAMP_ACTIVATION_TESTNET,
         ARC_ZERO3_HARDFORK_BLOCK_ACTIVATION_DEVNET, ARC_ZERO3_HARDFORK_BLOCK_ACTIVATION_TESTNET,
         ARC_ZERO4_HARDFORK_BLOCK_ACTIVATION_DEVNET, ARC_ZERO4_HARDFORK_BLOCK_ACTIVATION_TESTNET,
@@ -1312,10 +1312,7 @@ mod tests {
             .expect("Failed to parse arc-localdev");
         assert_eq!(spec.chain().id(), LOCALDEV_CHAIN_ID);
         assert_arc_chainspec_evm_hardforks(&spec);
-        // Base forks, Osaka, and every Arc hardfork; a few dozen forks cannot overflow usize.
-        #[allow(clippy::arithmetic_side_effects)]
-        let expected_len = BASE_FORKS.len() + 1 + ArcHardfork::VARIANTS.len();
-        assert_eq!(spec.forks_iter().count(), expected_len);
+        assert_eq!(spec.forks_iter().count(), expected_localdev_fork_count());
         assert!(spec.is_osaka_active_at_timestamp(0));
 
         // verify zero3 hardfork block
@@ -1370,10 +1367,7 @@ mod tests {
         assert_eq!(spec.chain().id(), LOCALDEV_CHAIN_ID);
         assert_arc_chainspec_evm_hardforks(&spec);
         assert!(spec.is_osaka_active_at_timestamp(0));
-        // Base forks, Osaka, and every Arc hardfork; a few dozen forks cannot overflow usize.
-        #[allow(clippy::arithmetic_side_effects)]
-        let expected_len = BASE_FORKS.len() + 1 + ArcHardfork::VARIANTS.len();
-        assert_eq!(spec.forks_iter().count(), expected_len);
+        assert_eq!(spec.forks_iter().count(), expected_localdev_fork_count());
 
         // verify zero3 hardfork block
         assert!(!spec.is_fork_active_at_timestamp(ArcHardfork::Zero3, 1762732800));
