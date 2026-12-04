@@ -27,6 +27,9 @@ arc-execution-config.workspace = true
 arc-pq-precompile.workspace = true
 arc-shared.workspace = true
 ed25519-consensus.workspace = true
+p3-baby-bear = "=0.4.3"
+p3-field = "=0.4.3"
+p3-symmetric = "=0.4.3"
 
 # local crates
 reth-ethereum = { workspace = true, features = ["evm"] }

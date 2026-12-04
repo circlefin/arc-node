@@ -2210,6 +2210,7 @@ impl ConfigureEngineEvm<ArcExecutionData> for ArcEvmConfig {
 
 #[cfg(test)]
 mod tests {
+    mod poseidon2;
     use super::*;
     use crate::frame_result::BeforeFrameInitResult;
 

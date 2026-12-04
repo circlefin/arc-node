@@ -15,6 +15,8 @@
 
 Arc is an open EVM-compatible layer 1 built on [Malachite](https://github.com/circlefin/malachite) consensus, delivering the performance and reliability needed to meet the new demands of the global internet economy. 
 
+This fork adds an opt-in BabyBear Poseidon2 permutation for private Arc chains. [Specification and gas measurements](docs/poseidon2-precompile.md)
+
 ## Features
 
 - **USDC as Gas** - Pay gas in USDC for low, predictable fees on any transaction  

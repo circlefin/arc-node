@@ -184,6 +184,7 @@ pub mod helpers;
 mod macros;
 mod native_coin_authority;
 pub mod native_coin_control;
+pub mod poseidon2;
 pub mod pq;
 pub mod precompile_provider;
 pub mod system_accounting;

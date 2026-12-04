@@ -17,11 +17,12 @@
 use crate::ed25519::{ed25519_enabled, run_ed25519, ED25519_ADDRESS};
 use crate::native_coin_authority::{run_native_coin_authority, NATIVE_COIN_AUTHORITY_ADDRESS};
 use crate::native_coin_control::{run_native_coin_control, NATIVE_COIN_CONTROL_ADDRESS};
+use crate::poseidon2::{self, POSEIDON2_ADDRESS};
 use crate::pq::{run_pq, PQ_ADDRESS};
 use crate::system_accounting::{run_system_accounting, SYSTEM_ACCOUNTING_ADDRESS};
 use alloy_evm::precompiles::PrecompilesMap;
 use alloy_primitives::Address;
-use arc_execution_config::hardforks::ArcHardforkFlags;
+use arc_execution_config::hardforks::{ArcHardfork, ArcHardforkFlags};
 use reth_ethereum::evm::revm::precompile::PrecompileSpecId;
 use reth_ethereum::evm::revm::precompile::Precompiles;
 use reth_evm::precompiles::DynPrecompile;
@@ -71,6 +72,12 @@ impl ArcPrecompileProvider {
             ED25519_ADDRESS if ed25519_enabled(hardfork_flags) => Some(
                 DynPrecompile::new_stateful(PrecompileId::Custom("ED25519".into()), run_ed25519),
             ),
+            POSEIDON2_ADDRESS if hardfork_flags.is_active(ArcHardfork::Poseidon2BabyBear16) => {
+                Some(DynPrecompile::new(
+                    PrecompileId::Custom("POSEIDON2_BABYBEAR16".into()),
+                    |input| poseidon2::run(input.gas, input.data, input.reservoir),
+                ))
+            }
             _ => handle_unknown_precompile(address),
         });
         precompile_map
@@ -126,6 +133,18 @@ mod tests {
                 .is_some(),
             "P256 precompile should be available with Osaka hardfork"
         );
+    }
+
+    #[test]
+    fn poseidon2_registration_follows_its_own_fork() {
+        for flags in ArcHardforkFlags::all_combinations() {
+            assert_eq!(
+                precompiles(SpecId::OSAKA, flags)
+                    .get(&POSEIDON2_ADDRESS)
+                    .is_some(),
+                flags.is_active(ArcHardfork::Poseidon2BabyBear16)
+            );
+        }
     }
 
     #[test]
