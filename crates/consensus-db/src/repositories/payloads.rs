@@ -14,7 +14,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use alloy_rpc_types_engine::ExecutionPayloadV3;
+use arc_consensus_types::payload::ArcPayload;
 use arc_consensus_types::Height;
 
 use crate::store::{Store, StoreError};
@@ -23,7 +23,7 @@ use crate::store::{Store, StoreError};
 pub trait PayloadsRepository {
     type Error: std::error::Error + Send + Sync + 'static;
 
-    async fn get(&self, height: Height) -> Result<Option<ExecutionPayloadV3>, Self::Error>;
+    async fn get(&self, height: Height) -> Result<Option<ArcPayload>, Self::Error>;
 }
 
 impl<T> PayloadsRepository for &'_ T
@@ -32,7 +32,7 @@ where
 {
     type Error = T::Error;
 
-    async fn get(&self, height: Height) -> Result<Option<ExecutionPayloadV3>, Self::Error> {
+    async fn get(&self, height: Height) -> Result<Option<ArcPayload>, Self::Error> {
         (*self).get(height).await
     }
 }
@@ -40,7 +40,7 @@ where
 impl PayloadsRepository for Store {
     type Error = StoreError;
 
-    async fn get(&self, height: Height) -> Result<Option<ExecutionPayloadV3>, Self::Error> {
+    async fn get(&self, height: Height) -> Result<Option<ArcPayload>, Self::Error> {
         self.get_payload(height).await
     }
 }

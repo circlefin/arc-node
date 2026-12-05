@@ -26,6 +26,7 @@ arbitrary = [
 ]
 remote-signer = ["dep:protox", "dep:tonic-build"]
 integration = ["remote-signer"]
+payload-v1 = ["arc-execution-config/payload-v1"]
 
 [dependencies]
 alloy-evm.workspace = true
@@ -40,6 +41,8 @@ arc-execution-config.workspace = true
 arc-execution-txpool.workspace = true
 arc-execution-validation.workspace = true
 arc-version.workspace = true
+# `std` makes the settings cache a blocking `OnceLock`; see the KZG warm-up in `main.rs`.
+c-kzg = { workspace = true, features = ["std"] }
 clap.workspace = true
 directories.workspace = true
 eyre.workspace = true
@@ -47,6 +50,7 @@ eyre.workspace = true
 metrics.workspace = true
 pprof_hyper_server = { version = "0.2", features = ["pprof"], optional = true }
 reth-chainspec.workspace = true
+reth-cli-runner.workspace = true
 reth-db.workspace = true
 reth-ethereum = { workspace = true, features = ["node-api", "node", "provider", "network", "evm", "pool", "cli", "js-tracer"] }
 reth-evm.workspace = true
@@ -58,6 +62,7 @@ reth-prune-types.workspace = true
 reth-rpc-builder.workspace = true
 reth-rpc-eth-types.workspace = true
 reth-rpc-server-types.workspace = true
+reth-tasks.workspace = true
 
 # revm
 revm.workspace = true
@@ -66,7 +71,7 @@ revm-primitives.workspace = true
 serde_json = { workspace = true, default-features = false, features = ["alloc"] }
 tikv-jemalloc-ctl = { version = "0.6", optional = true }
 
-tokio = { workspace = true, features = ["signal"] }
+tokio.workspace = true
 tracing.workspace = true
 url.workspace = true
 
@@ -84,6 +89,7 @@ arc-execution-config = { workspace = true, features = ["test-utils"] }
 arc-precompiles.workspace = true
 reth-e2e-test-utils.workspace = true
 reth-rpc-eth-types.workspace = true
+tempfile.workspace = true
 tracing-test = "0.2"
 
 [lints]

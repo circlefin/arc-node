@@ -20,6 +20,9 @@ use std::sync::LazyLock;
 /// Flags managed by Docker Compose that cannot be overridden via manifests.
 static RESERVED_EL_FLAGS: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
     HashSet::from([
+        // --authrpc.* flags are still reserved although the compose templates no
+        // longer emit them: the CL speaks IPC only, so a manifest must not
+        // re-expose the Engine API over HTTP.
         "--authrpc.addr",
         "--authrpc.port",
         "--authrpc.jwtsecret",
@@ -32,6 +35,8 @@ static RESERVED_EL_FLAGS: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
         "--http.corsdomain",
         "--ipcdisable",
         "--ipcpath",
+        // Set by the compose template when the node enables `consensus_ipc`.
+        "--consensus-ipcpath",
         "--metrics",
         "--ws.port",
         "--ws.addr",
@@ -284,6 +289,36 @@ mod tests {
     }
 
     #[test]
+    fn test_static_files_blocks_per_file_flag_name() {
+        use super::el_config_to_cli_flags;
+
+        // Must match reth's `StaticFilesArgs` flag names exactly, otherwise the
+        // jar size silently stays at the 500k default and history never expires
+        // within a test run.
+        let flags = el_config_to_cli_flags(&toml::toml! {
+            static_files.blocks_per_file.headers = 100
+            static_files.blocks_per_file.transactions = 100
+            static_files.blocks_per_file.receipts = 100
+            static_files.blocks_per_file.transaction_senders = 100
+            static_files.blocks_per_file.account_change_sets = 100
+            static_files.blocks_per_file.storage_change_sets = 100
+        });
+
+        assert!(flags.contains(&"--static-files.blocks-per-file.headers=100".to_string()));
+        assert!(flags.contains(&"--static-files.blocks-per-file.transactions=100".to_string()));
+        assert!(flags.contains(&"--static-files.blocks-per-file.receipts=100".to_string()));
+        assert!(
+            flags.contains(&"--static-files.blocks-per-file.transaction-senders=100".to_string())
+        );
+        assert!(
+            flags.contains(&"--static-files.blocks-per-file.account-change-sets=100".to_string())
+        );
+        assert!(
+            flags.contains(&"--static-files.blocks-per-file.storage-change-sets=100".to_string())
+        );
+    }
+
+    #[test]
     fn test_toml_table_d_alias() {
         use super::el_config_to_cli_flags;
 
@@ -379,6 +414,7 @@ mod tests {
             "--metrics=0.0.0.0:9001".to_string(),
             "--authrpc.port=8551".to_string(),
             "--ipcdisable".to_string(),
+            "--consensus-ipcpath=/sockets/consensus.ipc".to_string(),
             "--log.file.directory=/var/log/arc".to_string(),
             "--log.file.max-files=5".to_string(),
             "--p2p-secret-key=/data/nodekey".to_string(),
@@ -399,6 +435,7 @@ mod tests {
             .any(|f| f.contains("--metrics=0.0.0.0:9001")));
         assert!(!filtered.iter().any(|f| f.contains("--authrpc.port=8551")));
         assert!(!filtered.iter().any(|f| f.contains("--ipcdisable")));
+        assert!(!filtered.iter().any(|f| f.contains("--consensus-ipcpath")));
         assert!(!filtered.iter().any(|f| f.contains("--log.file.directory")));
         assert!(!filtered.iter().any(|f| f.contains("--log.file.max-files")));
         assert!(!filtered.iter().any(|f| f.contains("--p2p-secret-key")));

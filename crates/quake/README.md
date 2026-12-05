@@ -3,7 +3,7 @@
 Quake is a tool for deploying Arc testnets and running end-to-end tests.
 
 > **Quake testnets vs. the Arc Testnet:** Arc has a public, persistent
-> [Testnet](https://docs.arc.network/arc/tutorials/deploy-on-arc) open to
+> [Testnet](https://docs.arc.io/arc/tutorials/deploy-on-arc) open to
 > external developers and validators. Quake testnets are different: they are
 > private, ephemeral networks spun up on demand for development and CI, then
 > torn down when testing is complete. All mentions of "testnet" in this
@@ -53,6 +53,7 @@ __Table of contents__
       - [Examples](#examples)
     - [Environment Variables](#environment-variables)
     - [Voting Power](#voting-power)
+    - [Genesis Protocol Parameters](#genesis-protocol-parameters)
     - [Node Groups and Persistent Peers](#node-groups-and-persistent-peers)
     - [Per-node and per-group images](#per-node-and-per-group-images)
     - [Starting height](#starting-height)
@@ -651,6 +652,11 @@ quake perturb restart val*_el
 ```
 
 #### Upgrade
+
+> [!NOTE]
+> Upgrade is local-mode only — not currently supported in remote (AWS)
+> testnets. Declaring upgrade images for a remote testnet fails at startup.
+
 The `upgrade` perturbation upgrades one or more nodes/containers to a new Docker image.
 The node/containers are gracefully stopped before upgrading them, and then restarted
 with the new image.
@@ -675,10 +681,10 @@ from the deployment YAML files will be used (namely, `arc_consensus:latest` and
 The `image_cl_upgrade` and `image_el_upgrade` fields specify which Docker image
 to use when upgrading nodes with the `upgrade` command.
 
-`image_cl_upgrade`/`image_el_upgrade` are global: `upgrade` switches every
-targeted node to the same upgrade image. The base `image_cl`/`image_el`, by
-contrast, can be overridden per node or per node group to boot a mixed-version
-network from genesis; see
+`image_cl_upgrade`/`image_el_upgrade` are the network-wide defaults: the `upgrade`
+command upgrades every targeted node to the same image unless the node (or one of
+its node groups) overrides it. Both these upgrade images and the base
+`image_cl`/`image_el` can be overridden per node or per node group. See
 [Per-node and per-group images](#per-node-and-per-group-images).
 
 Usage examples:
@@ -946,7 +952,7 @@ Total manifests generated = 9 × `count`.
 
 - Consensus Layer: logging, p2p transport (tcp/quic), value_sync parameters, runtime flavor, pruning, and related options.
 - Execution Layer: txpool, builder, and engine options (within safe ranges).
-- Manifest-level: engine API connection (IPC vs RPC), initial hardfork (e.g. zero6/zero5).
+- Manifest-level: initial hardfork (e.g. zero9/zero8).
 
 Consensus, value_sync, and RPC are always enabled so that `setup` → `start` → `wait height` → `test` works on every generated manifest.
 
@@ -1052,7 +1058,11 @@ subcommand archives node database files (remote) or logs their on-disk paths
 Without `--from`, the start defaults to Prometheus' `headStats.minTime` (the
 current head block start, typically the last ~2 h). Without `--to`, defaults
 to now. Without `--step`, the step is auto-sized to keep the response below
-Prometheus' 11 000-point limit. Archives land in
+Prometheus' 11 000-point limit, and never finer than the server's configured
+scrape interval — so an omitted step doesn't over-sample below the resolution
+the data actually has (which only adds Control Center load). Passing an explicit
+`--step` finer than the scrape interval logs a warning with the estimated
+points-per-metric. Archives land in
 `.quake/metrics/<testnet>/` and `.quake/db/<testnet>/` by default; pass `-o`
 to override. `quake remote download {metrics,db}` is deprecated but kept as a
 backward-compatible alias.
@@ -1073,14 +1083,13 @@ image_cl="${IMAGE_REGISTRY_URL}/arc-consensus:abc123"
 Optional top-level settings:
 - **name**: Name of the test scenario
 - **description**: Description of the test scenario
-- **engine_api_connection**: Connection method between Consensus Layer (CL) and Execution Layer (EL). Valid values: "ipc" (default), "rpc".
 - **image_cl** and **image_el**: Docker images for CL and EL containers. If omitted, defaults to
   - for local mode: `arc_consensus:latest` and `arc_execution:latest`, or
   - for remote mode: `${IMAGE_REGISTRY_URL}/arc-consensus:<version>` and
     `${IMAGE_REGISTRY_URL}/arc-execution:<version>`, where `IMAGE_REGISTRY_URL`
     is taken from the `.env` file (see [Custom Docker images](#custom-docker-images)).
   These are the network-wide defaults; individual nodes or node groups can override them (see [Per-node and per-group images](#per-node-and-per-group-images)).
-- **image_cl_upgrade**, **image_el_upgrade**: Docker images to use when upgrading containers with `quake perturb upgrade`. Required for upgrade scenarios; not supported in remote mode.
+- **image_cl_upgrade**, **image_el_upgrade**: Docker images to use when upgrading containers with `quake perturb upgrade`. Required for upgrade scenarios; not supported in remote mode. Can be overridden per node or node group (see [Per-node and per-group images](#per-node-and-per-group-images)).
 - **group_images**: Per-node-group image overrides, declared as `[group_images.<group>]` with `image_cl`/`image_el` keys. See [Per-node and per-group images](#per-node-and-per-group-images).
 - **node_size**: EC2 instance type for validator/full nodes (e.g. `"m6a.4xlarge"`). Equivalent to
   the `--node-size` CLI flag. See [Instance sizing](#instance-sizing) for available options.
@@ -1165,7 +1174,6 @@ For example:
 
 ```toml
 # Global settings that apply to all nodes
-engine_api_connection = "rpc"  # or "ipc" (default)
 cl.config.log_level = "debug"
 el.config.disable-discovery = true
 
@@ -1214,12 +1222,13 @@ while flags with values use their appropriate types (strings, integers, arrays).
 [el.config]
 http.enable = true
 http.api = ["admin", "net", "eth"]
-engine.persistence-threshold = 5
+engine.persistence-threshold = 32
+engine.persistence-backpressure-threshold = 128
 disable-discovery = true
 
 [nodes.validator1]
 # Per-node config that overrides global and defaults for this node only
-el.config.engine.persistence-threshold = 10
+el.config.engine.persistence-threshold = 40
 el.config.builder.deadline = 5
 
 [nodes.validator2]
@@ -1253,11 +1262,11 @@ The following flags are applied to all nodes by default. They are defined in
 | `http.api` | `["admin", "net", "eth", "web3", "debug", "txpool", "trace", "reth"]` | APIs exposed over HTTP |
 | `ws.enable` | `true` | Enable the WebSocket-RPC server |
 | `ws.api` | `["admin", "net", "eth", "web3", "debug", "txpool", "trace", "reth"]` | APIs exposed over WebSocket |
-| `engine.persistence-threshold` | `0` | Persistence threshold for engine payloads |
-| `engine.memory-block-buffer-target` | `0` | Memory block buffer target |
+| `engine.persistence-threshold` | unset | Persistence threshold for engine payloads. Unset, arc-node-execution's default of 5 applies. `engine.persistence-backpressure-threshold` (default 16) must stay above it |
+| `engine.memory-block-buffer-target` | unset | Memory block buffer target. Unset, reth uses `min(persistence threshold, 5)` |
 | `enable-arc-rpc` | `true` | Enable Arc-specific RPC methods |
 | `rpc.txfeecap` | `1000` | Maximum transaction fee cap |
-| `txpool.nolocals` | `true` | Treat all transactions equally (no local priority) |
+| `txpool.nolocals` | `true` | Slot limit and replacement fee bump apply to every sender. RPC transactions are evicted after peer transactions |
 
 To override a default, simply define the flag in your manifest's global or
 per-node `el.config` section.
@@ -1278,20 +1287,45 @@ set in manifests**. If present, they are silently ignored:
 | `ws.addr` | `0.0.0.0` | `0.0.0.0` | WebSocket-RPC bind address |
 | `ws.origins` | `*` | `*` | WebSocket allowed origins |
 | `metrics` | `0.0.0.0:9001` | `0.0.0.0:9001` | Metrics endpoint |
-| `authrpc.addr` | `0.0.0.0` | `0.0.0.0` | Auth server address to listen on (RPC mode) |
-| `authrpc.port` | `8551` | `8551` | Auth server port to listen on (RPC mode) |
-| `authrpc.jwtsecret` | `/app/assets/jwtsecret` | `/assets/jwtsecret` | JWT secret path (RPC mode) |
-| `ipcdisable` | (set) | (set) | Disable IPC (RPC mode only) |
-| `ipcpath` | `/sockets/reth.ipc` | `/sockets/reth.ipc` | IPC socket path (IPC mode) |
-| `auth-ipc` | (set) | (set) | Enable authenticated IPC (IPC mode) |
-| `auth-ipc.path` | `/sockets/auth.ipc` | `/sockets/auth.ipc` | Auth IPC socket path (IPC mode) |
+| `authrpc.addr` | *(not set)* | *(not set)* | Reserved so a manifest cannot re-expose the Engine API over HTTP |
+| `authrpc.port` | *(not set)* | *(not set)* | Reserved (as above) |
+| `authrpc.jwtsecret` | *(not set)* | *(not set)* | Reserved (as above) |
+| `ipcdisable` | *(not set)* | *(not set)* | Reserved: disabling IPC would break the CL connection |
+| `ipcpath` | `/sockets/reth.ipc` | `/sockets/reth.ipc` | IPC socket path |
+| `consensus-ipcpath` | `/sockets/consensus.ipc` with `consensus_ipc` | `/sockets/consensus.ipc` with `consensus_ipc` | Consensus IPC socket, see below |
+| `auth-ipc` | (set) | (set) | Enable authenticated IPC |
+| `auth-ipc.path` | `/sockets/auth.ipc` | `/sockets/auth.ipc` | Auth IPC socket path |
 | `p2p-secret-key` | `/data/reth/execution-data/nodekey` | `/data/reth/execution-data/nodekey` | Pre-generated secp256k1 key for P2P identity |
 | `trusted-peers` | *(auto-generated)* | *(auto-generated)* | Comma-separated enode URLs of all other nodes |
 
-The IPC vs RPC flags are automatically selected based on the connection mode.
-Use `quake setup --rpc` to switch from IPC (default) to RPC connections between
-the Consensus Layer and Execution Layer. You can also set this in your manifest using
-the `engine_api_connection` top-level key.
+The Consensus Layer and Execution Layer always communicate over IPC. The
+`authrpc.*` and `ipcdisable` flags stay reserved even though the templates no
+longer emit them, so that a manifest cannot put the Engine API back on HTTP.
+
+To move a node's CL onto the EL's dedicated consensus socket, set
+`consensus_ipc = true` under `[nodes.<name>]`. Quake then starts the EL with
+`--consensus-ipcpath=/sockets/consensus.ipc` and points the CL's `--eth-socket`
+there instead of at `--ipcpath`. It defaults to `false`. Every EL image the node
+runs, including its upgrade image, must support `--consensus-ipcpath`.
+
+#### Transaction relays for follow nodes
+
+A follow node sends the raw transactions it receives to the upstreams in `el.config.arc.tx.relays`, tried in the order written. Quake passes the list as `--arc.tx.relays`. On a remote testnet, Quake rewrites each `{peer}_el` host to that peer's VPC IP and leaves other URLs unchanged.
+
+```toml
+[nodes.arc-node]
+follow = true
+el.config.arc.tx.relays = ["http://full-p2p_el:8545", "http://validator1_el:8545"]
+```
+
+Quake no longer accepts `el.config.rpc.forwarder`, and a manifest that sets it fails to load. Replace the string with a one-element array:
+
+```toml
+# Before
+el.config.rpc.forwarder = "http://full-p2p_el:8545"
+# After
+el.config.arc.tx.relays = ["http://full-p2p_el:8545"]
+```
 
 #### Examples
 
@@ -1311,7 +1345,8 @@ txpool.nolocals = false
 ```toml
 [nodes.validator1]
 # This node uses a custom persistence threshold
-el.config.engine.persistence-threshold = 10
+el.config.engine.persistence-threshold = 40
+el.config.engine.persistence-backpressure-threshold = 80
 el.config.builder.deadline = 5
 
 [nodes.validator2]
@@ -1324,18 +1359,19 @@ el.config.builder.deadline = 5
 # Global: disable discovery for all nodes
 [el.config]
 disable-discovery = true
-engine.persistence-threshold = 5
+engine.persistence-threshold = 32
+engine.persistence-backpressure-threshold = 128
 
 [nodes.validator1]
 # Override: re-enable discovery for this node
 el.config.disable-discovery = false
 
 [nodes.validator2]
-# Uses global config (discovery disabled, threshold=5)
+# Uses global config (discovery disabled, threshold=32)
 
 [nodes.full1]
 # Override: different persistence threshold
-el.config.engine.persistence-threshold = 20
+el.config.engine.persistence-threshold = 64
 ```
 
 > [!NOTE]
@@ -1396,6 +1432,51 @@ cl_voting_power = 1000
 ```
 
 If `cl_voting_power` is specified for any validator, it must be specified for all validators (all-or-nothing). This prevents accidental power imbalances where one validator silently defaults to 20 while others are set to much higher values. Non-validator nodes ignore this field.
+
+### Genesis Protocol Parameters
+
+Two top-level manifest fields control genesis-time `ProtocolConfig` values. Both are optional — omitting them keeps the built-in defaults.
+
+#### `block_gas_limit`
+
+Overrides the gas limit written into the genesis block header and `ProtocolConfig.feeParams.blockGasLimit`. Default: `30_000_000`.
+
+```toml
+block_gas_limit = 60_000_000
+
+[nodes.validator1]
+[nodes.validator2]
+```
+
+#### `[consensus_params]`
+
+Overrides any subset of the eight BFT timeout fields in `ProtocolConfig.consensusParams`. Omitted fields keep their defaults. Values are in milliseconds.
+
+| Field | Default |
+|-------|---------|
+| `timeout_propose_ms` | `3000` |
+| `timeout_propose_delta_ms` | `500` |
+| `timeout_prevote_ms` | `1000` |
+| `timeout_prevote_delta_ms` | `500` |
+| `timeout_precommit_ms` | `1000` |
+| `timeout_precommit_delta_ms` | `500` |
+| `timeout_rebroadcast_ms` | `5000` |
+| `target_block_time_ms` | `500` |
+
+```toml
+[consensus_params]
+target_block_time_ms = 100
+timeout_propose_ms = 1000
+
+[nodes.validator1]
+[nodes.validator2]
+```
+
+> [!NOTE]
+> Both fields are genesis-time settings. Changing them requires re-running
+> `quake setup` (which regenerates the genesis file) and starting a fresh
+> chain. Quake automatically incorporates any change into the genesis cache
+> key, so a different value always triggers regeneration.
 
 ### Node Groups and Persistent Peers
 
@@ -1461,18 +1542,20 @@ Note: A node is automatically excluded from its own persistent peers list.
 ### Per-node and per-group images
 
 By default every node runs the global `image_cl`/`image_el` (see
-[Basic Structure](#basic-structure)). You can override the base image for
-individual nodes or whole node groups, which boots a **mixed-version network
-from genesis** without a rolling `perturb upgrade`. Useful for cross-version
-consensus testing, pre-rollout validation, and reproducing version skew.
+[Basic Structure](#basic-structure)). You can override both the **base** images
+(`image_cl`/`image_el`) — which boots a **mixed-version network from genesis**
+without a rolling `perturb upgrade` — and the **upgrade** images
+(`image_cl_upgrade`/`image_el_upgrade`, the target of `perturb upgrade`), for
+individual nodes or whole node groups. Useful for cross-version consensus
+testing, pre-rollout validation, and reproducing version skew.
 
-- **Per node:** set `image_cl`/`image_el` under a `[nodes.<name>]` section.
+- **Per node:** set the keys under a `[nodes.<name>]` section.
 - **Per group:** set them under `[group_images.<group>]`, keyed by any node
   group (custom or a built-in such as `ALL_VALIDATORS`); applied to every member.
 
 Precedence, lowest to highest: **global image < node-group override < per-node
-override**. A node covered by two image-declaring groups for the same layer is
-rejected as ambiguous.
+override**, applied independently for each key. A node covered by two
+image-declaring groups for the same layer is rejected as ambiguous.
 
 ```toml
 image_cl = "arc_consensus:latest"   # global base images
@@ -1492,12 +1575,28 @@ image_el = "${IMAGE_REGISTRY_URL}/arc-execution:0.6.0"
 image_el = "${IMAGE_REGISTRY_URL}/arc-execution:0.6.0"  # inline override wins
 ```
 
+The **upgrade** images resolve the same way, via `image_cl_upgrade`/
+`image_el_upgrade` under `[nodes.<name>]` or `[group_images.<group>]`. A node
+must define **both** upgrade layers or neither. A partial result (one layer set, the
+other unset) is rejected at startup, so a node never upgrades on only one layer.
+Upgrade images are local-mode only.
+
+```toml
+image_cl_upgrade = "arc_consensus:new"   # global upgrade images
+image_el_upgrade = "arc_execution:new"
+
+[nodes.validator1]                       # upgrades to the global images above
+[nodes.validator2]
+# validator2 upgrades to a different image than the rest of the network
+image_cl_upgrade = "arc_consensus:other"
+image_el_upgrade = "arc_execution:other"
+```
+
 **Compatibility (operator's responsibility).** Every image in a mixed network
 must agree on genesis state, the hardfork schedule, and on-disk db format. Quake
 enforces only `arc_consensus >= v0.5.0` and, in remote mode, a `ghcr.io/`
 registry for each image; genesis or db mismatches are not caught statically and
-fail loudly at startup. The base image is per-node, while the
-`image_cl_upgrade`/`image_el_upgrade` used by `perturb upgrade` stay global.
+fail loudly at startup.
 
 A worked example ships at
 [`scenarios/mixed-version.toml`](scenarios/mixed-version.toml).
@@ -1870,6 +1969,14 @@ Example setup for GitHub Container Registry (ghcr.io):
    GITHUB_USER=<github-username>
    GITHUB_TOKEN=<github-classic-token>
    ```
+
+#### Use CI-built images locally (skip the compile)
+
+Quake pulls any `ghcr.io/...` image ref rather than building it from source (see
+`crates/quake/src/build.rs`). Point `image_cl` and `image_el` at published tags in
+your manifest, or use the ready-made `crates/quake/scenarios/localdev-ghcr.toml`
+scenario, which reads `IMAGE_REGISTRY_URL` and `QUAKE_IMAGE_TAG` from the
+environment.
 
 #### Step-by-step: build locally and deploy to remote
 
@@ -2323,12 +2430,15 @@ TODO: more testing scenarios to come
 
 ### Running tests
 
-Run all tests (except excluded groups: `validation`, `health`, `validator_set`, `perf`):
+Run all tests except the default-excluded ones. Tests opt out at their definition
+site with `default_exclude = true` on `#[quake_test]`.
+`quake test --dry-run` lists exactly what a bare `quake test` runs; compare it
+against `quake test '*:*' --dry-run` to see which tests are opted out:
 ```bash
 ./quake test
 ```
 
-Run an excluded group explicitly:
+Run a default-excluded test explicitly:
 ```bash
 ./quake test perf:block_time
 ./quake test validation:basic
@@ -2369,8 +2479,11 @@ Run multiple specific tests:
 
 **List tests without running** - Use `--dry-run` to see which tests would be executed:
 ```bash
-# List all available test groups and tests
+# List the tests a bare `quake test` would run
 ./quake test --dry-run
+
+# List every registered test, default-excluded ones included
+./quake test '*:*' --dry-run
 
 # List tests in a specific group
 ./quake test probe --dry-run
@@ -2393,6 +2506,7 @@ Configure RPC timeout for tests (default is 1 second):
 **net** - Network peer validation:
 - `peer_count` - Ensures all nodes have at least one peer connection
 - `cl_persistent_peers` - Verifies that persistent peers defined in the manifest are actually connected
+- `cl_peer_stability` - Samples every node's CL `/network-state` each second for `duration_s` (default 300) after waiting up to `settle_s` (default 60) for links to come up, and fails if any configured CL persistent peer is ever disconnected or any node logs a validator proof rejection. Excluded from the default run; needs a local testnet, since it reads CL log files (`quake test net:cl_peer_stability --set duration_s=300`)
 
 **infra** - Substrate-level readiness checks (excluded from the default `quake test` run):
 - `latency_emulation` - Verifies the `tc netem` rules inside each node's CL and EL containers
@@ -2497,4 +2611,6 @@ Our CI workflow runs this script every night with:
 ./scripts/scenarios/nightly-chaos-testing.sh crates/quake/scenarios/nightly-chaos-testing.toml 3600 1000
 ```
 Which loads the network for 3600s (1 hour) at a 1000tx/s rate, while continuously
-running chaos testing.
+running chaos testing. After the chaos/load phase, the script waits for rounds and
+sync to recover, then hard-fails unless `quake test health:stability` and
+`quake test validation:basic` both pass.

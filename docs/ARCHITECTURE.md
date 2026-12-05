@@ -47,7 +47,7 @@ graph TB
     end
 
     subgraph "Engine API Boundary"
-        EngineAPI[Engine API<br/>IPC or HTTP/RPC]
+        EngineAPI[Engine API<br/>IPC]
     end
 
     subgraph "Execution Layer (Reth-based)"
@@ -233,6 +233,7 @@ Custom precompiles are defined in [crates/precompiles/src/](../crates/precompile
 - **System Accounting** (`0x1800..0002`) - Gas fee ring buffer
 - **Call From** (`0x1800..0003`) - Plumbing to support native batch and memo txns.
 - **PQ Signature Verify** (`0x1800..0004`) - Post-quantum SLH-DSA-SHA2-128s verification.
+- **Ed25519 Signature Verify** (`0x1800..0006`) - ZIP-215 Ed25519 verification that accepts only canonical prime-order keys. Active from the Zero9 hardfork.
 
 ### Transaction Pool
 

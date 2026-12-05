@@ -16,5 +16,6 @@
 
 //! Prometheus metrics shared across Arc node crates.
 
+pub mod blocklist;
 pub mod denylist;
 pub mod validator_set;

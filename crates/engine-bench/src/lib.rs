@@ -18,6 +18,7 @@
 
 mod bench;
 pub mod cli;
+mod rpc;
 pub use bench::new_payload_fcu;
 
 use cli::Command;

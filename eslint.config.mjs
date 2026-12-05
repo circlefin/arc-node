@@ -68,4 +68,18 @@ export default tseslint.config(
       '@typescript-eslint/require-await': 'off',
     },
   },
+  {
+    files: ['tests/**/*.ts'],
+    rules: {
+      // viem's send and write calls resolve once the node accepts the transaction, not once it is mined.
+      'no-restricted-syntax': [
+        'error',
+        {
+          selector:
+            'ExpressionStatement > AwaitExpression > CallExpression:matches([callee.property.name=/^(sendTransaction|sendRawTransaction|writeContract|deployContract)$/], [callee.object.property.name="write"])',
+          message: 'Wait for the receipt, e.g. `.then(ReceiptVerifier.waitSuccess)`.',
+        },
+      ],
+    },
+  },
 )

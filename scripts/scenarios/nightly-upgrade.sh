@@ -23,6 +23,8 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 cd "$REPO_ROOT"
+# shellcheck source=scripts/scenarios/lib/post_perturbation_gates.sh
+source "$SCRIPT_DIR/lib/post_perturbation_gates.sh"
 
 echo "=== Nightly Upgrade Test Script ==="
 echo "Repository root: $REPO_ROOT"
@@ -31,7 +33,15 @@ echo "Repository root: $REPO_ROOT"
 SCENARIO="${1:-crates/quake/scenarios/nightly-upgrade.toml}"
 LOAD_DURATION="${2:-90}"
 LOAD_RATE="${3:-100}"
-NEXT_HARDFORK_NAME="${4:-zero8}"
+NEXT_HARDFORK_NAME="${4:-zero9}"
+# "none" skips scheduling a hardfork, for images that predate the default one.
+if [ "$NEXT_HARDFORK_NAME" = "none" ]; then
+  NEXT_HARDFORK_NAME=""
+fi
+# Once this many validators run the upgraded image, hold the mixed network for a soak period
+# and require every CL persistent peer link to stay up.
+SPLIT_UPGRADED_VALIDATORS=2
+SPLIT_SOAK_SECONDS="${SPLIT_SOAK_SECONDS:-300}"
 UPGRADE_TO_HARDFORK_BLOCKS=60      # block-based hardfork: activate this many blocks ahead
 UPGRADE_TO_HARDFORK_SECONDS=60     # timestamp-based hardfork: activate this many seconds ahead
 UPGRADE_TO_OSAKA_SECONDS=300       # osakaTime is always timestamp-patched; activate this many seconds ahead
@@ -52,24 +62,56 @@ echo "  Load duration: ${LOAD_DURATION}s"
 echo "  Load rate: ${LOAD_RATE} tx/s"
 echo "  Next hardfork name: ${NEXT_HARDFORK_NAME:-none}"
 echo "  Next hardfork kind: ${HARDFORK_KIND}"
+echo "  Split soak: ${SPLIT_SOAK_SECONDS}s with ${SPLIT_UPGRADED_VALIDATORS} validators upgraded"
+
+RESULTS_DIR="target/test-results"
 
 # Step 1: Build
-echo "[1/9] Building (genesis, Docker images, quake)..."
+echo "[1/10] Building (genesis, Docker images, quake)..."
 make genesis
 make build-docker
 cargo build -p quake
 QUAKE="./target/debug/quake"
 
 # Step 2: Clean up using quake
-echo "[2/9] Running quake cleanup..."
+echo "[2/10] Running quake cleanup..."
 $QUAKE -f "$SCENARIO" clean 2>/dev/null || true
 
 # Step 3: Create test results directory
-echo "[3/9] Creating test results directory..."
-mkdir -p target/test-results
+echo "[3/10] Creating test results directory..."
+mkdir -p "$RESULTS_DIR"
+INVALID_PAYLOADS_LOG="$RESULTS_DIR/invalid_payloads.txt"
+PEER_STABILITY_LOG="$RESULTS_DIR/peer_stability.txt"
+: > "$INVALID_PAYLOADS_LOG"
+: > "$PEER_STABILITY_LOG"
+
+# Run `quake test <args>` and append its output and a PASS/FAIL line for <label> to <log>.
+# The run's verdict is read back from the log at the end.
+record_check() {
+  local log="$1" label="$2"
+  shift 2
+  echo "=== $label" >> "$log"
+  if $QUAKE test "$@" >> "$log" 2>&1; then
+    echo "PASS $label" >> "$log"
+  else
+    echo "FAIL $label" >> "$log"
+    echo "[$(date)] ✗ quake test $1 failed ($label), see $log"
+  fi
+}
+
+# A check log fails the run if it recorded a failure, or never recorded a pass.
+check_log_failed() {
+  grep -q '^FAIL' "$1" || ! grep -q '^PASS' "$1"
+}
+
+# Record whether any node has counted an invalid payload. The counter resets when a
+# consensus process restarts, so this runs before every CL restart and once at the end.
+check_invalid_payloads() {
+  record_check "$INVALID_PAYLOADS_LOG" "$1" health:invalid_payloads
+}
 
 # Step 4: Setup testnet
-echo "[4/9] Setting up testnet..."
+echo "[4/10] Setting up testnet..."
 $QUAKE -f "$SCENARIO" setup
 
 # Set directory permissions for non-root containers
@@ -89,21 +131,21 @@ echo "Directory permissions after chmod:"
 ls -la "$QUAKE_DIR"/validator1/
 
 # Step 5: Start testnet
-echo "[5/9] Starting testnet..."
+echo "[5/10] Starting testnet..."
 $QUAKE start
 
 # Step 6: Wait for network to stabilize
 # Timeout needs to be generous because CL nodes may crash-loop while EL finishes
 # its latency emulation setup, then need time to catch up once EL is ready.
-echo "[6/9] Waiting for network to stabilize..."
+echo "[6/10] Waiting for network to stabilize..."
 $QUAKE wait height 10 --timeout 120
 
 # Step 7: Run parallel tests
-echo "[7/9] Running parallel load testing and rolling upgrade..."
+echo "[7/10] Running parallel load testing and rolling upgrade..."
 
 # Start load test in background
 echo "Starting load test (${LOAD_DURATION}s @ ${LOAD_RATE} tx/s)..."
-$QUAKE load -t "$LOAD_DURATION" -r "$LOAD_RATE" --show-pool-status --reconnect-attempts=5 --reconnect-period=10s 2>&1 | tee target/test-results/load_results.txt &
+$QUAKE load -t "$LOAD_DURATION" -r "$LOAD_RATE" --show-pool-status --reconnect-attempts=5 --reconnect-period=10s 2>&1 | tee "$RESULTS_DIR/load_results.txt" &
 LOAD_PID=$!
 echo "Load test PID: $LOAD_PID"
 
@@ -113,8 +155,10 @@ sleep 10
 # Start rolling upgrade
 echo "Starting rolling upgrade of all validators..."
 {
+  UPGRADED=0
   for node in validator1 validator2 validator3 validator4 validator5; do
     echo "[$(date)] ===== Upgrading $node ====="
+    check_invalid_payloads "before upgrading $node"
 
     if $QUAKE perturb upgrade "$node"; then
       echo "[$(date)] ✓ Successfully upgraded $node"
@@ -127,18 +171,27 @@ echo "Starting rolling upgrade of all validators..."
     if $QUAKE wait rounds --timeout 60; then
       echo "[$(date)] ✓ Consensus rounds settled after upgrading $node"
     else
-      echo "[$(date)] ⚠ WARNING: Consensus rounds did not settle after upgrading $node"
+      echo "[$(date)] ✗ ERROR: Consensus rounds did not settle after upgrading $node"
+      exit 1
     fi
 
     echo "[$(date)] Waiting for nodes to sync after upgrading $node..."
     if $QUAKE wait sync --timeout 60 --max-retries 10; then
       echo "[$(date)] ✓ Nodes synced after upgrading $node"
     else
-      echo "[$(date)] ⚠ WARNING: Nodes did not sync after upgrading $node"
+      echo "[$(date)] ✗ ERROR: Nodes did not sync after upgrading $node"
+      exit 1
+    fi
+
+    UPGRADED=$((UPGRADED + 1))
+    if [ "$UPGRADED" -eq "$SPLIT_UPGRADED_VALIDATORS" ]; then
+      echo "[$(date)] ===== Holding the split with $UPGRADED validators upgraded for ${SPLIT_SOAK_SECONDS}s ====="
+      record_check "$PEER_STABILITY_LOG" "split after upgrading $node" \
+        net:cl_peer_stability --set "duration_s=$SPLIT_SOAK_SECONDS"
     fi
   done
   echo "[$(date)] ===== All upgrades completed ====="
-} 2>&1 | tee target/test-results/upgrade_results.txt &
+} 2>&1 | tee "$RESULTS_DIR/upgrade_results.txt" &
 UPGRADE_PID=$!
 echo "Upgrade test PID: $UPGRADE_PID"
 
@@ -161,7 +214,7 @@ UPGRADE_EXIT=$?
 # Step 8: Schedule the next hardfork at a future point and restart EL nodes so they
 # pick up the patched genesis. The patch key (`zeroNBlock` vs `zeroNTime`) and the
 # activation value are both chosen by HARDFORK_KIND set above.
-echo "[8/9] Setting hardfork activation and restarting execution nodes..."
+echo "[8/10] Setting hardfork activation and restarting execution nodes..."
 get_block_height() {
   cast block-number --rpc-url http://localhost:8545
 }
@@ -194,6 +247,7 @@ fi
 # validator — crashes the CL. Stopping every CL upfront avoids this.
 echo "Restarting all nodes..."
 {
+  check_invalid_payloads "before stopping all CL nodes"
   echo "[$(date)] ===== Stopping all CL nodes ====="
   $QUAKE stop validator1_cl_u validator2_cl_u validator3_cl_u validator4_cl_u validator5_cl_u
   echo "[$(date)] ✓ All CL nodes stopped"
@@ -220,6 +274,7 @@ echo "Restarting all nodes..."
       exit 1
     fi
 
+    # Warning only: sync cannot complete until every CL is running again.
     echo "[$(date)] Waiting for nodes to sync after restarting $node..."
     if $QUAKE wait sync --timeout 60 --max-retries 10; then
       echo "[$(date)] ✓ Nodes synced after restarting $node"
@@ -233,22 +288,24 @@ echo "Restarting all nodes..."
   if $QUAKE wait rounds --timeout 60; then
     echo "[$(date)] ✓ Consensus rounds settled after restarting all nodes"
   else
-    echo "[$(date)] ⚠ WARNING: Consensus rounds did not settle after restarting all nodes"
+    echo "[$(date)] ✗ ERROR: Consensus rounds did not settle after restarting all nodes"
+    exit 1
   fi
 
   echo "[$(date)] Waiting for nodes to sync..."
   if $QUAKE wait sync --timeout 120 --max-retries 10; then
     echo "[$(date)] ✓ All nodes are synced"
   else
-    echo "[$(date)] ⚠ WARNING: Timeout waiting for nodes to sync"
+    echo "[$(date)] ✗ ERROR: Timeout waiting for nodes to sync"
+    exit 1
   fi
   echo "[$(date)] ===== All restarts completed ====="
-} 2>&1 | tee target/test-results/restart_results.txt &
+} 2>&1 | tee "$RESULTS_DIR/restart_results.txt" &
 RESTART_PID=$!
 echo "Restart test PID: $RESTART_PID"
 
 # Step 9: Wait for tests to complete
-echo "[9/9] Waiting for tests to complete..."
+echo "[9/10] Waiting for tests to complete..."
 MONITOR_COUNT=0
 while kill -0 $LOAD_PID 2>/dev/null || kill -0 $RESTART_PID 2>/dev/null ; do
   sleep 10
@@ -312,34 +369,67 @@ if [ -n "$NEXT_HARDFORK_NAME" ]; then
   done
 fi
 
+check_invalid_payloads "end of run"
+INVALID_PAYLOADS_EXIT=0
+if check_log_failed "$INVALID_PAYLOADS_LOG"; then
+  INVALID_PAYLOADS_EXIT=1
+fi
+PEER_STABILITY_EXIT=0
+if check_log_failed "$PEER_STABILITY_LOG"; then
+  PEER_STABILITY_EXIT=1
+fi
+
 echo "=== Test Completion Summary ==="
 echo "Load test exit code: $LOAD_EXIT"
 echo "Upgrade test exit code: $UPGRADE_EXIT"
 echo "Restart test exit code: $RESTART_EXIT"
+echo "Invalid payload check exit code: $INVALID_PAYLOADS_EXIT"
+echo "Peer stability check exit code: $PEER_STABILITY_EXIT"
 if [ -n "$NEXT_HARDFORK_NAME" ]; then
   echo "Hardfork $NEXT_HARDFORK_NAME applied: $HARDFORK_APPLIED"
 fi
 
 # Collect final state
 echo "=== Final Network State ==="
-$QUAKE info heights --number 3 | tee target/test-results/final_heights.txt
+$QUAKE info heights --number 3 | tee "$RESULTS_DIR/final_heights.txt"
 
 # Show results summary
 echo "=== Load Test Summary ==="
-grep -E "SUCCESS|FAILED|total|rate|transactions" target/test-results/load_results.txt | tail -20 || true
+grep -E "SUCCESS|FAILED|total|rate|transactions" "$RESULTS_DIR/load_results.txt" | tail -20 || true
 
 echo "=== Upgrade Test Summary ==="
-grep -E "Successfully upgraded" target/test-results/upgrade_results.txt || true
-SUCCESSFUL_UPGRADES=$(grep -c "Successfully upgraded" target/test-results/upgrade_results.txt || echo "0")
+grep -E "Successfully upgraded" "$RESULTS_DIR/upgrade_results.txt" || true
+SUCCESSFUL_UPGRADES=$(grep -c "Successfully upgraded" "$RESULTS_DIR/upgrade_results.txt" || echo "0")
 echo "Successful upgrades: $SUCCESSFUL_UPGRADES / 5"
 
 echo "=== Restart Test Summary ==="
-grep -E "Successfully restarted" target/test-results/restart_results.txt || true
-SUCCESSFUL_RESTARTS=$(grep -c "Successfully restarted" target/test-results/restart_results.txt || echo "0")
+grep -E "Successfully restarted" "$RESULTS_DIR/restart_results.txt" || true
+SUCCESSFUL_RESTARTS=$(grep -c "Successfully restarted" "$RESULTS_DIR/restart_results.txt" || echo "0")
 echo "Successful restarts: $SUCCESSFUL_RESTARTS / 10"
 
+UPGRADE_OK=0
+if [ "$LOAD_EXIT" -eq 0 ] && [ "$UPGRADE_EXIT" -eq 0 ] && [ "$RESTART_EXIT" -eq 0 ] && [ "$INVALID_PAYLOADS_EXIT" -eq 0 ] && { [ -z "$NEXT_HARDFORK_NAME" ] || [ "$HARDFORK_APPLIED" -eq 0 ]; }; then
+  UPGRADE_OK=1
+fi
+
+GATES_OK=0
+if [ "$UPGRADE_OK" -eq 1 ]; then
+  echo "[10/10] Post-upgrade recovery gates..."
+  if run_post_perturbation_gates "$RESULTS_DIR" "upgrade" --skip-waits -- "$QUAKE"; then
+    GATES_OK=1
+  fi
+else
+  echo "Skipping post-upgrade recovery gates because upgrade/load/restart/hardfork/invalid-payloads did not complete successfully"
+fi
+
+echo "=== Invalid Payload Checkpoints ==="
+grep -E '^(PASS|FAIL) ' "$INVALID_PAYLOADS_LOG" || true
+
+echo "=== Peer Stability During Split ==="
+cat "$PEER_STABILITY_LOG"
+
 # Final status
-if [ $LOAD_EXIT -eq 0 ] && [ $UPGRADE_EXIT -eq 0 ] && [ $RESTART_EXIT -eq 0 ] && [ -z "$NEXT_HARDFORK_NAME" -o "$HARDFORK_APPLIED" -eq 0 ]; then
+if [ "$UPGRADE_OK" -eq 1 ] && [ "$GATES_OK" -eq 1 ] && [ "$PEER_STABILITY_EXIT" -eq 0 ]; then
   echo "✓ SUCCESS: All tests completed successfully!"
   exit 0
 else

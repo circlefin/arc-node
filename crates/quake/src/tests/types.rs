@@ -17,7 +17,7 @@
 //! Type definitions for the test framework
 
 use color_eyre::eyre::{bail, Result};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
 
@@ -222,6 +222,9 @@ pub(crate) struct TestRegistration {
     pub(crate) name: &'static str,
     pub(crate) test_fn: TestFn,
     pub(crate) disabled: bool,
+    /// Skip on a bare `quake test`. Unlike `disabled`, the test stays in the
+    /// registry and still runs when named explicitly or matched by a pattern.
+    pub(crate) default_exclude: bool,
 }
 
 inventory::collect!(TestRegistration);
@@ -246,17 +249,24 @@ impl TestGroup {
 /// Registry of all test groups
 pub(crate) struct TestRegistry {
     groups: HashMap<String, TestGroup>,
+    /// `"group:name"` keys for tests that set `default_exclude`.
+    default_excluded: HashSet<String>,
 }
 
 impl TestRegistry {
     pub fn new() -> Self {
         let mut groups: HashMap<String, TestGroup> = HashMap::new();
+        let mut default_excluded = HashSet::new();
 
         // Collect all test registrations from the inventory
         for registration in inventory::iter::<TestRegistration> {
             // Skip disabled tests
             if registration.disabled {
                 continue;
+            }
+
+            if registration.default_exclude {
+                default_excluded.insert(format!("{}:{}", registration.group, registration.name));
             }
 
             let group = groups
@@ -266,11 +276,27 @@ impl TestRegistry {
             group.add_test(registration.name, registration.test_fn);
         }
 
-        Self { groups }
+        Self {
+            groups,
+            default_excluded,
+        }
     }
 
     pub fn get_group(&self, name: &str) -> Option<&TestGroup> {
         self.groups.get(name)
+    }
+
+    /// Drops tests marked `default_exclude` from a matched map, then any group
+    /// left empty.
+    pub fn retain_default_run(&self, matched: &mut HashMap<String, Vec<String>>) {
+        matched.retain(|group, tests| {
+            tests.retain(|test| {
+                !self
+                    .default_excluded
+                    .contains(&format!("{}:{}", group, test))
+            });
+            !tests.is_empty()
+        });
     }
 
     /// Returns an iterator over group names.
@@ -293,5 +319,46 @@ impl TestRegistry {
 impl Default for TestRegistry {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn noop_test<'a>(
+        _testnet: &'a Testnet,
+        _factory: &'a RpcClientFactory,
+        _params: &'a TestParams,
+    ) -> TestResult<'a> {
+        Box::pin(async { Ok(()) })
+    }
+
+    #[test]
+    fn default_run_drops_excluded_tests_and_emptied_groups() {
+        let mut mixed = TestGroup::new();
+        mixed.add_test("kept", noop_test);
+        mixed.add_test("dropped", noop_test);
+        let mut solo = TestGroup::new();
+        solo.add_test("only", noop_test);
+
+        let registry = TestRegistry {
+            groups: HashMap::from([("mixed".to_string(), mixed), ("solo".to_string(), solo)]),
+            default_excluded: HashSet::from(["mixed:dropped".to_string(), "solo:only".to_string()]),
+        };
+
+        let mut matched = HashMap::from([
+            (
+                "mixed".to_string(),
+                vec!["kept".to_string(), "dropped".to_string()],
+            ),
+            ("solo".to_string(), vec!["only".to_string()]),
+        ]);
+        registry.retain_default_run(&mut matched);
+
+        assert_eq!(
+            matched,
+            HashMap::from([("mixed".to_string(), vec!["kept".to_string()])])
+        );
     }
 }

@@ -98,7 +98,7 @@ use std::fmt::Write as _;
 use std::time::Duration;
 
 use chrono::Utc;
-use color_eyre::eyre::{bail, Result};
+use color_eyre::eyre::Result;
 use tracing::info;
 
 use url::Url;
@@ -195,7 +195,7 @@ struct HealthSection {
     nodes: Vec<HealthEntry>,
     max_decisions: i64,
     any_round_gt0: bool,
-    any_restarts: bool,
+    any_finalization_rejected: bool,
     any_sync_behind: bool,
     passed: bool,
     failures: Vec<String>,
@@ -205,8 +205,10 @@ struct HealthEntry {
     name: String,
     decisions: i64,
     round_gt0: i64,
-    restarts: i64,
+    finalization_rejected: bool,
     sync_behind: i64,
+    /// A counter went backwards: the node restarted during the window.
+    counters_reset: bool,
     /// Per-node result from `check_health_deltas` (same rules as pass/fail for Health).
     passed: bool,
     /// Short explanation (same as `CheckResult::message` in arc-checks).
@@ -260,6 +262,17 @@ fn skipped_sanity_section(detail: impl Into<String>) -> SanitySection {
         }],
         passed: true,
         failures: Vec::new(),
+    }
+}
+
+fn failed_mesh_section(detail: impl Into<String>) -> MeshSection {
+    let detail = detail.into();
+    MeshSection {
+        entries: Vec::new(),
+        max_hops: 0,
+        max_duplicate_pct: 0.0,
+        passed: false,
+        failures: vec![detail],
     }
 }
 
@@ -379,12 +392,8 @@ async fn collect_report_data(
 
     // ── Health baseline ─────────────────────────────────────────────
     let metrics_urls = testnet.nodes_metadata.all_consensus_metrics_urls();
-    let raw_before = arc_checks::fetch_all_metrics(&metrics_urls).await;
+    let raw_before = arc_checks::fetch_all_text(&metrics_urls).await;
     let mut health_before = arc_checks::parse_all_health_metrics(&raw_before);
-
-    if health_before.is_empty() {
-        bail!("No health metrics collected from any node (scrape 1)");
-    }
     crate::util::assign_node_groups(
         health_before
             .iter_mut()
@@ -414,12 +423,8 @@ async fn collect_report_data(
     }
 
     // ── Health scrape 2 ─────────────────────────────────────────────
-    let raw_after = arc_checks::fetch_all_metrics(&metrics_urls).await;
+    let raw_after = arc_checks::fetch_all_text(&metrics_urls).await;
     let mut health_after = arc_checks::parse_all_health_metrics(&raw_after);
-
-    if health_after.is_empty() {
-        bail!("No health metrics collected from any node (scrape 2)");
-    }
     crate::util::assign_node_groups(
         health_after
             .iter_mut()
@@ -427,7 +432,14 @@ async fn collect_report_data(
         &testnet.manifest.nodes,
     );
 
-    let health_section = build_health_section(&health_before, &health_after);
+    let mut health_section = build_health_section(&health_before, &health_after);
+    let expected_names: Vec<&str> = metrics_urls.iter().map(|(name, _)| name.as_str()).collect();
+    fail_unscraped_health_nodes(
+        &mut health_section,
+        &expected_names,
+        &raw_before,
+        &raw_after,
+    );
 
     // ── Performance ─────────────────────────────────────────────────
     let perf_section = build_perf_section(&raw_before, &raw_after, testnet, p50_ms, p99_ms);
@@ -602,7 +614,7 @@ fn build_health_section(
 
     let mut max_decisions = 0i64;
     let mut any_round_gt0 = false;
-    let mut any_restarts = false;
+    let mut any_finalization_rejected = false;
     let mut any_sync_behind = false;
     let mut nodes = Vec::new();
 
@@ -612,8 +624,8 @@ fn build_health_section(
         if round_gt0 > 0 {
             any_round_gt0 = true;
         }
-        if d.delta_height_restarts > 0 {
-            any_restarts = true;
+        if d.finalization_rejected {
+            any_finalization_rejected = true;
         }
         if d.delta_sync_fell_behind > 0 {
             any_sync_behind = true;
@@ -628,8 +640,9 @@ fn build_health_section(
             name: d.name.clone(),
             decisions: d.delta_decisions,
             round_gt0,
-            restarts: d.delta_height_restarts,
+            finalization_rejected: d.finalization_rejected,
             sync_behind: d.delta_sync_fell_behind,
+            counters_reset: d.counters_reset(),
             passed,
             check_detail,
         });
@@ -646,10 +659,44 @@ fn build_health_section(
         nodes,
         max_decisions,
         any_round_gt0,
-        any_restarts,
+        any_finalization_rejected,
         any_sync_behind,
         passed: report.passed(),
         failures,
+    }
+}
+
+/// Fails `health` for every expected node that has no parsed health row.
+///
+/// `parse_all_health_metrics` skips a body that is not a consensus health sample,
+/// so a missing sample leaves no row to patch.
+fn fail_unscraped_health_nodes(
+    health: &mut HealthSection,
+    expected: &[&str],
+    raw_before: &[(String, String)],
+    raw_after: &[(String, String)],
+) {
+    let sampled = |raw: &[(String, String)], name: &str| {
+        raw.iter().any(|(n, body)| {
+            n.as_str() == name && arc_checks::required_health_sample_error(body).is_none()
+        })
+    };
+
+    for name in expected {
+        if health.nodes.iter().any(|n| n.name == *name) {
+            continue;
+        }
+        let which = match (sampled(raw_before, name), sampled(raw_after, name)) {
+            (false, false) => "both scrapes",
+            (false, true) => "first scrape",
+            (true, false) => "second scrape",
+            (true, true) => "unpaired scrapes",
+        };
+        info!("⚠ {name}: no consensus metrics ({which})");
+        health
+            .failures
+            .push(format!("{name}: no consensus metrics ({which})"));
+        health.passed = false;
     }
 }
 
@@ -750,7 +797,9 @@ async fn build_mesh_section(testnet: &Testnet) -> Result<MeshSection> {
     let raw_metrics = fetch_mesh_metrics(&metrics_urls).await;
     let nodes_data = crate::mesh::parse_and_classify_metrics(&raw_metrics, &testnet.manifest.nodes);
     if nodes_data.is_empty() {
-        bail!("No mesh metrics collected from any node");
+        return Ok(failed_mesh_section(
+            "No mesh metrics collected from any node",
+        ));
     }
 
     let analysis = analyze(&nodes_data);
@@ -852,7 +901,7 @@ fn render_node_versions_summary(out: &mut String, versions: &[NodeVersion]) {
     }
 
     let mut sorted: Vec<_> = groups.into_iter().collect();
-    sorted.sort_by(|a, b| b.1.len().cmp(&a.1.len()));
+    sorted.sort_by_key(|b| std::cmp::Reverse(b.1.len()));
 
     let ((maj_arc, maj_reth), maj_nodes) = sorted.remove(0);
     let _ = writeln!(
@@ -1223,11 +1272,19 @@ fn format_health_summary(health: &HealthSection) -> String {
     } else {
         parts.push("all round-0".into());
     }
-    if health.any_restarts {
-        let count = health.nodes.iter().filter(|n| n.restarts > 0).count();
-        parts.push(format!("{count} node(s) restarted"));
+    if health.any_finalization_rejected {
+        let count = health
+            .nodes
+            .iter()
+            .filter(|n| n.finalization_rejected)
+            .count();
+        parts.push(format!("{count} node(s) halted on a rejected block"));
     } else {
-        parts.push("no restarts".into());
+        parts.push("no rejected finalizations".into());
+    }
+    let reset_count = health.nodes.iter().filter(|n| n.counters_reset).count();
+    if reset_count > 0 {
+        parts.push(format!("{reset_count} node(s) restarted"));
     }
     if health.any_sync_behind {
         let count = health.nodes.iter().filter(|n| n.sync_behind > 0).count();
@@ -1393,7 +1450,7 @@ fn render_mesh_details(out: &mut String, mesh: &MeshSection) {
 
 fn render_health_details(out: &mut String, health: &HealthSection) {
     let _ = writeln!(out, "### Checks\n");
-    let _ = writeln!(out, "Per node, deltas over the observation window: **R>0 = 0** (all decisions at round 0), **height restarts = 0**, **sync fell behind = 0**. A negative `decisions` delta is treated as pass/skipped (likely restart or counter reset).\n");
+    let _ = writeln!(out, "Per node, deltas over the observation window: **R>0 = 0** (all decisions at round 0), **halted = no**, **sync fell behind = 0**. A negative delta on any counter fails the node (counters reset: node restarted during the window).\n");
     let _ = writeln!(
         out,
         "Largest `decisions` delta in the window (any node): **{}**.\n",
@@ -1402,11 +1459,11 @@ fn render_health_details(out: &mut String, health: &HealthSection) {
 
     let _ = writeln!(
         out,
-        "| Node | Decisions (Δ) | Round >0 (Δ) | Restarts (Δ) | Sync behind (Δ) | Result | Notes |"
+        "| Node | Decisions (Δ) | Round >0 (Δ) | Halted | Sync behind (Δ) | Result | Notes |"
     );
     let _ = writeln!(
         out,
-        "|------|--------------:|-------------:|-------------:|----------------:|--------|-------|"
+        "|------|--------------:|-------------:|-------:|----------------:|--------|-------|"
     );
     for entry in &health.nodes {
         let _ = writeln!(
@@ -1415,7 +1472,11 @@ fn render_health_details(out: &mut String, health: &HealthSection) {
             entry.name,
             entry.decisions,
             entry.round_gt0,
-            entry.restarts,
+            if entry.finalization_rejected {
+                "yes"
+            } else {
+                "no"
+            },
             entry.sync_behind,
             status_icon(entry.passed),
             entry.check_detail
@@ -2142,4 +2203,146 @@ pub(crate) async fn run_report(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn health_data(name: &str, decisions: u64) -> arc_checks::NodeHealthData {
+        arc_checks::NodeHealthData {
+            name: name.to_string(),
+            group: None,
+            round_0: decisions,
+            round_1: 0,
+            round_gt1: 0,
+            total_decisions: decisions,
+            finalization_rejected: false,
+            sync_fell_behind: 0,
+        }
+    }
+
+    #[test]
+    fn health_section_fails_on_counter_reset() {
+        let before = vec![health_data("v1", 100), health_data("v2", 100)];
+        let after = vec![health_data("v1", 10), health_data("v2", 150)];
+
+        let section = build_health_section(&before, &after);
+
+        assert!(!section.passed);
+        assert_eq!(section.failures.len(), 1);
+        assert!(
+            section.failures[0].starts_with("v1: counter reset"),
+            "got: {}",
+            section.failures[0]
+        );
+        assert!(section
+            .nodes
+            .iter()
+            .any(|n| n.name == "v1" && n.counters_reset));
+        assert!(format_health_summary(&section).contains("1 node(s) restarted"));
+    }
+
+    #[test]
+    fn health_section_fails_on_unscraped_nodes() {
+        let expected = ["v1", "v2", "v3", "v4"];
+        let metrics = "malachitebft_core_consensus_consensus_round_count 1\n".to_string();
+        let raw_before = vec![
+            ("v1".to_string(), metrics.clone()),
+            ("v2".to_string(), metrics.clone()),
+            ("v3".to_string(), String::new()),
+        ];
+        let raw_after = vec![
+            ("v1".to_string(), metrics.clone()),
+            ("v2".to_string(), String::new()),
+            ("v3".to_string(), metrics),
+        ];
+        let before = arc_checks::parse_all_health_metrics(&raw_before);
+        let after = arc_checks::parse_all_health_metrics(&raw_after);
+
+        let mut section = build_health_section(&before, &after);
+        assert!(section.passed);
+        fail_unscraped_health_nodes(&mut section, &expected, &raw_before, &raw_after);
+
+        assert!(!section.passed);
+        assert_eq!(
+            section.failures,
+            vec![
+                "v2: no consensus metrics (second scrape)".to_string(),
+                "v3: no consensus metrics (first scrape)".to_string(),
+                "v4: no consensus metrics (both scrapes)".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn health_section_fails_on_nonempty_body_without_health_sample() {
+        let expected = ["v1"];
+        let raw = vec![("v1".to_string(), "up 1\n".to_string())];
+        let parsed = arc_checks::parse_all_health_metrics(&raw);
+
+        let mut section = build_health_section(&parsed, &parsed);
+        assert!(section.passed);
+        fail_unscraped_health_nodes(&mut section, &expected, &raw, &raw);
+
+        assert!(!section.passed);
+        assert!(section.nodes.is_empty());
+        assert_eq!(
+            section.failures,
+            vec!["v1: no consensus metrics (both scrapes)".to_string()]
+        );
+    }
+
+    #[test]
+    fn health_section_missing_second_sample_is_not_a_restart() {
+        let expected = ["v1"];
+        let raw_before = vec![(
+            "v1".to_string(),
+            "malachitebft_core_consensus_consensus_round_count 100\n".to_string(),
+        )];
+        let raw_after = vec![("v1".to_string(), "up 1\n".to_string())];
+        let before = arc_checks::parse_all_health_metrics(&raw_before);
+        let after = arc_checks::parse_all_health_metrics(&raw_after);
+
+        let mut section = build_health_section(&before, &after);
+        fail_unscraped_health_nodes(&mut section, &expected, &raw_before, &raw_after);
+
+        assert!(section.nodes.is_empty());
+        assert_eq!(
+            section.failures,
+            vec!["v1: no consensus metrics (second scrape)".to_string()]
+        );
+        assert!(!format_health_summary(&section).contains("restarted"));
+    }
+
+    #[test]
+    fn health_section_allows_absent_restart_series() {
+        let expected = ["v1"];
+        let raw = vec![(
+            "v1".to_string(),
+            "malachitebft_core_consensus_consensus_round_count 4\n".to_string(),
+        )];
+        let parsed = arc_checks::parse_all_health_metrics(&raw);
+
+        let mut section = build_health_section(&parsed, &parsed);
+        fail_unscraped_health_nodes(&mut section, &expected, &raw, &raw);
+
+        assert!(section.passed);
+        assert!(section.failures.is_empty());
+        assert!(section.nodes[0].passed);
+    }
+
+    #[test]
+    fn empty_mesh_section_records_a_failure() {
+        let mesh = failed_mesh_section("No mesh metrics collected from any node");
+        assert!(!mesh.passed);
+        assert_eq!(
+            mesh.failures,
+            vec!["No mesh metrics collected from any node".to_string()]
+        );
+
+        let mut out = String::new();
+        render_mesh_details(&mut out, &mesh);
+        assert!(out.contains("Per-Node Classification"));
+    }
 }

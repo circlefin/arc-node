@@ -30,6 +30,18 @@ import { LocalDevAccountCreator } from '../../scripts/genesis/AccountCreator'
 
 const UINT64_MAX = (1n << 64n) - 1n
 
+// Keys match Rust's snake_case JSON serialization of ConsensusParamsOverride.
+const schemaConsensusParamsOverride = z.object({
+  timeout_propose_ms: z.coerce.bigint().optional(),
+  timeout_propose_delta_ms: z.coerce.bigint().optional(),
+  timeout_prevote_ms: z.coerce.bigint().optional(),
+  timeout_prevote_delta_ms: z.coerce.bigint().optional(),
+  timeout_precommit_ms: z.coerce.bigint().optional(),
+  timeout_precommit_delta_ms: z.coerce.bigint().optional(),
+  timeout_rebroadcast_ms: z.coerce.bigint().optional(),
+  target_block_time_ms: z.coerce.bigint().optional(),
+})
+
 // localBuilderOptionsSchema defines the options to customize the localdev genesis.
 export const localBuilderOptionsSchema = LocalDevAccountCreator.optionsSchema.and(
   z.object({
@@ -39,6 +51,7 @@ export const localBuilderOptionsSchema = LocalDevAccountCreator.optionsSchema.an
     hardforks: schemaGenesisConfig.shape.hardforks,
     extraAccountBalance: z.bigint().optional(),
     blockGasLimit: z.bigint().optional(),
+    consensusParamsOverride: schemaConsensusParamsOverride.optional(),
   }),
 )
 
@@ -54,6 +67,7 @@ const build = async (options: z.infer<typeof localBuilderOptionsSchema>) => {
     hardforks,
     extraAccountBalance,
     blockGasLimit,
+    consensusParamsOverride,
     ...accountOptions
   } = options
   const accountCreator = new LocalDevAccountCreator(accountOptions)
@@ -134,14 +148,14 @@ const build = async (options: z.infer<typeof localBuilderOptionsSchema>) => {
         blockGasLimit: blockGasLimit ?? 30_000_000n,
       },
       consensusParams: {
-        timeoutProposeMs: 3000n,
-        timeoutProposeDeltaMs: 500n,
-        timeoutPrevoteMs: 1000n,
-        timeoutPrevoteDeltaMs: 500n,
-        timeoutPrecommitMs: 1000n,
-        timeoutPrecommitDeltaMs: 500n,
-        timeoutRebroadcastMs: 5000n,
-        targetBlockTimeMs: 500n,
+        timeoutProposeMs: consensusParamsOverride?.timeout_propose_ms ?? 3000n,
+        timeoutProposeDeltaMs: consensusParamsOverride?.timeout_propose_delta_ms ?? 500n,
+        timeoutPrevoteMs: consensusParamsOverride?.timeout_prevote_ms ?? 1000n,
+        timeoutPrevoteDeltaMs: consensusParamsOverride?.timeout_prevote_delta_ms ?? 500n,
+        timeoutPrecommitMs: consensusParamsOverride?.timeout_precommit_ms ?? 1000n,
+        timeoutPrecommitDeltaMs: consensusParamsOverride?.timeout_precommit_delta_ms ?? 500n,
+        timeoutRebroadcastMs: consensusParamsOverride?.timeout_rebroadcast_ms ?? 5000n,
+        targetBlockTimeMs: consensusParamsOverride?.target_block_time_ms ?? 500n,
       },
     },
 

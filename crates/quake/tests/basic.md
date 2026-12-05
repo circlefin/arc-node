@@ -81,10 +81,8 @@ $ time ./target/debug/quake -vv build
 <details>
 <summary>Verify the images were created</summary>
 
-```sh
-$ docker images --format '{{.Repository}}:{{.Tag}}' | grep -E '^arc_consensus|arc_execution' | sort
-arc_consensus:latest
-arc_execution:latest
+```sh {empty_output}
+$ docker image inspect arc_execution:latest arc_consensus:latest >/dev/null
 ```
 </details>
 

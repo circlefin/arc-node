@@ -39,6 +39,11 @@ pub struct DownloadCmd {
     pub chain: Chain,
 
     /// Force re-download even if snapshot data already exists.
+    ///
+    /// Also resets the consensus home: deletes store.db, the snapshot marker
+    /// and staging directory, and everything under config/ and wal/ except
+    /// config/priv_validator_key.json and wal/consensus.wal. Other files in the
+    /// home are left alone.
     #[arg(long = "force")]
     pub force_redownload: bool,
 }
@@ -61,19 +66,7 @@ impl DownloadCmd {
 
         // One implementation, shared with arc-snapshots: it decides whether the
         // restore is needed, stages the archive, and records what was restored.
-        //
-        // Staging inside the home is safe here and nowhere else: the consensus
-        // restore never removes its target, and the node reads `store.db`,
-        // `config/` and `wal/` — never `.snapshot-tmp`. Keeping it inside also
-        // keeps the archive on the volume the operator gave the home, which a
-        // parent directory is not guaranteed to be.
-        stream_restore_consensus(
-            url,
-            home_dir.to_path_buf(),
-            home_dir.join(".snapshot-tmp"),
-            self.force_redownload,
-        )
-        .await?;
+        stream_restore_consensus(url, home_dir.to_path_buf(), self.force_redownload).await?;
 
         info!("CL snapshot restore complete");
         Ok(())
@@ -174,6 +167,78 @@ mod tests {
         assert_eq!(std::fs::read_to_string(home.join(".snapshot-url"))?, url);
         // Staging is cleaned up, so the ~14 GB archive does not sit in the home
         // beside the store it was unpacked into.
+        assert!(!home.join(".snapshot-tmp").exists());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn force_resets_home_before_restoring_snapshot() -> eyre::Result<()> {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let buf = Vec::new();
+        let encoder = lz4::EncoderBuilder::new().build(buf)?;
+        let mut builder = tar::Builder::new(encoder);
+        let content = b"fresh-consensus-data";
+        let mut header = tar::Header::new_gnu();
+        header.set_size(content.len() as u64);
+        header.set_mode(0o644);
+        header.set_cksum();
+        builder.append_data(&mut header, "store.db", content.as_ref())?;
+        let (data, result) = builder.into_inner()?.finish();
+        result?;
+
+        let server = MockServer::start().await;
+        let content_length = data.len().to_string();
+        Mock::given(method("GET"))
+            .and(path("/cl.tar.lz4"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_bytes(data.clone())
+                    .append_header("Content-Length", content_length.as_str()),
+            )
+            .mount(&server)
+            .await;
+
+        let dir = tempfile::tempdir()?;
+        let home = dir.path().join("consensus");
+        std::fs::create_dir_all(home.join("config"))?;
+        std::fs::create_dir_all(home.join("wal"))?;
+        std::fs::write(home.join("store.db"), b"old")?;
+        std::fs::write(home.join(".snapshot-url"), b"old-marker")?;
+        std::fs::write(
+            home.join("config/priv_validator_key.json"),
+            b"validator-key",
+        )?;
+        std::fs::write(home.join("wal/consensus.wal"), b"wal-entries")?;
+        std::fs::write(home.join("unrelated"), b"keep")?;
+        std::fs::write(home.join("config/config.toml"), b"remove")?;
+        std::fs::write(home.join("wal/extra"), b"remove")?;
+
+        let archive_url = format!("{}/cl.tar.lz4", server.uri());
+        let cmd = DownloadCmd {
+            url: Some(archive_url.clone()),
+            chain: Chain::Devnet,
+            force_redownload: true,
+        };
+        cmd.run(&home).await?;
+
+        assert_eq!(std::fs::read(home.join("store.db"))?, content);
+        assert_eq!(
+            std::fs::read_to_string(home.join(".snapshot-url"))?,
+            archive_url
+        );
+        assert_eq!(
+            std::fs::read(home.join("config/priv_validator_key.json"))?,
+            b"validator-key"
+        );
+        assert_eq!(
+            std::fs::read(home.join("wal/consensus.wal"))?,
+            b"wal-entries"
+        );
+        assert_eq!(std::fs::read(home.join("unrelated"))?, b"keep");
+        assert!(!home.join("config/config.toml").exists());
+        assert!(!home.join("wal/extra").exists());
         assert!(!home.join(".snapshot-tmp").exists());
         Ok(())
     }

@@ -24,7 +24,6 @@ services:
     ports:
       - 8545:8545 # HTTP
       - 8546:8546 # WS
-      - 8551:8551 # AuthRPC
       - 9001:9001 # Metrics
       - 6161:6061 # Pprof
       - 30303:30303 # P2P
@@ -39,9 +38,7 @@ services:
       {{#if latency_emulation}}
       - /shared/{{node_name}}/latency_setup.sh:/usr/local/bin/latency_setup.sh:ro
       {{/if}}
-      {{#unless rpc}}
       - shared-socket-volume:/sockets/
-      {{/unless}}
     environment:
       {{#unless (contains_key el_env "PATH")}}
       PATH: /usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
@@ -68,16 +65,12 @@ services:
       {{/each}}
       - "--arc-rpc-upstream-url=http://{{cl_container_name}}:31000"
       {{!-- - "--bootnodes=enode://..." --}}
-      {{#if rpc}}
-      - "--authrpc.addr=0.0.0.0"
-      - "--authrpc.port=8551"
-      - "--authrpc.jwtsecret=/assets/jwtsecret"
-      - "--ipcdisable"
-      {{else}}
       - "--ipcpath=/sockets/reth.ipc"
+      {{#if consensus_ipc}}
+      - "--consensus-ipcpath=/sockets/consensus.ipc"
+      {{/if}}
       - "--auth-ipc"
       - "--auth-ipc.path=/sockets/auth.ipc"
-      {{/if}}
       - "--p2p-secret-key=/data/reth/execution-data/nodekey"
       {{#if trusted_peers}}
       - "--trusted-peers={{trusted_peers}}"
@@ -117,9 +110,7 @@ services:
       {{#if latency_emulation}}
       - /shared/{{node_name}}/latency_setup.sh:/usr/local/bin/latency_setup.sh:ro
       {{/if}}
-      {{#unless rpc}}
       - shared-socket-volume:/sockets/
-      {{/unless}}
     environment:
       {{#unless (contains_key cl_env "ARC_LOG_FILE")}}
       ARC_LOG_FILE: /var/log/arc/{{cl_container_name}}.log
@@ -137,17 +128,12 @@ services:
       {{#each cl_cli_flags}}
       - "{{{this}}}"
       {{/each}}
-      {{#if rpc}}
-      - "--eth-rpc-endpoint=http://{{el_container_name}}:8545"
-      - "--execution-endpoint=http://{{el_container_name}}:8551"
-      - "--execution-ws-endpoint=ws://{{el_container_name}}:8546"
-      - "--execution-jwt=/assets/jwtsecret"
+      {{#if consensus_ipc}}
+      - "--eth-socket=/sockets/consensus.ipc"
       {{else}}
       - "--eth-socket=/sockets/reth.ipc"
-      - "--execution-socket=/sockets/auth.ipc"
       {{/if}}
+      - "--execution-socket=/sockets/auth.ipc"
 
-{{#unless rpc}}
 volumes:
   shared-socket-volume:
-{{/unless}}

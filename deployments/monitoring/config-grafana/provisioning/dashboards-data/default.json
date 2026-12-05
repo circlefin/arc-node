@@ -1551,14 +1551,14 @@
             "uid": "prometheus"
           },
           "editorMode": "code",
-          "expr": "arc_malachite_app_height_restart_count_total",
+          "expr": "arc_malachite_app_finalization_rejected",
           "instant": false,
           "legendFormat": "{{job}}",
           "range": true,
           "refId": "A"
         }
       ],
-      "title": "Height restart count",
+      "title": "Finalization rejected (node halted)",
       "type": "stat"
     },
     {

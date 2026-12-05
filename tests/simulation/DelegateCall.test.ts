@@ -108,7 +108,7 @@ describe('Delegatecall Attack (Simulation)', () => {
     expect(calls).to.have.lengthOf(3)
     expect(calls[0].status).to.equal('failure', 'Permit call should fail')
     // Assert failure reason contains expected error message
-    expect(calls[0].error?.message).to.include('execution reverted: EIP2612: invalid signature')
+    expect(calls[0].error?.message).to.include('EIP2612: invalid signature')
     expect(calls[1].status).to.equal('success', 'Balance check should succeed')
     expect(calls[2].status).to.equal('success', 'Total supply check should succeed')
 
@@ -154,7 +154,7 @@ describe('Delegatecall Attack (Simulation)', () => {
     expect(calls[0].status).to.equal('failure', 'rescueERC20 should fail (delegatecall blocked)')
     expect(calls[0].error).to.exist
     // Assert failure reason contains expected error message
-    expect(calls[0].error?.message).to.include('execution reverted: Delegate call not allowed')
+    expect(calls[0].error?.message).to.include('Delegate call not allowed')
   })
 
   it('regular call to NativeCoinAuthority.mint should increase USDC balance in simulation', async () => {

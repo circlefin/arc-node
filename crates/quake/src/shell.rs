@@ -36,7 +36,8 @@ pub(crate) fn exec(
     envs: Option<Vec<(String, String)>>,
     background: bool,
 ) -> Result<()> {
-    debug!(%cmd, args=%args.join(" "), dir=%dir.display(), "Executing");
+    let logged = logged_argv(&args);
+    debug!(%cmd, args=%logged, dir=%dir.display(), "Executing");
 
     let mut child = std::process::Command::new(cmd);
     let mut child = child
@@ -61,14 +62,14 @@ pub(crate) fn exec(
 
     let mut child = child
         .spawn()
-        .wrap_err_with(|| format!("Failed to execute {cmd} {}", args.join(" ")))?;
+        .wrap_err_with(|| format!("Failed to execute {cmd} {logged}"))?;
 
     if background {
         Ok(())
     } else {
         let status = child
             .wait()
-            .wrap_err_with(|| format!("Failed to wait for {cmd} {}", args.join(" ")))?;
+            .wrap_err_with(|| format!("Failed to wait for {cmd} {logged}"))?;
         if status.success() {
             Ok(())
         } else {
@@ -76,8 +77,7 @@ pub(crate) fn exec(
                 .code()
                 .map_or_else(|| "signal".to_string(), |c| c.to_string());
             bail!(format!(
-                "Command failed with exit code {code}: {cmd} {}",
-                args.join(" ")
+                "Command failed with exit code {code}: {cmd} {logged}"
             ))
         }
     }
@@ -85,13 +85,14 @@ pub(crate) fn exec(
 
 /// Execute a command in a given directory and return the output
 pub(crate) fn exec_with_output(cmd: &str, args: Vec<&str>, dir: &Path) -> Result<String> {
-    debug!(%cmd, args=%args.join(" "), dir=%dir.display(), "Executing");
+    let logged = logged_argv(&args);
+    debug!(%cmd, args=%logged, dir=%dir.display(), "Executing");
 
     let output = std::process::Command::new(cmd)
         .args(&args)
         .current_dir(dir)
         .output()
-        .wrap_err_with(|| format!("Failed to execute {cmd} {}", args.join(" ")))?;
+        .wrap_err_with(|| format!("Failed to execute {cmd} {logged}"))?;
 
     if output.status.success() {
         Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
@@ -115,7 +116,8 @@ pub(crate) fn exec_with_streaming_output(
     dir: &Path,
     prefix: &str,
 ) -> Result<String> {
-    debug!(%cmd, args=%args.join(" "), dir=%dir.display(), "Executing (streaming)");
+    let logged = logged_argv(&args);
+    debug!(%cmd, args=%logged, dir=%dir.display(), "Executing (streaming)");
 
     let mut child = std::process::Command::new(cmd)
         .args(&args)
@@ -123,7 +125,7 @@ pub(crate) fn exec_with_streaming_output(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .wrap_err_with(|| format!("Failed to spawn {cmd} {}", args.join(" ")))?;
+        .wrap_err_with(|| format!("Failed to spawn {cmd} {logged}"))?;
 
     let stdout = child.stdout.take().expect("stdout piped by spawn config");
     let stderr = child.stderr.take().expect("stderr piped by spawn config");
@@ -159,7 +161,7 @@ pub(crate) fn exec_with_streaming_output(
 
     let status = child
         .wait()
-        .wrap_err_with(|| format!("Failed to wait for {cmd} {}", args.join(" ")))?;
+        .wrap_err_with(|| format!("Failed to wait for {cmd} {logged}"))?;
     stdout_thread.join().expect("stdout reader thread panicked");
     stderr_thread.join().expect("stderr reader thread panicked");
 
@@ -318,4 +320,136 @@ pub(crate) fn scp_from(
     args.push(&dest);
     exec("scp", args, dir, None, false)
         .wrap_err_with(|| format!("Failed to copy files from {host}"))
+}
+
+fn logged_argv(args: &[&str]) -> String {
+    redact_mnemonic_for_log(&args.join(" "))
+}
+
+/// Mask the value of `--mnemonic` before a command string is logged or
+/// attached to an error. The string passed to the process is unchanged.
+pub(crate) fn redact_mnemonic_for_log(command: &str) -> String {
+    const FLAG: &str = "--mnemonic";
+    let mut out = String::with_capacity(command.len());
+    let mut rest = command;
+    while let Some(idx) = rest.find(FLAG) {
+        let after_flag = idx + FLAG.len();
+        let boundary_before = idx == 0
+            || rest[..idx]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_whitespace() || c == '\'' || c == '"');
+        let after = &rest[after_flag..];
+        let boundary_after = after.is_empty()
+            || after.starts_with(|c: char| c.is_whitespace() || c == '\'' || c == '"');
+        if !boundary_before || !boundary_after {
+            out.push_str(&rest[..after_flag]);
+            rest = after;
+            continue;
+        }
+        out.push_str(&rest[..after_flag]);
+        let mut cursor = after;
+        if cursor.starts_with('\'') || cursor.starts_with('"') {
+            out.push_str(&cursor[..1]);
+            cursor = &cursor[1..];
+        }
+        let ws_len = cursor
+            .chars()
+            .take_while(|c| c.is_whitespace())
+            .map(char::len_utf8)
+            .sum::<usize>();
+        out.push_str(&cursor[..ws_len]);
+        cursor = &cursor[ws_len..];
+        if cursor.is_empty() {
+            rest = cursor;
+            break;
+        }
+        let (consumed, redacted) = redact_next_shell_word(cursor);
+        out.push_str(&redacted);
+        rest = &cursor[consumed..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Replace one shell word with `<redacted>`, keeping its quoting.
+fn redact_next_shell_word(input: &str) -> (usize, String) {
+    let bytes = input.as_bytes();
+    match bytes.first() {
+        Some(b'\'') => {
+            let mut i = 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\'' {
+                    // `'\''` closes, inserts a literal quote, and reopens.
+                    if i + 3 < bytes.len() && &bytes[i..i + 4] == b"'\\''" {
+                        i += 4;
+                        continue;
+                    }
+                    return (i + 1, "'<redacted>'".to_string());
+                }
+                i += 1;
+            }
+            (input.len(), "'<redacted>'".to_string())
+        }
+        Some(b'"') => {
+            let mut i = 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == b'"' {
+                    return (i + 1, "\"<redacted>\"".to_string());
+                }
+                i += 1;
+            }
+            (input.len(), "\"<redacted>\"".to_string())
+        }
+        Some(_) => {
+            let end = input.find(char::is_whitespace).unwrap_or(input.len());
+            (end, "<redacted>".to_string())
+        }
+        None => (0, String::new()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::redact_mnemonic_for_log;
+
+    #[test]
+    fn redact_mnemonic_for_log_masks_quoted_and_bare_values() {
+        let mnemonic = "test test test test test test test test test test test junk";
+        let joined = format!("'./spammer.sh' '--mnemonic' '{mnemonic}' '--rate' '10'");
+        let redacted = redact_mnemonic_for_log(&joined);
+        assert!(!redacted.contains(mnemonic));
+        assert!(redacted.contains("'<redacted>'"));
+        assert!(redacted.contains("'--rate'"));
+
+        let bare = "./spammer.sh --mnemonic secret --rate 10";
+        assert_eq!(
+            redact_mnemonic_for_log(bare),
+            "./spammer.sh --mnemonic <redacted> --rate 10"
+        );
+
+        let double_quoted = format!("--mnemonic \"{mnemonic}\"");
+        assert_eq!(
+            redact_mnemonic_for_log(&double_quoted),
+            "--mnemonic \"<redacted>\""
+        );
+    }
+
+    #[test]
+    fn redact_mnemonic_for_log_keeps_apostrophe_escape_inside_one_word() {
+        let quoted = r"'--mnemonic' 'word it'\''s still one arg' '--rate' '1'";
+        let redacted = redact_mnemonic_for_log(quoted);
+        assert_eq!(redacted, "'--mnemonic' '<redacted>' '--rate' '1'");
+        assert!(!redacted.contains("still"));
+    }
+
+    #[test]
+    fn redact_mnemonic_for_log_ignores_unrelated_text() {
+        let cmd = "docker compose up -d --mnemonic-file /tmp/words";
+        assert_eq!(redact_mnemonic_for_log(cmd), cmd);
+    }
 }

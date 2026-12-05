@@ -17,13 +17,16 @@
 pub mod capabilities;
 pub mod deadline;
 pub mod engine;
+pub mod errors;
+pub mod genesis;
 pub mod ipc;
 pub mod json_structures;
-pub mod persistence_meter;
 pub mod retry;
-pub mod rpc;
+pub mod rpc_block;
 
 mod abi_utils;
+mod sync_payload;
+pub use sync_payload::payload_from_rpc_block;
 
 mod constants;
 pub use constants::{
@@ -34,5 +37,10 @@ pub use constants::{
 #[cfg(any(test, feature = "mocks"))]
 pub mod mocks {
     pub use crate::engine::{MockEngineAPI, MockEthereumAPI};
-    pub use crate::persistence_meter::MockPersistenceMeter;
+
+    pub mod eth_blocks {
+        pub use crate::sync_payload::test_utils::{
+            decoded, sample_transaction, self_consistent_block, v1_fields, with_tampered_hash,
+        };
+    }
 }

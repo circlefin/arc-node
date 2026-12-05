@@ -14,13 +14,16 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::versions::SchemaVersion;
-
-use super::Migrator;
-use crate::decoder::DecodeError;
+use super::{FormatConflict, Migrator, RecordState};
+use crate::decoder::{
+    decode_block, decode_certificate, decode_decided_payload, decode_invalid_payloads,
+    decode_proposal_parts, DecodeError,
+};
+use crate::encoder::encode_invalid_payloads;
 use crate::store::StoreError;
 use crate::versions::{
-    CommitCertificateVersion, ConsensusBlockVersion, ExecutionPayloadVersion, ProposalPartsVersion,
+    CommitCertificateVersion, ConsensusBlockVersion, ExecutionPayloadVersion,
+    InvalidPayloadsVersion, ProposalPartsVersion,
 };
 
 /// Set of migrators for all tables at a specific schema version
@@ -29,75 +32,179 @@ pub struct MigratorSet {
     pub decided_block: Box<dyn Migrator>,
     pub undecided_block: Box<dyn Migrator>,
     pub pending_parts: Box<dyn Migrator>,
+    pub invalid_payloads: Box<dyn Migrator>,
 }
 
 impl MigratorSet {
-    /// Get migrators for schema version 1
-    /// This handles the initial version where data already has version bytes
+    /// Get migrators for schema version 1.
+    ///
+    /// Schema v0 records carry no version byte; this step adds one to each.
     pub fn v1() -> Self {
         Self {
-            certificate: Box::new(CommitCertificateMigrator0To1),
-            decided_block: Box::new(ExecutionPayloadMigrator0To3),
-            undecided_block: Box::new(ConsensusBlockMigrator0To1),
-            pending_parts: Box::new(ProposalPartsMigrator0To1),
+            certificate: Box::new(AddVersionPrefix::new(
+                "CommitCertificate v0->v1",
+                CommitCertificateVersion::V1 as u8,
+                |bytes| decode_certificate(bytes).is_ok(),
+            )),
+            decided_block: Box::new(AddVersionPrefix::new(
+                "ExecutionPayload v0->v3",
+                ExecutionPayloadVersion::V3 as u8,
+                |bytes| decode_decided_payload(bytes).is_ok(),
+            )),
+            undecided_block: Box::new(AddVersionPrefix::new(
+                "ConsensusBlock v0->v1",
+                ConsensusBlockVersion::V1 as u8,
+                |bytes| decode_block(bytes).is_ok(),
+            )),
+            pending_parts: Box::new(AddVersionPrefix::new(
+                "ProposalParts v0->v1",
+                ProposalPartsVersion::V1 as u8,
+                |bytes| decode_proposal_parts(bytes).is_ok(),
+            )),
+            // The invalid-payloads table postdates the v0 (unversioned) schema, so a v0->v1
+            // datadir has no rows here to touch.
+            invalid_payloads: Box::new(UnchangedTable::new("InvalidPayloads v0->v1 (untouched)")),
         }
+    }
+
+    /// Get migrators for schema version 2.
+    ///
+    /// v2 only introduced `MisbehaviorEvidenceVersion::V2`, which the migration
+    /// coordinator does not cover — evidence rows are read through a decoder that
+    /// accepts both versions, so nothing needs rewriting. None of the five tables
+    /// below changed shape, so each is left unread: `UnchangedTable` reports
+    /// itself a no-op and the coordinator skips iterating it entirely.
+    pub fn v2() -> Self {
+        Self {
+            certificate: Box::new(UnchangedTable::new("CommitCertificate v1->v2")),
+            decided_block: Box::new(UnchangedTable::new("ExecutionPayload v1->v2")),
+            undecided_block: Box::new(UnchangedTable::new("ConsensusBlock v1->v2")),
+            pending_parts: Box::new(UnchangedTable::new("ProposalParts v1->v2")),
+            invalid_payloads: Box::new(UnchangedTable::new("InvalidPayloads v1->v2 (untouched)")),
+        }
+    }
+
+    /// Get migrators for schema version 3, where the payload tables hold either
+    /// [`ArcPayload`][arc_consensus_types::payload::ArcPayload] variant.
+    ///
+    /// The payload tables need no rewrite: an `ExecutionPayloadVersion::V3` decided row and a
+    /// `ConsensusBlockVersion::V1` undecided row are both read as they stand. The invalid-payloads
+    /// table is the exception: its V1 rows are rewritten to V2 by [`InvalidPayloadsMigratorV1ToV2`].
+    pub fn v3() -> Self {
+        Self {
+            certificate: Box::new(UnchangedTable::new("CommitCertificate v2->v3 (untouched)")),
+            decided_block: Box::new(UnchangedTable::new("ExecutionPayload v2->v3 (untouched)")),
+            undecided_block: Box::new(UnchangedTable::new("ConsensusBlock v2->v3 (untouched)")),
+            pending_parts: Box::new(UnchangedTable::new("ProposalParts v2->v3 (untouched)")),
+            invalid_payloads: Box::new(InvalidPayloadsMigratorV1ToV2),
+        }
+    }
+
+    /// Whether every table's migrator is a no-op, so the step reads no records.
+    pub fn is_noop(&self) -> bool {
+        [
+            &self.certificate,
+            &self.decided_block,
+            &self.undecided_block,
+            &self.pending_parts,
+            &self.invalid_payloads,
+        ]
+        .iter()
+        .all(|migrator| migrator.is_noop())
     }
 }
 
-/// No-op migrator for commit certificates (v0 -> v1)
-/// This is used when the database is first created or has data without version bytes
-pub struct CommitCertificateMigrator0To1;
+/// Migrator for a table whose encoding did not change in this schema step.
+///
+/// Reports itself a no-op, so the coordinator skips the table without reading or
+/// rewriting any record.
+pub struct UnchangedTable {
+    name: &'static str,
+}
 
-impl Migrator for CommitCertificateMigrator0To1 {
+impl UnchangedTable {
+    pub fn new(name: &'static str) -> Self {
+        Self { name }
+    }
+}
+
+impl Migrator for UnchangedTable {
     fn name(&self) -> &str {
-        "CommitCertificate v0->v1"
-    }
-
-    fn source_version(&self) -> SchemaVersion {
-        SchemaVersion::V0
-    }
-
-    fn target_version(&self) -> SchemaVersion {
-        SchemaVersion::new(CommitCertificateVersion::V1 as u8)
+        self.name
     }
 
     fn migrate(&self, old_bytes: &[u8]) -> Result<Vec<u8>, StoreError> {
-        // For initial migration, data is already in correct format
-        // Just add version byte if missing
-        if old_bytes.is_empty() {
-            return Err(StoreError::Decode(DecodeError::EmptyVersion));
-        }
-
-        // Unconditionally prepend version byte. Otherwise, we might have some
-        // false positives when going from unversioned to versioned
-        // data.
-        #[allow(clippy::arithmetic_side_effects)] // 1 + slice.len() cannot overflow usize
-        let mut result = Vec::with_capacity(1 + old_bytes.len());
-        result.push(self.target_version().as_u8());
-        result.extend_from_slice(old_bytes);
-        Ok(result)
+        Ok(old_bytes.to_vec())
     }
 
-    fn needs_migration(&self, _bytes: &[u8]) -> bool {
+    /// Every record is already in its final shape for this step, whatever byte it starts with.
+    fn classify(&self, _bytes: &[u8]) -> Result<RecordState, FormatConflict> {
+        Ok(RecordState::Migrated)
+    }
+
+    fn is_noop(&self) -> bool {
         true
     }
 }
 
-/// No-op migrator for execution payloads (v0 -> v3)
-/// Note: We start at v3 for execution payloads since we use ExecutionPayloadV3
-pub struct ExecutionPayloadMigrator0To3;
+/// Rewrites an invalid-payloads row from V1 framing (nested payload is bare SSZ, assumed Legacy)
+/// to V2 framing (nested payload leads with its own payload version byte).
+///
+/// Source and target rows carry distinct leading bytes, so the byte alone separates them.
+pub struct InvalidPayloadsMigratorV1ToV2;
 
-impl Migrator for ExecutionPayloadMigrator0To3 {
+impl Migrator for InvalidPayloadsMigratorV1ToV2 {
     fn name(&self) -> &str {
-        "ExecutionPayload v0->v3"
+        "InvalidPayloads v1->v2"
     }
 
-    fn source_version(&self) -> SchemaVersion {
-        SchemaVersion::V0
+    fn migrate(&self, old_bytes: &[u8]) -> Result<Vec<u8>, StoreError> {
+        let stored = decode_invalid_payloads(old_bytes).map_err(StoreError::Decode)?;
+        encode_invalid_payloads(&stored).map_err(StoreError::Protobuf)
     }
 
-    fn target_version(&self) -> SchemaVersion {
-        SchemaVersion::new(ExecutionPayloadVersion::V3 as u8)
+    fn classify(&self, bytes: &[u8]) -> Result<RecordState, FormatConflict> {
+        match bytes.first() {
+            Some(&v) if v == InvalidPayloadsVersion::V2 as u8 => Ok(RecordState::Migrated),
+            Some(&v) if v == InvalidPayloadsVersion::V1 as u8 => Ok(RecordState::Pending),
+            _ => Err(FormatConflict::Unrecognized),
+        }
+    }
+}
+
+/// Migrator for a step that prefixes a previously unversioned encoding with a
+/// version byte, leaving the encoded body untouched.
+///
+/// Source and target records differ only by that leading byte, so the byte alone
+/// cannot separate them — an unversioned body may itself begin with the target
+/// version. They are told apart by decoding instead.
+pub struct AddVersionPrefix {
+    name: &'static str,
+    target: u8,
+    decodes: fn(&[u8]) -> bool,
+}
+
+impl AddVersionPrefix {
+    fn new(name: &'static str, target: u8, decodes: fn(&[u8]) -> bool) -> Self {
+        Self {
+            name,
+            target,
+            decodes,
+        }
+    }
+
+    #[allow(clippy::arithmetic_side_effects)] // 1 + slice.len() cannot overflow usize
+    fn with_prefix(&self, bytes: &[u8]) -> Vec<u8> {
+        let mut prefixed = Vec::with_capacity(1 + bytes.len());
+        prefixed.push(self.target);
+        prefixed.extend_from_slice(bytes);
+        prefixed
+    }
+}
+
+impl Migrator for AddVersionPrefix {
+    fn name(&self) -> &str {
+        self.name
     }
 
     fn migrate(&self, old_bytes: &[u8]) -> Result<Vec<u8>, StoreError> {
@@ -105,293 +212,234 @@ impl Migrator for ExecutionPayloadMigrator0To3 {
             return Err(StoreError::Decode(DecodeError::EmptyVersion));
         }
 
-        // Unconditionally prepend version byte. Otherwise, we might have some
-        // false positives when going from unversioned to versioned
-        // data.
-        #[allow(clippy::arithmetic_side_effects)] // 1 + slice.len() cannot overflow usize
-        let mut result = Vec::with_capacity(1 + old_bytes.len());
-        result.push(self.target_version().as_u8());
-        result.extend_from_slice(old_bytes);
-        Ok(result)
+        Ok(self.with_prefix(old_bytes))
     }
 
-    fn needs_migration(&self, _bytes: &[u8]) -> bool {
-        true
-    }
-}
-
-/// No-op migrator for consensus blocks (v0 -> v1)
-pub struct ConsensusBlockMigrator0To1;
-
-impl Migrator for ConsensusBlockMigrator0To1 {
-    fn name(&self) -> &str {
-        "ConsensusBlock v0->v1"
-    }
-
-    fn source_version(&self) -> SchemaVersion {
-        SchemaVersion::V0
-    }
-
-    fn target_version(&self) -> SchemaVersion {
-        SchemaVersion::new(ConsensusBlockVersion::V1 as u8)
-    }
-
-    fn migrate(&self, old_bytes: &[u8]) -> Result<Vec<u8>, StoreError> {
-        if old_bytes.is_empty() {
-            return Err(StoreError::Decode(DecodeError::EmptyVersion));
+    fn classify(&self, bytes: &[u8]) -> Result<RecordState, FormatConflict> {
+        if bytes.is_empty() {
+            return Err(FormatConflict::Unrecognized);
         }
 
-        // Unconditionally prepend version byte. Otherwise, we might have some
-        // false positives when going from unversioned to versioned
-        // data.
-        #[allow(clippy::arithmetic_side_effects)] // 1 + slice.len() cannot overflow usize
-        let mut result = Vec::with_capacity(1 + old_bytes.len());
-        result.push(self.target_version().as_u8());
-        result.extend_from_slice(old_bytes);
-        Ok(result)
-    }
+        let decodes = self.decodes;
 
-    fn needs_migration(&self, _bytes: &[u8]) -> bool {
-        true
-    }
-}
-
-/// No-op migrator for proposal parts (v0 -> v1)
-pub struct ProposalPartsMigrator0To1;
-
-impl Migrator for ProposalPartsMigrator0To1 {
-    fn name(&self) -> &str {
-        "ProposalParts v0->v1"
-    }
-
-    fn source_version(&self) -> SchemaVersion {
-        SchemaVersion::V0
-    }
-
-    fn target_version(&self) -> SchemaVersion {
-        SchemaVersion::new(ProposalPartsVersion::V1 as u8)
-    }
-
-    fn migrate(&self, old_bytes: &[u8]) -> Result<Vec<u8>, StoreError> {
-        if old_bytes.is_empty() {
-            return Err(StoreError::Decode(DecodeError::EmptyVersion));
+        match (decodes(bytes), decodes(&self.with_prefix(bytes))) {
+            (true, false) => Ok(RecordState::Migrated),
+            (false, true) => Ok(RecordState::Pending),
+            (true, true) => Err(FormatConflict::Ambiguous),
+            (false, false) => Err(FormatConflict::Unrecognized),
         }
-
-        // Unconditionally prepend version byte. Otherwise, we might have some
-        // false positives when going from unversioned to versioned
-        // data.
-        #[allow(clippy::arithmetic_side_effects)] // 1 + slice.len() cannot overflow usize
-        let mut result = Vec::with_capacity(1 + old_bytes.len());
-        result.push(self.target_version().as_u8());
-        result.extend_from_slice(old_bytes);
-        Ok(result)
-    }
-
-    fn needs_migration(&self, _bytes: &[u8]) -> bool {
-        true
     }
 }
-
-// Example of a real migration (v1 -> v2) for future use:
-/*
-pub struct CommitCertificateMigrator1To2;
-
-impl Migrator for CommitCertificateMigrator1To2 {
-    fn name(&self) -> &str {
-        "CommitCertificate v1->v2"
-    }
-
-    fn source_version(&self) -> SchemaVersion {
-        SchemaVersion::new(CommitCertificateVersion::V1 as u8)
-    }
-
-    fn target_version(&self) -> SchemaVersion {
-        SchemaVersion::new(CommitCertificateVersion::V2 as u8)
-    }
-
-    fn migrate(&self, old_bytes: &[u8]) -> Result<Vec<u8>, StoreError> {
-        use crate::decoder::decode_certificate_v1;
-        use crate::encoder::encode_certificate_v2;
-
-        // 1. Decode using v1 decoder
-        let cert = decode_certificate_v1(old_bytes)?;
-
-        // 2. Transform data structure (e.g., add new fields, change format)
-        let updated_cert = transform_certificate_v1_to_v2(cert);
-
-        // 3. Encode using v2 encoder
-        let new_bytes = encode_certificate_v2(&updated_cert)?;
-
-        Ok(new_bytes)
-    }
-}
-*/
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::encoder;
+    use crate::migrations::{v1_invalid_payloads_row, v1_invalid_payloads_row_with_nested};
+    use crate::test_fixtures;
+    use arc_consensus_types::payload::ArcPayload;
+    use arc_consensus_types::Height;
+    use arc_shared::assertions::{assert_err, assert_ok};
+
+    /// The four prefixing migrators paired with a record each one accepts, in the
+    /// v1 row encoding (version byte included).
+    fn migrators_with_target_records() -> Vec<(Box<dyn Migrator>, Vec<u8>)> {
+        let set = MigratorSet::v1();
+
+        vec![
+            (
+                set.certificate,
+                encoder::encode_certificate(&test_fixtures::stored_commit_certificate()).unwrap(),
+            ),
+            (set.decided_block, test_fixtures::v1_decided_payload_row()),
+            (set.undecided_block, test_fixtures::v1_block_row()),
+            (
+                set.pending_parts,
+                encoder::encode_proposal_parts(&test_fixtures::proposal_parts()).unwrap(),
+            ),
+        ]
+    }
 
     #[test]
     fn test_migrator_set_v1() {
         let migrators = MigratorSet::v1();
 
-        // Verify all migrators are present
         assert_eq!(migrators.certificate.name(), "CommitCertificate v0->v1");
         assert_eq!(migrators.decided_block.name(), "ExecutionPayload v0->v3");
         assert_eq!(migrators.undecided_block.name(), "ConsensusBlock v0->v1");
         assert_eq!(migrators.pending_parts.name(), "ProposalParts v0->v1");
+        assert_eq!(
+            migrators.invalid_payloads.name(),
+            "InvalidPayloads v0->v1 (untouched)"
+        );
     }
 
+    /// A dry run prints one line per step per table and identifies the step by migrator name, so
+    /// a name shared by two slots hides which of them rewrites rows.
     #[test]
-    fn test_commit_certificate_migrator_versions() {
-        let migrator = CommitCertificateMigrator0To1;
+    fn migrator_names_are_unique_across_the_chain() {
+        let sets = [MigratorSet::v1(), MigratorSet::v2(), MigratorSet::v3()];
+        let mut names: Vec<&str> = sets
+            .iter()
+            .flat_map(|set| {
+                [
+                    set.certificate.name(),
+                    set.decided_block.name(),
+                    set.undecided_block.name(),
+                    set.pending_parts.name(),
+                    set.invalid_payloads.name(),
+                ]
+            })
+            .collect();
+        names.sort_unstable();
 
-        assert_eq!(migrator.source_version(), SchemaVersion::V0);
-        assert_eq!(
-            migrator.target_version(),
-            SchemaVersion::new(CommitCertificateVersion::V1 as u8)
+        let duplicates: Vec<&str> = names
+            .windows(2)
+            .filter(|w| w[0] == w[1])
+            .map(|w| w[0])
+            .collect();
+        assert!(
+            duplicates.is_empty(),
+            "duplicate migrator names: {duplicates:?}"
         );
     }
 
     #[test]
-    fn test_commit_certificate_migrator_migrate() {
-        let migrator = CommitCertificateMigrator0To1;
-        let target = CommitCertificateVersion::V1 as u8;
+    fn invalid_payloads_migrator_only_lands_in_v3() {
+        let v1_row = [InvalidPayloadsVersion::V1 as u8, 0, 1, 2];
 
-        // Empty bytes -> error
-        let result = migrator.migrate(&[]);
-        assert!(result.is_err());
-
-        let data = vec![5, 10, 20, 30];
-        let result = migrator.migrate(&data).unwrap();
-        assert_eq!(result[0], target);
-        assert_eq!(result.len(), 1 + data.len());
-    }
-
-    #[test]
-    fn test_execution_payload_migrator_versions() {
-        let migrator = ExecutionPayloadMigrator0To3;
-
-        assert_eq!(migrator.source_version(), SchemaVersion::V0);
         assert_eq!(
-            migrator.target_version(),
-            SchemaVersion::new(ExecutionPayloadVersion::V3 as u8)
+            MigratorSet::v1().invalid_payloads.classify(&v1_row),
+            Ok(RecordState::Migrated)
+        );
+        assert_eq!(
+            MigratorSet::v2().invalid_payloads.classify(&v1_row),
+            Ok(RecordState::Migrated)
+        );
+
+        assert_eq!(
+            MigratorSet::v3().invalid_payloads.name(),
+            "InvalidPayloads v1->v2"
+        );
+        // A V1 row is picked up.
+        assert_eq!(
+            MigratorSet::v3().invalid_payloads.classify(&v1_row),
+            Ok(RecordState::Pending)
+        );
+        // V2 rows are already converged; the step must leave them alone.
+        assert_eq!(
+            MigratorSet::v3().invalid_payloads.classify(&[
+                InvalidPayloadsVersion::V2 as u8,
+                0,
+                1,
+                2
+            ]),
+            Ok(RecordState::Migrated)
         );
     }
 
     #[test]
-    fn test_execution_payload_migrator_migrate() {
-        let migrator = ExecutionPayloadMigrator0To3;
-        let target = ExecutionPayloadVersion::V3 as u8;
+    fn test_invalid_payloads_migrator_migrate() {
+        let height = Height::new(7);
 
-        // Empty bytes -> error
-        let result = migrator.migrate(&[]);
-        assert!(result.is_err());
+        let migrator = InvalidPayloadsMigratorV1ToV2;
+        let inner = test_fixtures::execution_payload();
+        let payload = ArcPayload::from(inner.clone());
+        let v1_row = v1_invalid_payloads_row(height, inner);
+        assert_eq!(v1_row[0], InvalidPayloadsVersion::V1 as u8);
 
-        let data = vec![5, 10, 20, 30];
-        let result = migrator.migrate(&data).unwrap();
-        assert_eq!(result[0], target);
-        assert_eq!(result.len(), 1 + data.len());
+        // The rewrite re-frames the row to V2 and round-trips to the same payload.
+        let migrated = assert_ok!(migrator.migrate(&v1_row));
+        assert_eq!(migrated[0], InvalidPayloadsVersion::V2 as u8);
+        let decoded = assert_ok!(decode_invalid_payloads(&migrated));
+        assert_eq!(decoded.height, height);
+        assert_eq!(decoded.payloads.len(), 1);
+        assert_eq!(decoded.payloads[0].payload, Some(payload));
+
+        // A nested payload too short for Legacy SSZ surfaces as an error, not a silent rewrite.
+        assert_err!(migrator.migrate(&v1_invalid_payloads_row_with_nested(height, vec![0x00])));
     }
 
     #[test]
-    fn test_consensus_block_migrator_versions() {
-        let migrator = ConsensusBlockMigrator0To1;
+    fn test_migrate_prepends_target_version_and_preserves_body() {
+        for (migrator, target_record) in migrators_with_target_records() {
+            let source_record = &target_record[1..];
 
-        assert_eq!(migrator.source_version(), SchemaVersion::V0);
-        assert_eq!(
-            migrator.target_version(),
-            SchemaVersion::new(ConsensusBlockVersion::V1 as u8)
-        );
+            let migrated = migrator.migrate(source_record).unwrap();
+
+            assert_eq!(
+                migrated,
+                target_record,
+                "{} should reproduce the current encoding",
+                migrator.name()
+            );
+        }
     }
 
     #[test]
-    fn test_consensus_block_migrator_migrate() {
-        let migrator = ConsensusBlockMigrator0To1;
-        let target = ConsensusBlockVersion::V1 as u8;
-
-        // Empty bytes -> error
-        let result = migrator.migrate(&[]);
-        assert!(result.is_err());
-
-        let data = vec![5, 10, 20, 30];
-        let result = migrator.migrate(&data).unwrap();
-        assert_eq!(result[0], target);
-        assert_eq!(result.len(), 1 + data.len());
+    fn test_migrate_rejects_empty_record() {
+        for (migrator, _) in migrators_with_target_records() {
+            assert!(matches!(
+                migrator.migrate(&[]),
+                Err(StoreError::Decode(DecodeError::EmptyVersion))
+            ));
+        }
     }
 
     #[test]
-    fn test_proposal_parts_migrator_versions() {
-        let migrator = ProposalPartsMigrator0To1;
-
-        assert_eq!(migrator.source_version(), SchemaVersion::V0);
-        assert_eq!(
-            migrator.target_version(),
-            SchemaVersion::new(ProposalPartsVersion::V1 as u8)
-        );
+    fn test_classify_reports_source_records_as_pending() {
+        for (migrator, target_record) in migrators_with_target_records() {
+            assert_eq!(
+                migrator.classify(&target_record[1..]),
+                Ok(RecordState::Pending),
+                "{} should recognize an unversioned record",
+                migrator.name()
+            );
+        }
     }
 
     #[test]
-    fn test_proposal_parts_migrator_migrate() {
-        let migrator = ProposalPartsMigrator0To1;
-        let target = ProposalPartsVersion::V1 as u8;
-
-        // Empty bytes -> error
-        let result = migrator.migrate(&[]);
-        assert!(result.is_err());
-
-        let data = vec![5, 10, 20, 30];
-        let result = migrator.migrate(&data).unwrap();
-        assert_eq!(result[0], target);
-        assert_eq!(result.len(), 1 + data.len());
+    fn test_classify_reports_target_records_as_migrated() {
+        for (migrator, target_record) in migrators_with_target_records() {
+            assert_eq!(
+                migrator.classify(&target_record),
+                Ok(RecordState::Migrated),
+                "{} should recognize an already migrated record",
+                migrator.name()
+            );
+        }
     }
 
     #[test]
-    fn test_all_migrators_consistent() {
-        // All migrators should have source version 0 for initial migration
-        let migrators = MigratorSet::v1();
+    fn test_classify_rejects_a_record_carrying_two_version_prefixes() {
+        for (migrator, target_record) in migrators_with_target_records() {
+            let doubly_prefixed = migrator.migrate(&target_record).unwrap();
 
-        assert_eq!(migrators.certificate.source_version(), SchemaVersion::V0);
-        assert_eq!(migrators.decided_block.source_version(), SchemaVersion::V0);
-        assert_eq!(
-            migrators.undecided_block.source_version(),
-            SchemaVersion::V0
-        );
-        assert_eq!(migrators.pending_parts.source_version(), SchemaVersion::V0);
-
-        // All should have proper target versions
-        assert_eq!(
-            migrators.certificate.target_version(),
-            SchemaVersion::new(CommitCertificateVersion::V1 as u8)
-        );
-        assert_eq!(
-            migrators.decided_block.target_version(),
-            SchemaVersion::new(ExecutionPayloadVersion::V3 as u8)
-        );
-        assert_eq!(
-            migrators.undecided_block.target_version(),
-            SchemaVersion::new(ConsensusBlockVersion::V1 as u8)
-        );
-        assert_eq!(
-            migrators.pending_parts.target_version(),
-            SchemaVersion::new(ProposalPartsVersion::V1 as u8)
-        );
+            assert_eq!(
+                migrator.classify(&doubly_prefixed),
+                Err(FormatConflict::Unrecognized),
+                "{} should refuse a record it cannot attribute",
+                migrator.name()
+            );
+        }
     }
 
     #[test]
-    fn test_migrator_replaces_version_byte() {
-        // Test that migration replaces the version byte but preserves rest of data
-        let old_version = 0;
-        let test_data = vec![old_version, 1, 2, 3, 4, 5, 6, 7, 8, 9];
+    fn test_classify_rejects_empty_record() {
+        for (migrator, _) in migrators_with_target_records() {
+            assert_eq!(migrator.classify(&[]), Err(FormatConflict::Unrecognized));
+        }
+    }
 
-        let certificate_migrator = CommitCertificateMigrator0To1;
-        let result = certificate_migrator.migrate(&test_data).unwrap();
-
-        // First byte should be the new version
-        assert_eq!(result[0], CommitCertificateVersion::V1 as u8);
-
-        // Rest should be the same
-        assert_eq!(result.len(), 1 + test_data.len());
-        assert_eq!(&result[1..], &test_data[..]);
+    #[test]
+    fn test_classify_rejects_arbitrary_bytes() {
+        for (migrator, _) in migrators_with_target_records() {
+            assert_eq!(
+                migrator.classify(&[5, 10, 20, 30]),
+                Err(FormatConflict::Unrecognized),
+                "{} should refuse a record it cannot attribute",
+                migrator.name()
+            );
+        }
     }
 }

@@ -19,6 +19,8 @@
 use std::fmt;
 use std::str::FromStr;
 
+use strum::{EnumIter, IntoEnumIterator};
+
 /// Vendor-specific media type prefix for Arc Network consensus API
 pub const MEDIA_TYPE_PREFIX: &str = "application/vnd.arc.v";
 
@@ -29,18 +31,33 @@ pub const MEDIA_TYPE_JSON: &str = "application/json";
 pub const MEDIA_TYPE_ANY: &str = "*/*";
 
 /// API version for the consensus layer REST endpoints
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+///
+/// Negotiation is global: every route accepts every version below. Only
+/// `/misbehavior-evidence` renders a different payload per version — see
+/// `docs/misbehavior-evidence.md`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, EnumIter)]
 pub enum ApiVersion {
     /// Version 1 (initial version)
     #[default]
     V1,
+    /// Version 2 — adds the self-contained misbehavior-evidence representation
+    V2,
 }
 
 impl ApiVersion {
+    /// Every version this node serves, ascending. Drives the 406 response body.
+    ///
+    /// Derived from the enum rather than hand-maintained, so a new variant cannot
+    /// be served without being advertised.
+    pub fn supported() -> impl Iterator<Item = Self> {
+        Self::iter()
+    }
+
     /// Returns the version number as a u32
     pub fn as_number(&self) -> u32 {
         match self {
             Self::V1 => 1,
+            Self::V2 => 2,
         }
     }
 
@@ -53,7 +70,9 @@ impl ApiVersion {
     ///
     /// Supported formats:
     /// - `application/vnd.arc.v1+json` -> V1
+    /// - `application/vnd.arc.v2+json` -> V2
     /// - `application/json` -> default (V1)
+    /// - `*/*` -> default (V1)
     /// - Missing/empty -> default (V1)
     ///
     /// Returns `None` if the header specifies an unsupported version or the
@@ -90,6 +109,7 @@ impl FromStr for ApiVersion {
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s {
             "v1" | "1" => Ok(Self::V1),
+            "v2" | "2" => Ok(Self::V2),
             _ => Err(ParseVersionError),
         }
     }
@@ -115,16 +135,40 @@ mod tests {
     fn test_api_version_default() {
         assert_eq!(ApiVersion::default(), ApiVersion::V1);
         assert_eq!(ApiVersion::V1.as_number(), 1);
+        assert_eq!(ApiVersion::V2.as_number(), 2);
     }
 
     #[test]
     fn test_api_version_display() {
         assert_eq!(format!("{}", ApiVersion::V1), "v1");
+        assert_eq!(format!("{}", ApiVersion::V2), "v2");
     }
 
     #[test]
     fn test_api_version_media_type() {
         assert_eq!(ApiVersion::V1.media_type(), "application/vnd.arc.v1+json");
+        assert_eq!(ApiVersion::V2.media_type(), "application/vnd.arc.v2+json");
+    }
+
+    #[test]
+    fn test_supported_lists_every_version_ascending() {
+        assert_eq!(
+            ApiVersion::supported().collect::<Vec<_>>(),
+            vec![ApiVersion::V1, ApiVersion::V2]
+        );
+    }
+
+    #[test]
+    fn test_every_supported_version_round_trips_through_its_media_type() {
+        // Derived from the enum, so a future variant is covered here without the
+        // list being updated by hand.
+        for version in ApiVersion::supported() {
+            assert_eq!(
+                ApiVersion::from_accept_header(&version.media_type()),
+                Some(version),
+                "{version} must be reachable via its own media type"
+            );
+        }
     }
 
     #[test]
@@ -132,6 +176,14 @@ mod tests {
         assert_eq!(
             ApiVersion::from_accept_header("application/vnd.arc.v1+json"),
             Some(ApiVersion::V1)
+        );
+    }
+
+    #[test]
+    fn test_from_accept_header_v2() {
+        assert_eq!(
+            ApiVersion::from_accept_header("application/vnd.arc.v2+json"),
+            Some(ApiVersion::V2)
         );
     }
 
@@ -161,7 +213,7 @@ mod tests {
             None
         );
         assert_eq!(
-            ApiVersion::from_accept_header("application/vnd.arc.v2+json"),
+            ApiVersion::from_accept_header("application/vnd.arc.v3+json"),
             None
         );
     }
@@ -181,7 +233,9 @@ mod tests {
     fn test_from_str() {
         assert_eq!("v1".parse::<ApiVersion>().unwrap(), ApiVersion::V1);
         assert_eq!("1".parse::<ApiVersion>().unwrap(), ApiVersion::V1);
-        assert!("v2".parse::<ApiVersion>().is_err());
+        assert_eq!("v2".parse::<ApiVersion>().unwrap(), ApiVersion::V2);
+        assert_eq!("2".parse::<ApiVersion>().unwrap(), ApiVersion::V2);
+        assert!("v3".parse::<ApiVersion>().is_err());
         assert!("invalid".parse::<ApiVersion>().is_err());
     }
 }

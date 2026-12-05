@@ -3,22 +3,44 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use arc_consensus_types::{Height, B256};
 use arc_node_consensus::store::{
-    rollback_to_height, CERTIFICATES_TABLE, DECIDED_BLOCKS_TABLE, INVALID_PAYLOADS_TABLE,
-    MISBEHAVIOR_EVIDENCE_TABLE, PENDING_PROPOSAL_PARTS_TABLE, PROPOSAL_MONITOR_DATA_TABLE,
-    UNDECIDED_BLOCKS_TABLE,
+    rollback_to_height, DbMetrics, DbUpgrade, Store, CERTIFICATES_TABLE, DECIDED_BLOCKS_TABLE,
+    INVALID_PAYLOADS_TABLE, MISBEHAVIOR_EVIDENCE_TABLE, PENDING_PROPOSAL_PARTS_TABLE,
+    PROPOSAL_MONITOR_DATA_TABLE, UNDECIDED_BLOCKS_TABLE,
 };
 use assert_cmd::assert::OutputAssertExt;
+use bytesize::ByteSize;
 use malachitebft_app_channel::app::types::core::Round;
 use predicates::prelude::*;
 use redb::ReadableTable;
 use tempfile::tempdir;
 
 fn create_test_database(path: PathBuf) {
+    create_test_database_at_heights(path, &[1, 2, 3]);
+}
+
+fn create_database_with_row_above_the_certificate_tip(path: &Path) {
+    create_test_database(path.to_path_buf());
+    let db = redb::Database::builder()
+        .open(path)
+        .expect("Failed to open test database");
+    let tx = db.begin_write().expect("Failed to begin write");
+    {
+        let mut decided = tx
+            .open_table(DECIDED_BLOCKS_TABLE)
+            .expect("Failed to open decided blocks table");
+        decided
+            .insert(Height::new(6), vec![6])
+            .expect("insert decided block above the certificate tip");
+    }
+    tx.commit().expect("Failed to commit transaction");
+}
+
+fn create_test_database_at_heights(path: PathBuf, heights: &[u64]) {
     let db = redb::Database::builder()
         .create(&path)
         .expect("Failed to create test database");
@@ -47,8 +69,8 @@ fn create_test_database(path: PathBuf) {
             .open_table(PENDING_PROPOSAL_PARTS_TABLE)
             .expect("Failed to open pending proposal parts table");
 
-        for h in 1u64..=3 {
-            let h_u8 = u8::try_from(h).expect("loop index fits in u8");
+        for &h in heights {
+            let h_u8 = u8::try_from(h).expect("test height fits in u8");
             let height = Height::new(h);
             let payload = vec![h_u8];
             certificates
@@ -360,7 +382,7 @@ fn test_rollback_removes_all_composite_key_variations() {
 }
 
 #[test]
-fn test_rollback_with_batch_size_one() {
+fn test_rollback_removes_heights_above_the_target() {
     let dir = tempdir().unwrap();
     let db_path = dir.path().join("store.db");
 
@@ -402,9 +424,7 @@ fn test_rollback_with_batch_size_one() {
         tx.commit().unwrap();
     }
 
-    // Roll back to height 2, batch_size=1 forces 3 separate transactions (heights 3, 4, 5)
-    let report =
-        rollback_to_height(&db, Height::new(2), 1, false).expect("rollback should succeed");
+    let report = rollback_to_height(&db, Height::new(2), false).expect("rollback should succeed");
 
     assert_eq!(report.certificates, 3);
     assert_eq!(report.decided_blocks, 3);
@@ -444,12 +464,9 @@ fn test_rollback_with_batch_size_one() {
     }
 }
 
-/// Regression test: batch_size that doesn't divide evenly into the deletion range.
-/// Heights 1–7, target=2, batch_size=2 → 5 heights to delete (3,4,5,6,7).
-/// Batches (high-to-low): [6,7], [4,5], [3]. The last partial batch must clamp
-/// at the lower bound and not delete heights 1 or 2.
+/// Heights 1–7, target=2 → remove 3..=7 and leave 1..=2.
 #[test]
-fn test_rollback_uneven_batch_respects_lower_bound() {
+fn test_rollback_respects_the_target_lower_bound() {
     let dir = tempdir().unwrap();
     let db_path = dir.path().join("store.db");
 
@@ -490,8 +507,7 @@ fn test_rollback_uneven_batch_respects_lower_bound() {
         tx.commit().unwrap();
     }
 
-    let report =
-        rollback_to_height(&db, Height::new(2), 2, false).expect("rollback should succeed");
+    let report = rollback_to_height(&db, Height::new(2), false).expect("rollback should succeed");
 
     assert_eq!(report.certificates, 5);
     assert_eq!(report.decided_blocks, 5);
@@ -704,6 +720,80 @@ fn test_rollback_to_height_above_current_errors() {
 }
 
 #[test]
+fn test_rollback_num_heights_counts_down_from_the_highest_stored_row() {
+    let dir = tempdir().unwrap();
+    let home_dir = dir.path();
+    fs::create_dir_all(home_dir).unwrap();
+    let db_path = home_dir.join("store.db");
+    create_database_with_row_above_the_certificate_tip(&db_path);
+
+    let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("arc-node-consensus"));
+    cmd.args([
+        "db",
+        "rollback",
+        "--home",
+        home_dir.to_str().unwrap(),
+        "--num-heights",
+        "2",
+        "--execute",
+    ])
+    .assert()
+    .success()
+    .stdout(predicate::str::contains("current_height=6"))
+    .stdout(predicate::str::contains("target_height=4"))
+    .stdout(predicate::str::contains(
+        "Database rollback completed successfully",
+    ));
+
+    let db = redb::Database::builder()
+        .open(&db_path)
+        .expect("Failed to reopen test database");
+    let tx = db.begin_read().expect("Failed to start read transaction");
+    let certificates = tx.open_table(CERTIFICATES_TABLE).unwrap();
+    assert!(certificates.get(Height::new(3)).unwrap().is_some());
+    let decided = tx.open_table(DECIDED_BLOCKS_TABLE).unwrap();
+    assert!(decided.get(Height::new(6)).unwrap().is_none());
+    assert!(decided.get(Height::new(3)).unwrap().is_some());
+}
+
+#[test]
+fn test_rollback_to_height_below_a_row_above_the_certificate_tip() {
+    let dir = tempdir().unwrap();
+    let home_dir = dir.path();
+    fs::create_dir_all(home_dir).unwrap();
+    let db_path = home_dir.join("store.db");
+    create_database_with_row_above_the_certificate_tip(&db_path);
+
+    let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("arc-node-consensus"));
+    cmd.args([
+        "db",
+        "rollback",
+        "--home",
+        home_dir.to_str().unwrap(),
+        "--to-height",
+        "3",
+        "--execute",
+    ])
+    .assert()
+    .success()
+    .stdout(predicate::str::contains(
+        "Database rollback completed successfully",
+    ));
+
+    let db = redb::Database::builder()
+        .open(&db_path)
+        .expect("Failed to reopen test database");
+    let tx = db.begin_read().expect("Failed to start read transaction");
+    let certificates = tx.open_table(CERTIFICATES_TABLE).unwrap();
+    assert_eq!(
+        certificates.last().unwrap().map(|(k, _)| k.value()),
+        Some(Height::new(3))
+    );
+    let decided = tx.open_table(DECIDED_BLOCKS_TABLE).unwrap();
+    assert!(decided.get(Height::new(6)).unwrap().is_none());
+}
+
+#[test]
 fn test_rollback_to_height_zero_errors() {
     let dir = tempdir().unwrap();
     let home_dir = dir.path();
@@ -724,4 +814,60 @@ fn test_rollback_to_height_zero_errors() {
     .assert()
     .failure()
     .stderr(predicate::str::contains("erase genesis"));
+}
+
+/// Rolling back below a recorded floor lowers it, through the operator-facing command rather
+/// than a direct call. The store keeps a floor above the rolled-back tip, so the surviving
+/// rows stay withheld; what moves is the height the node resumes serving from.
+#[tokio::test]
+async fn test_rollback_command_lowers_the_history_floor() {
+    let dir = tempdir().unwrap();
+    let home_dir = dir.path();
+    fs::create_dir_all(home_dir).unwrap();
+    let db_path = home_dir.join("store.db");
+
+    // A pipeline-synced store: heights 1-3 and 50-52 with nothing in between.
+    create_test_database_at_heights(db_path.clone(), &[1, 2, 3, 50, 51, 52]);
+    open_store(&db_path)
+        .await
+        .advance_history_min_height(Height::new(50))
+        .await
+        .expect("record the sync floor");
+
+    let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("arc-node-consensus"));
+    cmd.args([
+        "db",
+        "rollback",
+        "--home",
+        home_dir.to_str().unwrap(),
+        "--to-height",
+        "30",
+        "--execute",
+    ])
+    .assert()
+    .success()
+    .stdout(predicate::str::contains(
+        "Database rollback completed successfully",
+    ));
+
+    assert_eq!(
+        open_store(&db_path)
+            .await
+            .history_min_height()
+            .await
+            .expect("read the floor back"),
+        Some(Height::new(31)),
+        "the floor must follow the rollback down instead of describing removed history"
+    );
+}
+
+async fn open_store(path: &Path) -> Store {
+    Store::open(
+        path,
+        DbMetrics::default(),
+        DbUpgrade::Skip,
+        ByteSize::mib(64),
+    )
+    .await
+    .expect("store opens")
 }

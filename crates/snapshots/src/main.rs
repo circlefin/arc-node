@@ -17,14 +17,16 @@
 //! arc-snapshots — download and extract Arc node snapshots.
 
 use std::ffi::OsString;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
 use eyre::Result;
 use tokio::task;
 use tracing::info;
 
-use arc_snapshots::download::{self, Chain, ExecutionSnapshotSource};
+use arc_snapshots::download::{
+    self, parse_snapshot_url, Chain, SnapshotSourceRequest, SnapshotSources, SnapshotUrl,
+};
 use arc_snapshots::manifest::{self, ElProfile};
 
 /// Environment variable that overrides the execution binary.
@@ -48,38 +50,42 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
-    /// Download the latest snapshot and extract EL and CL data to their respective directories.
+    /// Restore snapshot layers selected by the execution profile.
     Download(DownloadArgs),
 }
 
 /// Download Arc node snapshots.
 ///
-/// Downloads separate EL and CL archives and extracts them:
-///   - execution archive (bare paths, e.g. db/) → --execution-path
-///   - consensus archive (bare paths, e.g. store.db) → --consensus-path
+/// Hands the execution manifest to `arc-node-execution download`. Archive
+/// restores also extract the matching consensus snapshot.
 #[derive(Debug, Parser)]
 struct DownloadArgs {
-    /// URL of the execution layer snapshot archive.
+    /// Link to a snapshot manifest, or to a snapshot server.
     ///
-    /// Give this together with --consensus-url, or omit both to fetch the latest
-    /// matched pair for --chain.
-    #[arg(long)]
-    execution_url: Option<String>,
-
-    /// URL of the consensus layer snapshot archive.
+    /// A manifest link ends in /manifest.json, and the tool restores that snapshot.
+    /// For an archive restore, the link must have the form <server>/download/.../
+    /// manifest.json: the tool asks <server> for its list of snapshots to find the
+    /// matching consensus snapshot.
     ///
-    /// Give this together with --execution-url, or omit both to fetch the latest
-    /// matched pair for --chain.
-    #[arg(long)]
-    consensus_url: Option<String>,
+    /// A server link is the address where a server publishes its list of snapshots,
+    /// such as https://snapshots.arc.network/api. The tool asks the link for the
+    /// list and restores the newest snapshot. The link is used exactly as given:
+    /// it must use http or https and have no query string or fragment. A link that
+    /// is not a server fails at that first request, before anything is downloaded
+    /// or deleted.
+    ///
+    /// A link to any other file, such as consensus.tar.lz4, is rejected before the
+    /// tool does any work. Without this flag, the tool restores the latest snapshot
+    /// from https://snapshots.arc.network/api.
+    #[arg(long, value_parser = parse_snapshot_url)]
+    snapshot_url: Option<SnapshotUrl>,
 
     /// Network to download a snapshot for.
     ///
-    /// Required when a snapshot URL is not given, since it selects the latest
-    /// snapshot from the API. Also required when the execution snapshot is a
-    /// manifest url: arc-node-execution uses it to select the chainspec.
+    /// Selects the snapshot API network and the chainspec used by
+    /// arc-node-execution.
     #[arg(long)]
-    chain: Option<Chain>,
+    chain: Chain,
 
     /// Directory to extract execution layer data into.
     ///
@@ -87,32 +93,24 @@ struct DownloadArgs {
     #[arg(long)]
     execution_path: Option<PathBuf>,
 
-    /// Directory to extract consensus layer data into.
+    /// Consensus home used by archive restores and the --force consensus reset.
     ///
     /// Defaults to ~/.arc/consensus.
     #[arg(long)]
     consensus_path: Option<PathBuf>,
 
-    /// Restore both layers whatever they already hold.
+    /// Restore the layers selected by --el-profile regardless of current data.
     ///
-    /// Without this, a layer holding the requested snapshot is left alone, and a
-    /// layer holding data that no restore recorded stops the run.
-    ///
-    /// This changes only *whether* a layer is restored, not how. Within one layer,
-    /// a restore does not leave files from an older snapshot beside the new one.
-    ///
-    /// The layers are restored in sequence, so an interrupted run can leave them
-    /// at different stages. Markers make that detectable rather than self-healing:
-    /// a layer holding data with no marker is not overwritten by a restore
-    /// unless the operator passes `--force`.
+    /// Also resets the consensus home to match: deletes store.db, the snapshot
+    /// marker and staging directory, and everything under config/ and wal/
+    /// except config/priv_validator_key.json and wal/consensus.wal. Other files
+    /// in the home are left alone.
     #[arg(long = "force")]
     force_redownload: bool,
 
-    /// Execution component preset for a manifest download: minimal, full, or
-    /// archive.
+    /// Execution component preset: minimal, full, or archive.
     ///
-    /// Defaults to minimal. The preset applies only when the execution snapshot
-    /// is a manifest.
+    /// Defaults to minimal.
     #[arg(long, value_enum, default_value_t = ElProfile::Minimal)]
     el_profile: ElProfile,
 }
@@ -132,12 +130,10 @@ async fn main() -> Result<()> {
     }
 }
 
-/// The directories a restore writes to: the execution and consensus targets
-/// and the staging directory downloads land in first.
+/// The execution and consensus directories a restore writes to.
 struct SnapshotDirs {
     execution: PathBuf,
     consensus: PathBuf,
-    tmp: PathBuf,
 }
 
 pub(crate) async fn run_download(args: DownloadArgs) -> Result<()> {
@@ -153,78 +149,34 @@ pub(crate) async fn run_download(args: DownloadArgs) -> Result<()> {
         .ok_or_else(|| {
             eyre::eyre!("Could not determine default consensus path; use --consensus-path")
         })?;
-    let tmp = snapshot_tmp_dir(&execution, &consensus)?;
     let dirs = SnapshotDirs {
         execution,
         consensus,
-        tmp,
     };
 
-    let (source, consensus_url) =
-        resolve_sources(args.execution_url, args.consensus_url, args.chain).await?;
-
-    match source {
-        ExecutionSnapshotSource::Archive(execution_url) => {
-            run_download_archive_snapshot(
-                execution_url,
-                consensus_url,
-                dirs,
-                args.force_redownload,
-            )
-            .await?;
-        }
-        ExecutionSnapshotSource::Manifest(manifest_url) => {
-            let chain = args
-                .chain
-                .ok_or_else(|| eyre::eyre!("--chain is required for a manifest download"))?;
-            let restore = ManifestRestore {
-                chain,
-                profile: args.el_profile,
-                manifest_url,
-                consensus_url,
-                dirs,
-                force_redownload: args.force_redownload,
-                binary: execution_binary()?,
-            };
-            run_download_manifest_snapshot(restore, manifest::CommandDownloader).await?;
-        }
-    }
+    let sources = resolve_sources(SnapshotSourceRequest {
+        chain: args.chain,
+        profile: args.el_profile,
+        snapshot_url: args.snapshot_url,
+    })
+    .await?;
+    let restore = ManifestRestore {
+        chain: args.chain,
+        profile: args.el_profile,
+        manifest_url: sources.manifest_url,
+        consensus_url: sources.consensus_url,
+        dirs,
+        force_redownload: args.force_redownload,
+        binary: execution_binary()?,
+    };
+    run_download_manifest_snapshot(restore, manifest::CommandDownloader).await?;
 
     info!("Snapshot operation complete");
     Ok(())
 }
 
-/// Restores both layers from single lz4 archives with the native path.
-async fn run_download_archive_snapshot(
-    execution_url: String,
-    consensus_url: String,
-    dirs: SnapshotDirs,
-    force_redownload: bool,
-) -> Result<()> {
-    info!(
-        execution_url = %execution_url,
-        consensus_url = %consensus_url,
-        execution_dir = %dirs.execution.display(),
-        consensus_dir = %dirs.consensus.display(),
-        "Starting snapshot download"
-    );
-    download::stream_and_extract_both(
-        execution_url,
-        consensus_url,
-        dirs.execution,
-        dirs.consensus,
-        dirs.tmp,
-        force_redownload,
-    )
-    .await
-}
-
 /// A manifest restore: which snapshot, where it goes, and how much of the
 /// execution layer to fetch.
-///
-/// A struct rather than a parameter list because `manifest_url` and
-/// `consensus_url` are both `String`: swapping them at a call site would
-/// compile and hand each URL to the wrong layer.
 struct ManifestRestore {
     /// Chain passed to `arc-node-execution download --chain`.
     chain: Chain,
@@ -232,9 +184,9 @@ struct ManifestRestore {
     profile: ElProfile,
     /// URL of the reth `manifest.json`.
     manifest_url: String,
-    /// URL of the consensus `.tar.lz4` archive.
-    consensus_url: String,
-    /// Restore targets and the staging directory.
+    /// URL of the consensus archive, present only for archive restores.
+    consensus_url: Option<String>,
+    /// Restore targets.
     dirs: SnapshotDirs,
     /// Whether to discard existing data instead of skipping up-to-date layers.
     force_redownload: bool,
@@ -242,8 +194,7 @@ struct ManifestRestore {
     binary: OsString,
 }
 
-/// Restores the execution layer from a reth manifest with
-/// `arc-node-execution download` and the consensus layer with the native path.
+/// Restores execution from a reth manifest and, for archive, restores consensus.
 ///
 /// `downloader` is a parameter so tests can record the invocation instead of
 /// launching a process.
@@ -262,8 +213,8 @@ where
     } = restore;
 
     let marker = manifest::manifest_marker(&manifest_url, profile);
-    // Before the consensus restore, so a datadir this tool must not touch stops
-    // the run rather than aborting it with one layer already replaced.
+    // Before any restore, so a datadir this tool must not touch stops the run
+    // rather than aborting it with one layer already replaced.
     let restore_execution = download::should_download(
         "Execution layer",
         &dirs.execution,
@@ -271,10 +222,31 @@ where
         download::execution_snapshot_exists(&dirs.execution),
         force_redownload,
     )?;
+
+    let restores_consensus = profile == ElProfile::Archive;
+    if restores_consensus {
+        let url = consensus_url
+            .as_deref()
+            .ok_or_else(|| eyre::eyre!("archive restore resolved no consensus snapshot URL"))?;
+        download::should_download(
+            "Consensus layer",
+            &dirs.consensus,
+            url,
+            download::consensus_snapshot_exists(&dirs.consensus),
+            force_redownload,
+        )?;
+    } else if restore_execution
+        && !force_redownload
+        && download::consensus_snapshot_exists(&dirs.consensus)
+    {
+        eyre::bail!(
+            "consensus home {} contains store.db; pass --force to reset it \
+             before restoring execution with the {profile} profile",
+            dirs.consensus.display()
+        );
+    }
+
     if restore_execution {
-        // reth writes into the datadir in place, so the directory is deleted
-        // before the download.
-        // Checking that the binary is there before deleting the existing data.
         downloader.ensure_available(&binary)?;
     }
 
@@ -286,22 +258,16 @@ where
         "Starting snapshot download"
     );
 
-    download::stream_restore_consensus(
-        consensus_url,
-        dirs.consensus.clone(),
-        dirs.tmp.clone(),
-        force_redownload,
-    )
-    .await?;
+    if restores_consensus {
+        let url = consensus_url
+            .ok_or_else(|| eyre::eyre!("archive restore resolved no consensus snapshot URL"))?;
+        download::stream_restore_consensus(url, dirs.consensus.clone(), force_redownload).await?;
+    }
 
     if restore_execution {
-        // reth writes into the datadir in place and writes only the files its
-        // manifest lists, so whatever is already there survives and mixes with
-        // the new data. Reaching this branch means the datadir is being
-        // replaced — because --force says so, or because the marker names a
-        // different snapshot — so it has to go first either way. There is no
-        // staging alternative: the download lands directly in the datadir.
-        manifest::clear_datadir(&dirs.execution)?;
+        // reth's --force does not touch the marker, so remove it before starting
+        // the next restore.
+        download::remove_snapshot_marker(&dirs.execution)?;
 
         let el_dir = dirs.execution.clone();
         let el_url = manifest_url.clone();
@@ -316,44 +282,26 @@ where
         })
         .await??;
 
-        // Reached only when the child exits zero, so an interrupted restore
-        // leaves a datadir with no marker — which the next run refuses to touch
-        // without --force rather than starting a node on part of a snapshot.
-        download::write_snapshot_version(&dirs.execution, &marker)?;
+        if !restores_consensus && force_redownload {
+            download::reset_consensus_home(&dirs.consensus)?;
+        }
+
+        // Reached only on success, so the marker records a complete snapshot;
+        // an interrupted restore does not write a marker.
+        download::write_snapshot_marker(&dirs.execution, &marker)?;
     }
 
     Ok(())
 }
 
-/// Determines the execution snapshot source and consensus URL.
-///
-/// Explicit URLs are given together so both layers come from the same block. A
-/// consensus snapshot from a different block leaves the node unable to hand off
-/// between the layers. When both URLs are omitted, the latest matched pair for
-/// `chain` is resolved from the API.
-async fn resolve_sources(
-    execution_url: Option<String>,
-    consensus_url: Option<String>,
-    chain: Option<Chain>,
-) -> Result<(ExecutionSnapshotSource, String)> {
-    match (execution_url, consensus_url) {
-        (Some(el), Some(cl)) => Ok((ExecutionSnapshotSource::from_url(el), cl)),
-        (Some(_), None) => eyre::bail!(
-            "--execution-url requires --consensus-url; omit both to resolve a matched pair"
-        ),
-        (None, None) => {
-            let chain = chain.ok_or_else(|| {
-                eyre::eyre!(
-                    "--chain is required when --execution-url and --consensus-url are not provided"
-                )
-            })?;
-            info!(chain = %chain, "Fetching latest snapshot URLs");
-            download::resolve_snapshot_sources(chain).await
-        }
-        (None, Some(_)) => eyre::bail!(
-            "--consensus-url requires --execution-url; omit both to resolve a matched pair"
-        ),
-    }
+/// Determines the snapshot URLs required by the requested execution profile.
+async fn resolve_sources(request: SnapshotSourceRequest) -> Result<SnapshotSources> {
+    info!(
+        chain = %request.chain,
+        profile = %request.profile,
+        "Resolving snapshot URLs"
+    );
+    download::resolve_snapshot_sources(request).await
 }
 
 /// The execution binary a manifest download is handed to.
@@ -386,69 +334,13 @@ fn resolve_execution_binary(value: Option<OsString>) -> Result<OsString> {
     }
 }
 
-/// Chooses a staging directory that survives forced target cleanup.
-///
-/// The snapshot archives must be downloaded outside both restore targets
-/// because `--force` removes those targets before extraction. Prefer a
-/// sibling of the execution path, then a sibling of the consensus path, and
-/// fail if neither candidate is outside both targets.
-fn snapshot_tmp_dir(execution_dir: &Path, consensus_dir: &Path) -> Result<PathBuf> {
-    let execution_candidate = sibling_tmp_dir(execution_dir);
-    if is_safe_tmp_dir(&execution_candidate, execution_dir, consensus_dir) {
-        return Ok(execution_candidate);
-    }
-
-    let consensus_candidate = sibling_tmp_dir(consensus_dir);
-    if is_safe_tmp_dir(&consensus_candidate, execution_dir, consensus_dir) {
-        return Ok(consensus_candidate);
-    }
-
-    eyre::bail!(
-        "could not derive a snapshot staging directory outside execution and consensus paths"
-    )
-}
-
-/// Returns the conventional snapshot staging directory next to `dir`.
-///
-/// A sibling rather than a child because the execution restore removes its
-/// target: an archive staged inside would be deleted before it could be
-/// extracted. `arc-node-consensus download` stages inside its home instead, since
-/// the consensus restore never removes anything.
-fn sibling_tmp_dir(dir: &Path) -> PathBuf {
-    dir.parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."))
-        .join(".snapshot-tmp")
-}
-
-/// Returns whether `candidate` is outside both restore target directories.
-///
-/// A safe staging directory must not be removed when the execution and
-/// consensus directories are deleted during a clean forced restore.
-fn is_safe_tmp_dir(candidate: &Path, execution_dir: &Path, consensus_dir: &Path) -> bool {
-    !candidate.starts_with(execution_dir) && !candidate.starts_with(consensus_dir)
-}
-
 #[cfg(test)]
 mod tests {
     use std::ffi::{OsStr, OsString};
+    use std::path::Path;
     use std::sync::{Arc, Mutex};
 
     use super::*;
-
-    #[derive(Clone)]
-    struct LogWriter(Arc<Mutex<Vec<u8>>>);
-
-    impl std::io::Write for LogWriter {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(buf);
-            Ok(buf.len())
-        }
-
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
 
     fn parse(args: &[&str]) -> Result<Cli, clap::Error> {
         Cli::try_parse_from(args)
@@ -458,9 +350,8 @@ mod tests {
     struct RecordedCall {
         binary: OsString,
         argv: Vec<OsString>,
-        /// Whether the datadir still held state when the call arrived. Proves
-        /// the forced delete happens before the hand-off, not after.
-        datadir_had_state: bool,
+        /// Whether Arc's completion marker remained at hand-off time.
+        marker_exists: bool,
     }
 
     /// How the fake behaves when a restore reaches it.
@@ -520,9 +411,9 @@ mod tests {
             self.calls.lock().unwrap().push(RecordedCall {
                 binary: binary.to_os_string(),
                 argv: argv.to_vec(),
-                datadir_had_state: datadir
+                marker_exists: datadir
                     .as_deref()
-                    .is_some_and(download::execution_snapshot_exists),
+                    .is_some_and(|dir| dir.join(".snapshot-url").exists()),
             });
 
             if let Some(datadir) = &datadir {
@@ -546,24 +437,27 @@ mod tests {
     const TEST_MANIFEST_URL: &str = "http://x.example/testnet/manifest.json";
     const TEST_CONSENSUS_URL: &str = "http://unreachable.invalid/cl.tar.lz4";
 
-    /// Builds a restore whose consensus layer is already up to date, so nothing
-    /// in the test reaches the network.
+    /// Builds an offline restore for one execution profile.
     fn offline_restore(root: &Path, profile: ElProfile) -> ManifestRestore {
         let execution = root.join("execution");
         let consensus = root.join("consensus");
-        std::fs::create_dir_all(&consensus).unwrap();
-        std::fs::write(consensus.join("store.db"), b"cl").unwrap();
-        download::write_snapshot_version(&consensus, TEST_CONSENSUS_URL).unwrap();
+        let consensus_url = if profile == ElProfile::Archive {
+            std::fs::create_dir_all(&consensus).unwrap();
+            std::fs::write(consensus.join("store.db"), b"cl").unwrap();
+            download::write_snapshot_marker(&consensus, TEST_CONSENSUS_URL).unwrap();
+            Some(TEST_CONSENSUS_URL.to_string())
+        } else {
+            None
+        };
 
         ManifestRestore {
             chain: Chain::Testnet,
             profile,
             manifest_url: TEST_MANIFEST_URL.to_string(),
-            consensus_url: TEST_CONSENSUS_URL.to_string(),
+            consensus_url,
             dirs: SnapshotDirs {
                 execution,
                 consensus,
-                tmp: root.join(".snapshot-tmp"),
             },
             force_redownload: false,
             binary: OsString::from("arc-node-execution"),
@@ -574,7 +468,55 @@ mod tests {
     fn seed_execution_dir(dir: &Path, marker: &str) {
         std::fs::create_dir_all(dir.join("db")).unwrap();
         std::fs::write(dir.join("db/mdbx.dat"), b"state").unwrap();
-        download::write_snapshot_version(dir, marker).unwrap();
+        download::write_snapshot_marker(dir, marker).unwrap();
+    }
+
+    /// Writes files owned by an operator rather than reth's snapshot data.
+    fn seed_operator_files(dir: &Path) {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(dir.join("discovery-secret"), b"secret").unwrap();
+        std::fs::write(dir.join("known-peers.json"), b"[]").unwrap();
+        std::fs::write(dir.join("operator-notes.txt"), b"keep me").unwrap();
+    }
+
+    /// Asserts that a manifest hand-off preserved operator-owned files.
+    fn assert_operator_files_survive(dir: &Path) {
+        assert_eq!(
+            std::fs::read(dir.join("discovery-secret")).unwrap(),
+            b"secret"
+        );
+        assert_eq!(std::fs::read(dir.join("known-peers.json")).unwrap(), b"[]");
+        assert_eq!(
+            std::fs::read(dir.join("operator-notes.txt")).unwrap(),
+            b"keep me"
+        );
+    }
+
+    fn seed_consensus_home(dir: &Path, with_store: bool) {
+        std::fs::create_dir_all(dir.join("config")).unwrap();
+        std::fs::create_dir_all(dir.join("wal")).unwrap();
+        std::fs::write(dir.join("config/priv_validator_key.json"), b"key").unwrap();
+        std::fs::write(dir.join("wal/consensus.wal"), b"wal").unwrap();
+        std::fs::write(dir.join("config/config.toml"), b"stale").unwrap();
+        std::fs::write(dir.join("unrelated"), b"other").unwrap();
+        if with_store {
+            std::fs::write(dir.join("store.db"), b"old-store").unwrap();
+            download::write_snapshot_marker(dir, "http://old/cl").unwrap();
+        }
+    }
+
+    fn assert_consensus_home_reset(dir: &Path, has_store: bool) {
+        assert_eq!(
+            std::fs::read(dir.join("config/priv_validator_key.json")).unwrap(),
+            b"key"
+        );
+        assert_eq!(
+            std::fs::read(dir.join("wal/consensus.wal")).unwrap(),
+            b"wal"
+        );
+        assert!(!dir.join("config/config.toml").exists());
+        assert_eq!(std::fs::read(dir.join("unrelated")).unwrap(), b"other");
+        assert_eq!(dir.join("store.db").exists(), has_store);
     }
 
     #[tokio::test]
@@ -595,6 +537,7 @@ mod tests {
             calls[0].argv,
             [
                 OsString::from("download"),
+                OsString::from("--force"),
                 OsString::from("--chain"),
                 OsString::from("arc-testnet"),
                 OsString::from("--datadir"),
@@ -617,10 +560,8 @@ mod tests {
             "download",
             "--chain",
             "arc-testnet",
-            "--execution-url",
+            "--snapshot-url",
             TEST_MANIFEST_URL,
-            "--consensus-url",
-            TEST_CONSENSUS_URL,
         ])
         .unwrap();
         let Commands::Download(args) = cli.command;
@@ -638,45 +579,143 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn explicit_archive_url_is_accepted_with_the_default_profile() {
-        use tracing::instrument::WithSubscriber;
-
+    async fn arbitrary_explicit_snapshot_url_reaches_the_downloader_unchanged() {
         let root = tempfile::tempdir().unwrap();
-        let execution = root.path().join("execution");
-        let consensus = root.path().join("consensus");
-        let execution_url = "http://unreachable.invalid/el.tar.lz4";
-        let consensus_url = "http://unreachable.invalid/cl.tar.lz4";
-        std::fs::create_dir_all(execution.join("db")).unwrap();
-        std::fs::write(execution.join("db/mdbx.dat"), b"el").unwrap();
-        download::write_snapshot_version(&execution, execution_url).unwrap();
-        std::fs::create_dir_all(&consensus).unwrap();
-        std::fs::write(consensus.join("store.db"), b"cl").unwrap();
-        download::write_snapshot_version(&consensus, consensus_url).unwrap();
-        let args = DownloadArgs {
-            execution_url: Some(execution_url.to_string()),
-            consensus_url: Some(consensus_url.to_string()),
-            chain: None,
-            execution_path: Some(execution),
-            consensus_path: Some(consensus),
-            force_redownload: false,
-            el_profile: ElProfile::Minimal,
-        };
-        let bytes = Arc::new(Mutex::new(Vec::new()));
-        let writer_bytes = Arc::clone(&bytes);
-        let subscriber = tracing_subscriber::fmt()
-            .without_time()
-            .with_ansi(false)
-            .with_target(false)
-            .with_max_level(tracing::Level::WARN)
-            .with_writer(move || LogWriter(Arc::clone(&writer_bytes)))
-            .finish();
+        let arbitrary_url =
+            "https://repo.example/api/download/x/manifest.json?X-Amz-Signature=dead";
+        let cli = parse(&[
+            "arc-snapshots",
+            "download",
+            "--chain",
+            "arc-testnet",
+            "--snapshot-url",
+            arbitrary_url,
+        ])
+        .unwrap();
+        let Commands::Download(args) = cli.command;
+        let sources = resolve_sources(SnapshotSourceRequest {
+            chain: args.chain,
+            profile: args.el_profile,
+            snapshot_url: args.snapshot_url,
+        })
+        .await
+        .unwrap();
+        let mut restore = offline_restore(root.path(), ElProfile::Minimal);
+        restore.manifest_url = sources.manifest_url;
+        restore.consensus_url = sources.consensus_url;
+        let (downloader, calls) = RecordingDownloader::new(FakeOutcome::Succeeds);
 
-        run_download(args)
-            .with_subscriber(subscriber)
+        run_download_manifest_snapshot(restore, downloader)
             .await
             .unwrap();
 
-        assert!(bytes.lock().unwrap().is_empty());
+        let calls = calls.lock().unwrap();
+        let manifest_position = calls[0]
+            .argv
+            .iter()
+            .position(|arg| arg == "--manifest-url")
+            .unwrap();
+        assert_eq!(
+            calls[0].argv.get(manifest_position + 1),
+            Some(&OsString::from(arbitrary_url))
+        );
+    }
+
+    #[tokio::test]
+    async fn manifest_execution_and_consensus_archive_restore_together() {
+        let root = tempfile::tempdir().unwrap();
+        let (_server, consensus_url) = serve_consensus_archive().await;
+        let mut restore = offline_restore(root.path(), ElProfile::Archive);
+        let consensus_dir = restore.dirs.consensus.clone();
+        std::fs::remove_file(consensus_dir.join("store.db")).unwrap();
+        std::fs::remove_file(consensus_dir.join(".snapshot-url")).unwrap();
+        restore.consensus_url = Some(consensus_url.clone());
+        let execution_dir = restore.dirs.execution.clone();
+        let (downloader, calls) = RecordingDownloader::new(FakeOutcome::Succeeds);
+
+        run_download_manifest_snapshot(restore, downloader)
+            .await
+            .unwrap();
+
+        assert_eq!(calls.lock().unwrap().len(), 1);
+        assert!(execution_dir.join("reth.toml").exists());
+        assert_eq!(
+            std::fs::read(consensus_dir.join("store.db")).unwrap(),
+            b"cl"
+        );
+        assert_eq!(
+            std::fs::read_to_string(consensus_dir.join(".snapshot-url")).unwrap(),
+            consensus_url
+        );
+    }
+
+    #[tokio::test]
+    async fn archive_restore_stages_inside_the_consensus_home() {
+        let root = tempfile::tempdir().unwrap();
+        let sibling_staging = root.path().join(".snapshot-tmp");
+        std::fs::write(&sibling_staging, b"operator-data").unwrap();
+        let (_server, consensus_url) = serve_consensus_archive().await;
+        let mut restore = offline_restore(root.path(), ElProfile::Archive);
+        let consensus_dir = restore.dirs.consensus.clone();
+        std::fs::remove_file(consensus_dir.join("store.db")).unwrap();
+        std::fs::remove_file(consensus_dir.join(".snapshot-url")).unwrap();
+        restore.consensus_url = Some(consensus_url);
+        let (downloader, _) = RecordingDownloader::new(FakeOutcome::Succeeds);
+
+        run_download_manifest_snapshot(restore, downloader)
+            .await
+            .unwrap();
+
+        assert_eq!(std::fs::read(&sibling_staging).unwrap(), b"operator-data");
+        assert!(!consensus_dir.join(".snapshot-tmp").exists());
+    }
+
+    #[tokio::test]
+    async fn archive_force_resets_home_before_extracting_the_new_store() {
+        let root = tempfile::tempdir().unwrap();
+        let (_server, consensus_url) = serve_consensus_archive().await;
+        let mut restore = offline_restore(root.path(), ElProfile::Archive);
+        restore.force_redownload = true;
+        restore.consensus_url = Some(consensus_url.clone());
+        seed_consensus_home(&restore.dirs.consensus, true);
+        let consensus = restore.dirs.consensus.clone();
+        let (downloader, calls) = RecordingDownloader::new(FakeOutcome::Succeeds);
+
+        run_download_manifest_snapshot(restore, downloader)
+            .await
+            .unwrap();
+
+        assert_eq!(calls.lock().unwrap().len(), 1);
+        assert_consensus_home_reset(&consensus, true);
+        assert_eq!(std::fs::read(consensus.join("store.db")).unwrap(), b"cl");
+        assert_eq!(
+            std::fs::read_to_string(consensus.join(".snapshot-url")).unwrap(),
+            consensus_url
+        );
+    }
+
+    #[tokio::test]
+    async fn archive_execution_failure_keeps_restored_consensus() {
+        let root = tempfile::tempdir().unwrap();
+        let (_server, consensus_url) = serve_consensus_archive().await;
+        let mut restore = offline_restore(root.path(), ElProfile::Archive);
+        std::fs::remove_file(restore.dirs.consensus.join("store.db")).unwrap();
+        std::fs::remove_file(restore.dirs.consensus.join(".snapshot-url")).unwrap();
+        restore.consensus_url = Some(consensus_url.clone());
+        let consensus = restore.dirs.consensus.clone();
+        let (downloader, calls) = RecordingDownloader::new(FakeOutcome::RunFailsPartway);
+
+        let error = run_download_manifest_snapshot(restore, downloader)
+            .await
+            .unwrap_err();
+
+        assert!(error.to_string().contains("execution download failed"));
+        assert_eq!(calls.lock().unwrap().len(), 1);
+        assert_eq!(std::fs::read(consensus.join("store.db")).unwrap(), b"cl");
+        assert_eq!(
+            std::fs::read_to_string(consensus.join(".snapshot-url")).unwrap(),
+            consensus_url
+        );
     }
 
     #[tokio::test]
@@ -697,6 +736,99 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn pruning_profile_up_to_date_leaves_consensus_untouched() {
+        for profile in [ElProfile::Minimal, ElProfile::Full] {
+            let root = tempfile::tempdir().unwrap();
+            let restore = offline_restore(root.path(), profile);
+            seed_execution_dir(
+                &restore.dirs.execution,
+                &manifest::manifest_marker(TEST_MANIFEST_URL, profile),
+            );
+            seed_consensus_home(&restore.dirs.consensus, true);
+            let (downloader, calls) = RecordingDownloader::new(FakeOutcome::Succeeds);
+
+            run_download_manifest_snapshot(restore, downloader)
+                .await
+                .unwrap();
+
+            assert!(calls.lock().unwrap().is_empty());
+            assert_eq!(
+                std::fs::read(root.path().join("consensus/unrelated")).unwrap(),
+                b"other"
+            );
+            assert_eq!(
+                std::fs::read(root.path().join("consensus/store.db")).unwrap(),
+                b"old-store"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn pruning_restore_without_store_makes_no_consensus_change() {
+        for profile in [ElProfile::Minimal, ElProfile::Full] {
+            let root = tempfile::tempdir().unwrap();
+            let restore = offline_restore(root.path(), profile);
+            seed_consensus_home(&restore.dirs.consensus, false);
+            let (downloader, calls) = RecordingDownloader::new(FakeOutcome::Succeeds);
+
+            run_download_manifest_snapshot(restore, downloader)
+                .await
+                .unwrap();
+
+            assert_eq!(calls.lock().unwrap().len(), 1);
+            assert_eq!(
+                std::fs::read(root.path().join("consensus/unrelated")).unwrap(),
+                b"other"
+            );
+            assert!(!root.path().join("consensus/store.db").exists());
+        }
+    }
+
+    #[tokio::test]
+    async fn pruning_restore_with_store_requires_force_before_touching_either() {
+        let root = tempfile::tempdir().unwrap();
+        let restore = offline_restore(root.path(), ElProfile::Minimal);
+        seed_execution_dir(&restore.dirs.execution, "http://old/manifest");
+        seed_consensus_home(&restore.dirs.consensus, true);
+        let (downloader, calls) = RecordingDownloader::new(FakeOutcome::Succeeds);
+
+        let error = run_download_manifest_snapshot(restore, downloader)
+            .await
+            .unwrap_err();
+
+        assert!(error.to_string().contains("--force"));
+        assert!(calls.lock().unwrap().is_empty());
+        assert_eq!(
+            std::fs::read(root.path().join("execution/db/mdbx.dat")).unwrap(),
+            b"state"
+        );
+        assert_eq!(
+            std::fs::read(root.path().join("consensus/store.db")).unwrap(),
+            b"old-store"
+        );
+    }
+
+    #[tokio::test]
+    async fn pruning_force_resets_consensus_after_execution_succeeds() {
+        for with_store in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let mut restore = offline_restore(root.path(), ElProfile::Full);
+            restore.force_redownload = true;
+            seed_consensus_home(&restore.dirs.consensus, with_store);
+            let consensus = restore.dirs.consensus.clone();
+            let (downloader, calls) = RecordingDownloader::new(FakeOutcome::Succeeds);
+
+            run_download_manifest_snapshot(restore, downloader)
+                .await
+                .unwrap();
+
+            assert_eq!(calls.lock().unwrap().len(), 1);
+            assert_consensus_home_reset(&consensus, false);
+            assert!(!consensus.join(".snapshot-url").exists());
+        }
+    }
+
+    #[tokio::test]
     async fn manifest_restore_repeats_the_hand_off_when_the_profile_changes() {
         // Same manifest URL, different profile: the component set differs, so
         // the restore must run rather than report the datadir as up to date.
@@ -706,6 +838,8 @@ mod tests {
             &restore.dirs.execution,
             &manifest::manifest_marker(TEST_MANIFEST_URL, ElProfile::Minimal),
         );
+        seed_operator_files(&restore.dirs.execution);
+        let execution_dir = restore.dirs.execution.clone();
         let (downloader, calls) = RecordingDownloader::new(FakeOutcome::Succeeds);
 
         run_download_manifest_snapshot(restore, downloader)
@@ -715,13 +849,12 @@ mod tests {
         let calls = calls.lock().unwrap();
         assert_eq!(calls.len(), 1);
         assert!(calls[0].argv.contains(&OsString::from("--archive")));
-        // reth writes in place and only the files its manifest lists, so the
-        // minimal-shaped datadir must be gone before the archive components
-        // land on top of it.
         assert!(
-            !calls[0].datadir_had_state,
-            "a marker mismatch must clear the datadir before reth is invoked"
+            calls[0].argv.contains(&OsString::from("--force")),
+            "reth's cleanup must not depend on Arc's policy --force"
         );
+        assert!(!calls[0].marker_exists);
+        assert_operator_files_survive(&execution_dir);
     }
 
     #[tokio::test]
@@ -813,10 +946,8 @@ mod tests {
         assert!(err.to_string().contains("--force"), "unexpected: {err}");
         assert!(calls.lock().unwrap().is_empty());
 
-        // --force ignores the marker, so the consensus archive is really fetched.
-        let (_server, consensus_url) = serve_consensus_archive().await;
         let mut restore = offline_restore(root.path(), ElProfile::Minimal);
-        restore.consensus_url = consensus_url;
+        restore.consensus_url = None;
         restore.force_redownload = true;
         let (downloader, calls) = RecordingDownloader::new(FakeOutcome::Succeeds);
         run_download_manifest_snapshot(restore, downloader)
@@ -836,59 +967,86 @@ mod tests {
 
     #[tokio::test]
     async fn manifest_restore_touches_nothing_when_the_probe_fails() {
-        // --force is what makes this test bite: it is the mode that deletes the
-        // datadir, so the probe has to reject the binary before that happens.
+        // --force makes reth clear its owned data, so the probe has to reject
+        // the binary before that happens. This proves the guarantee for archive
+        // (which restores consensus) and pruned profiles (which reset it).
+        use ElProfile::{Archive, Full, Minimal};
+
+        for profile in [Minimal, Full, Archive] {
+            let root = tempfile::tempdir().unwrap();
+            let mut restore = offline_restore(root.path(), profile);
+            restore.force_redownload = true;
+            let execution_dir = restore.dirs.execution.clone();
+            let consensus_dir = restore.dirs.consensus.clone();
+            if !consensus_dir.join("store.db").exists() {
+                std::fs::create_dir_all(&consensus_dir).unwrap();
+                std::fs::write(consensus_dir.join("store.db"), b"cl").unwrap();
+            }
+            seed_execution_dir(&execution_dir, "http://old/manifest.json");
+            let outcome = FakeOutcome::ProbeFails;
+            let (downloader, calls) = RecordingDownloader::new(outcome);
+
+            let err = run_download_manifest_snapshot(restore, downloader)
+                .await
+                .unwrap_err();
+
+            assert!(
+                err.to_string().contains("is unusable"),
+                "{profile:?}: unexpected: {err}"
+            );
+            assert!(
+                calls.lock().unwrap().is_empty(),
+                "{profile:?}: no hand-off may happen"
+            );
+            // Both layers are as they were: an unusable binary must cost
+            // nothing.
+            assert_eq!(
+                std::fs::read(execution_dir.join("db/mdbx.dat")).unwrap(),
+                b"state",
+                "{profile:?}: execution changed"
+            );
+            assert_eq!(
+                std::fs::read(consensus_dir.join("store.db")).unwrap(),
+                b"cl",
+                "{profile:?}: consensus changed"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn manifest_restore_failure_under_force_preserves_operator_files() {
         let root = tempfile::tempdir().unwrap();
         let mut restore = offline_restore(root.path(), ElProfile::Minimal);
         restore.force_redownload = true;
-        let (_server, consensus_url) = serve_consensus_archive().await;
-        restore.consensus_url = consensus_url;
         let execution_dir = restore.dirs.execution.clone();
         let consensus_dir = restore.dirs.consensus.clone();
-        seed_execution_dir(&execution_dir, "http://old/manifest.json");
-        let (downloader, calls) = RecordingDownloader::new(FakeOutcome::ProbeFails);
+        seed_consensus_home(&consensus_dir, true);
+        let marker = manifest::manifest_marker(TEST_MANIFEST_URL, ElProfile::Minimal);
+        seed_execution_dir(&execution_dir, &marker);
+        seed_operator_files(&execution_dir);
+        let (downloader, calls) = RecordingDownloader::new(FakeOutcome::RunFailsPartway);
 
         let err = run_download_manifest_snapshot(restore, downloader)
             .await
             .unwrap_err();
 
-        assert!(err.to_string().contains("is unusable"), "unexpected: {err}");
-        assert!(calls.lock().unwrap().is_empty(), "no hand-off may happen");
-        // Both layers are as they were: an unusable binary must cost nothing.
-        assert_eq!(
-            std::fs::read(execution_dir.join("db/mdbx.dat")).unwrap(),
-            b"state"
-        );
-        // The consensus marker, not its contents. The served archive holds the
-        // same bytes the seed does, so only the marker separates "never
-        // restored" from "wiped and restored again".
-        assert_eq!(
-            std::fs::read_to_string(consensus_dir.join(".snapshot-url")).unwrap(),
-            TEST_CONSENSUS_URL
-        );
-    }
-
-    #[tokio::test]
-    async fn manifest_restore_clears_the_datadir_before_the_hand_off_under_force() {
-        let root = tempfile::tempdir().unwrap();
-        let mut restore = offline_restore(root.path(), ElProfile::Minimal);
-        restore.force_redownload = true;
-        // --force ignores the marker, so the consensus archive is really
-        // downloaded; the server has to stay alive for the whole restore.
-        let (_server, consensus_url) = serve_consensus_archive().await;
-        restore.consensus_url = consensus_url;
-        seed_execution_dir(&restore.dirs.execution, "http://old/manifest.json");
-        let (downloader, calls) = RecordingDownloader::new(FakeOutcome::Succeeds);
-
-        run_download_manifest_snapshot(restore, downloader)
-            .await
-            .unwrap();
-
         let calls = calls.lock().unwrap();
+        assert!(err.to_string().contains("execution download failed"));
         assert_eq!(calls.len(), 1);
         assert!(
-            !calls[0].datadir_had_state,
-            "--force must clear the datadir before reth is invoked"
+            calls[0].argv.contains(&OsString::from("--force")),
+            "reth's cleanup must always be requested"
+        );
+        assert!(!calls[0].marker_exists);
+        assert!(!execution_dir.join(".snapshot-url").exists());
+        assert_operator_files_survive(&execution_dir);
+        assert_eq!(
+            std::fs::read(consensus_dir.join("store.db")).unwrap(),
+            b"old-store"
+        );
+        assert_eq!(
+            std::fs::read(consensus_dir.join("unrelated")).unwrap(),
+            b"other"
         );
     }
 
@@ -930,10 +1088,10 @@ mod tests {
         let cli = parse(&[
             "arc-snapshots",
             "download",
-            "--execution-url",
-            "http://example.com/el.tar.lz4",
-            "--consensus-url",
-            "http://example.com/cl.tar.lz4",
+            "--chain",
+            "arc-testnet",
+            "--snapshot-url",
+            TEST_MANIFEST_URL,
             "--execution-path",
             "/tmp/el",
             "--consensus-path",
@@ -941,23 +1099,27 @@ mod tests {
         ])
         .unwrap();
         let Commands::Download(args) = cli.command;
-        assert_eq!(
-            args.execution_url.as_deref(),
-            Some("http://example.com/el.tar.lz4")
-        );
-        assert_eq!(
-            args.consensus_url.as_deref(),
-            Some("http://example.com/cl.tar.lz4")
-        );
+        match args.snapshot_url {
+            Some(SnapshotUrl::Manifest { url, server_url }) => {
+                assert_eq!(url, TEST_MANIFEST_URL);
+                assert_eq!(server_url, None);
+            }
+            Some(SnapshotUrl::Server { .. }) => {
+                panic!("{TEST_MANIFEST_URL} was parsed as a server link");
+            }
+            None => panic!("{TEST_MANIFEST_URL} was not parsed"),
+        }
         assert_eq!(args.execution_path, Some(PathBuf::from("/tmp/el")));
         assert_eq!(args.consensus_path, Some(PathBuf::from("/tmp/cl")));
     }
 
     #[test]
-    fn parse_download_chain_default_is_none() {
-        let cli = parse(&["arc-snapshots", "download"]).unwrap();
-        let Commands::Download(args) = cli.command;
-        assert!(args.chain.is_none());
+    fn parse_download_chain_is_required() {
+        let error = parse(&["arc-snapshots", "download"]).unwrap_err();
+        assert_eq!(
+            error.kind(),
+            clap::error::ErrorKind::MissingRequiredArgument
+        );
     }
 
     #[test]
@@ -967,14 +1129,12 @@ mod tests {
             "download",
             "--chain",
             "arc-devnet",
-            "--execution-url",
-            "http://x/el",
-            "--consensus-url",
-            "http://x/cl",
+            "--snapshot-url",
+            TEST_MANIFEST_URL,
         ])
         .unwrap();
         let Commands::Download(args) = cli.command;
-        assert!(matches!(args.chain, Some(Chain::Devnet)));
+        assert!(matches!(args.chain, Chain::Devnet));
     }
 
     #[test]
@@ -984,34 +1144,31 @@ mod tests {
             "download",
             "--chain",
             "arc-mainnet",
-            "--execution-url",
-            "http://x/el",
-            "--consensus-url",
-            "http://x/cl",
+            "--snapshot-url",
+            TEST_MANIFEST_URL,
         ])
         .unwrap();
         let Commands::Download(args) = cli.command;
-        assert!(matches!(args.chain, Some(Chain::Mainnet)));
+        assert!(matches!(args.chain, Chain::Mainnet));
     }
 
     #[test]
-    fn parse_download_no_chain_with_urls_is_ok() {
-        // Explicit URLs make --chain unnecessary — should parse cleanly.
-        let cli = parse(&[
+    fn parse_download_chain_is_required_with_explicit_urls() {
+        let error = parse(&[
             "arc-snapshots",
             "download",
-            "--execution-url",
-            "http://x/el",
-            "--consensus-url",
-            "http://x/cl",
+            "--snapshot-url",
+            TEST_MANIFEST_URL,
             "--execution-path",
             "/tmp/el",
             "--consensus-path",
             "/tmp/cl",
         ])
-        .unwrap();
-        let Commands::Download(args) = cli.command;
-        assert!(args.chain.is_none());
+        .unwrap_err();
+        assert_eq!(
+            error.kind(),
+            clap::error::ErrorKind::MissingRequiredArgument
+        );
     }
 
     #[test]
@@ -1022,10 +1179,8 @@ mod tests {
             "download",
             "--chain",
             "testnet",
-            "--execution-url",
-            "http://x/el",
-            "--consensus-url",
-            "http://x/cl",
+            "--snapshot-url",
+            TEST_MANIFEST_URL,
         ])
         .is_err());
     }
@@ -1037,10 +1192,8 @@ mod tests {
             "download",
             "--chain",
             "not-a-chain",
-            "--execution-url",
-            "http://x/el",
-            "--consensus-url",
-            "http://x/cl",
+            "--snapshot-url",
+            TEST_MANIFEST_URL,
         ])
         .is_err());
     }
@@ -1052,33 +1205,64 @@ mod tests {
 
     #[test]
     fn parse_download_with_force_flag() {
-        let cli = parse(&["arc-snapshots", "download", "--force"]).unwrap();
+        let cli = parse(&[
+            "arc-snapshots",
+            "download",
+            "--chain",
+            "arc-testnet",
+            "--force",
+        ])
+        .unwrap();
         let Commands::Download(args) = cli.command;
         assert!(args.force_redownload);
     }
 
     #[test]
     fn parse_download_without_force_defaults_to_false() {
-        let cli = parse(&["arc-snapshots", "download"]).unwrap();
+        let cli = parse(&["arc-snapshots", "download", "--chain", "arc-testnet"]).unwrap();
         let Commands::Download(args) = cli.command;
         assert!(!args.force_redownload);
     }
 
     #[test]
     fn parse_download_el_profile() {
-        let cli = parse(&["arc-snapshots", "download"]).unwrap();
+        let cli = parse(&["arc-snapshots", "download", "--chain", "arc-testnet"]).unwrap();
         let Commands::Download(args) = cli.command;
         assert_eq!(args.el_profile, ElProfile::Minimal);
 
-        let cli = parse(&["arc-snapshots", "download", "--el-profile", "archive"]).unwrap();
+        let cli = parse(&[
+            "arc-snapshots",
+            "download",
+            "--chain",
+            "arc-testnet",
+            "--el-profile",
+            "archive",
+        ])
+        .unwrap();
         let Commands::Download(args) = cli.command;
         assert_eq!(args.el_profile, ElProfile::Archive);
 
-        let cli = parse(&["arc-snapshots", "download", "--el-profile", "minimal"]).unwrap();
+        let cli = parse(&[
+            "arc-snapshots",
+            "download",
+            "--chain",
+            "arc-testnet",
+            "--el-profile",
+            "minimal",
+        ])
+        .unwrap();
         let Commands::Download(args) = cli.command;
         assert_eq!(args.el_profile, ElProfile::Minimal);
 
-        let cli = parse(&["arc-snapshots", "download", "--el-profile", "full"]).unwrap();
+        let cli = parse(&[
+            "arc-snapshots",
+            "download",
+            "--chain",
+            "arc-testnet",
+            "--el-profile",
+            "full",
+        ])
+        .unwrap();
         let Commands::Download(args) = cli.command;
         assert_eq!(args.el_profile, ElProfile::Full);
     }
@@ -1146,117 +1330,16 @@ mod tests {
     }
 
     #[test]
-    fn snapshot_tmp_dir_uses_execution_parent() {
-        let execution_dir = Path::new("/tmp/arc/execution");
-        let consensus_dir = Path::new("/tmp/arc/consensus");
-        let tmp_dir = snapshot_tmp_dir(execution_dir, consensus_dir).unwrap();
-
-        assert_eq!(tmp_dir, PathBuf::from("/tmp/arc/.snapshot-tmp"));
-        assert!(!tmp_dir.starts_with(execution_dir));
-        assert!(!tmp_dir.starts_with(consensus_dir));
-    }
-
-    #[test]
-    fn snapshot_tmp_dir_avoids_consensus_target() {
-        let execution_dir = Path::new("/tmp/arc/execution");
-        let consensus_dir = Path::new("/tmp/arc");
-        let tmp_dir = snapshot_tmp_dir(execution_dir, consensus_dir).unwrap();
-
-        assert_eq!(tmp_dir, PathBuf::from("/tmp/.snapshot-tmp"));
-        assert!(!tmp_dir.starts_with(execution_dir));
-        assert!(!tmp_dir.starts_with(consensus_dir));
-    }
-
-    #[test]
-    fn snapshot_tmp_dir_errors_when_candidates_conflict() {
-        let execution_dir = Path::new("/tmp/.snapshot-tmp");
-        let consensus_dir = Path::new("/tmp/.snapshot-tmp");
-        let err = snapshot_tmp_dir(execution_dir, consensus_dir).unwrap_err();
-
-        assert!(err.to_string().contains("could not derive"));
-    }
-
-    #[tokio::test]
-    async fn run_download_rejects_lone_consensus_url() {
-        let args = DownloadArgs {
-            execution_url: None,
-            consensus_url: Some("http://x/cl".into()),
-            chain: Some(Chain::Devnet),
-            execution_path: Some("/tmp/el".into()),
-            consensus_path: Some("/tmp/cl".into()),
-            force_redownload: false,
-            el_profile: ElProfile::Minimal,
-        };
-        let err = run_download(args).await.unwrap_err();
-        assert!(err.to_string().contains("requires --execution-url"));
-    }
-
-    #[tokio::test]
-    async fn run_download_rejects_lone_execution_url_without_chain() {
-        let args = DownloadArgs {
-            execution_url: Some("http://x/el".into()),
-            consensus_url: None,
-            chain: None,
-            execution_path: Some("/tmp/el".into()),
-            consensus_path: Some("/tmp/cl".into()),
-            force_redownload: false,
-            el_profile: ElProfile::Minimal,
-        };
-        let err = run_download(args).await.unwrap_err();
-        assert_eq!(
-            err.to_string(),
-            "--execution-url requires --consensus-url; omit both to resolve a matched pair"
-        );
-    }
-
-    #[tokio::test]
-    async fn run_download_rejects_lone_execution_url_with_chain() {
-        let args = DownloadArgs {
-            execution_url: Some("http://x/el".into()),
-            consensus_url: None,
-            chain: Some(Chain::Devnet),
-            execution_path: Some("/tmp/el".into()),
-            consensus_path: Some("/tmp/cl".into()),
-            force_redownload: false,
-            el_profile: ElProfile::Minimal,
-        };
-        let err = run_download(args).await.unwrap_err();
-        assert_eq!(
-            err.to_string(),
-            "--execution-url requires --consensus-url; omit both to resolve a matched pair"
-        );
-    }
-
-    #[tokio::test]
-    async fn run_download_errors_with_no_chain_and_no_urls() {
-        let args = DownloadArgs {
-            execution_url: None,
-            consensus_url: None,
-            chain: None,
-            execution_path: Some("/tmp/el".into()),
-            consensus_path: Some("/tmp/cl".into()),
-            force_redownload: false,
-            el_profile: ElProfile::Minimal,
-        };
-        let err = run_download(args).await.unwrap_err();
-        assert!(err.to_string().contains("--chain is required"));
-    }
-
-    #[tokio::test]
-    async fn run_download_manifest_requires_chain_even_with_urls() {
-        // A manifest execution URL needs --chain even when both URLs are given —
-        // arc-node-execution picks its chainspec from it. A single archive would
-        // not, so this specifically exercises the manifest path.
-        let args = DownloadArgs {
-            execution_url: Some("http://x/manifest.json".into()),
-            consensus_url: Some("http://x/cl".into()),
-            chain: None,
-            execution_path: Some("/tmp/el".into()),
-            consensus_path: Some("/tmp/cl".into()),
-            force_redownload: false,
-            el_profile: ElProfile::Full,
-        };
-        let err = run_download(args).await.unwrap_err();
-        assert!(err.to_string().contains("--chain is required"));
+    fn parse_download_rejects_consensus_url() {
+        let error = parse(&[
+            "arc-snapshots",
+            "download",
+            "--chain",
+            "arc-testnet",
+            "--consensus-url",
+            "http://x/cl",
+        ])
+        .unwrap_err();
+        assert_eq!(error.kind(), clap::error::ErrorKind::UnknownArgument);
     }
 }

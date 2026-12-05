@@ -114,6 +114,9 @@ pub struct NodeHealthData {
     pub name: String,
     /// Optional grouping label (e.g. "Validators", "Non-Validators").
     pub group: Option<String>,
+    /// Whether the execution layer has rejected an already-decided block.
+    /// Latches, because the node halts rather than exiting.
+    pub finalization_rejected: bool,
     /// Decisions completed in round 0 (optimal).
     pub round_0: u64,
     /// Decisions that needed exactly one retry (round 1).
@@ -122,17 +125,22 @@ pub struct NodeHealthData {
     pub round_gt1: u64,
     /// Total consensus decisions recorded.
     pub total_decisions: u64,
-    /// Cumulative height restart count since process start.
-    pub height_restarts: u64,
     /// Cumulative sync-fell-behind count since process start.
     pub sync_fell_behind: u64,
 }
 
 /// Delta between two health scrapes for a single node.
+///
+/// A `delta_` prefix marks a field as the difference between the two scrapes.
+/// Fields without it are read straight off the later scrape.
 #[derive(Debug, Clone)]
 pub struct NodeHealthDelta {
     pub name: String,
     pub group: Option<String>,
+    /// Whether the node is halted on a rejected block. Not a difference: the
+    /// gauge latches, so a node that halted before the window opened shows no
+    /// change across it and would go unnoticed.
+    pub finalization_rejected: bool,
     /// New round 0 decisions during the observation window.
     pub delta_round_0: i64,
     /// New round 1 decisions.
@@ -141,10 +149,23 @@ pub struct NodeHealthDelta {
     pub delta_round_gt1: i64,
     /// New decisions total.
     pub delta_decisions: i64,
-    /// New height restarts during the observation window.
-    pub delta_height_restarts: i64,
     /// New sync-fell-behind events during the observation window.
     pub delta_sync_fell_behind: i64,
+}
+
+impl NodeHealthDelta {
+    /// Whether any counter went backwards, i.e. the node restarted during the window.
+    pub fn counters_reset(&self) -> bool {
+        [
+            self.delta_round_0,
+            self.delta_round_1,
+            self.delta_round_gt1,
+            self.delta_decisions,
+            self.delta_sync_fell_behind,
+        ]
+        .iter()
+        .any(|&delta| delta < 0)
+    }
 }
 
 /// Priority ordering for node groups: Validators first, then Non-Validators, then ungrouped.

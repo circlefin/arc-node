@@ -52,13 +52,10 @@ services:
       {{#if ../latency_emulation}}
       - ./{{name}}/latency_setup.sh:/usr/local/bin/latency_setup.sh
       {{/if}}
-      {{#unless ../rpc}}
       - ./{{name}}/sockets:/sockets/
-      {{/unless}}
     ports:
       - "{{execution.http_port}}:8545" # HTTP
       - "{{execution.ws_port}}:8546" # WS
-      - "{{execution.authrpc_port}}:8551" # AuthRPC
       - "{{execution.metrics_port}}:9001" # Metrics
       - "{{execution.pprof_port}}:6061" # Pprof
     environment:
@@ -91,16 +88,12 @@ services:
       - "{{{yaml_dq_escape this}}}"
       {{/each}}
       - "--arc-rpc-upstream-url=http://{{consensus.inner.name}}:31000"
-      {{#if ../rpc}}
-      - "--authrpc.addr=0.0.0.0"
-      - "--authrpc.port=8551"
-      - "--authrpc.jwtsecret=/app/assets/jwtsecret"
-      - "--ipcdisable"
-      {{else}}
       - "--ipcpath=/sockets/reth.ipc"
+      {{#if consensus_ipc}}
+      - "--consensus-ipcpath=/sockets/consensus.ipc"
+      {{/if}}
       - "--auth-ipc"
       - "--auth-ipc.path=/sockets/auth.ipc"
-      {{/if}}
       - "--p2p-secret-key=/data/reth/execution-data/nodekey" # default is <datadir>/discovery-secret and randomly generated
       {{#if (lookup ../trusted_peers this.name)}}
       - "--trusted-peers={{lookup ../trusted_peers this.name}}"
@@ -140,9 +133,7 @@ services:
       {{#if ../latency_emulation}}
       - ./{{name}}/latency_setup.sh:/usr/local/bin/latency_setup.sh
       {{/if}}
-      {{#unless ../rpc}}
       - ./{{name}}/sockets:/sockets/
-      {{/unless}}
     ports:
       - "{{consensus.consensus_port}}:27000" # Consensus
       - "{{consensus.metrics_port}}:29000" # Metrics
@@ -167,21 +158,18 @@ services:
       {{#each consensus.cli_flags}}
       - "{{{yaml_dq_escape this}}}"
       {{/each}}
-      {{#if ../rpc}}
-      - "--eth-rpc-endpoint=http://{{execution.inner.name}}:8545"
-      - "--execution-endpoint=http://{{execution.inner.name}}:8551"
-      - "--execution-ws-endpoint=ws://{{execution.inner.name}}:8546"
-      - "--execution-jwt=/app/assets/jwtsecret"
+      {{#if consensus_ipc}}
+      - "--eth-socket=/sockets/consensus.ipc"
       {{else}}
       - "--eth-socket=/sockets/reth.ipc"
-      - "--execution-socket=/sockets/auth.ipc"
       {{/if}}
+      - "--execution-socket=/sockets/auth.ipc"
 
-  {{#if ../images.el_upgrade}}
+  {{#if execution.upgrade_image}}
 
   {{execution.inner.name}}_u:
     container_name: {{execution.inner.name}}_u
-    image: {{../images.el_upgrade}}
+    image: {{execution.upgrade_image}}
     entrypoint: ["/app/assets/entrypoint_el.sh"]
     cap_add:
       - NET_ADMIN
@@ -214,13 +202,10 @@ services:
       {{#if ../latency_emulation}}
       - ./{{name}}/latency_setup.sh:/usr/local/bin/latency_setup.sh
       {{/if}}
-      {{#unless ../rpc}}
       - ./{{name}}/sockets:/sockets/
-      {{/unless}}
     ports:
       - "{{execution.http_port}}:8545" # HTTP
       - "{{execution.ws_port}}:8546"   # WS
-      - "{{execution.authrpc_port}}:8551" # AuthRPC
       - "{{execution.metrics_port}}:9001" # Metrics
       - "{{execution.pprof_port}}:6061" # Pprof
     environment:
@@ -252,28 +237,24 @@ services:
       {{#each execution.cli_flags}}
       - "{{{yaml_dq_escape this}}}"
       {{/each}}
-      - "--arc-rpc-upstream-url=http://{{consensus.inner.name}}{{#if ../images.cl_upgrade}}_u{{/if}}:31000"
-      {{#if ../rpc}}
-      - "--authrpc.addr=0.0.0.0"
-      - "--authrpc.port=8551"
-      - "--authrpc.jwtsecret=/app/assets/jwtsecret"
-      - "--ipcdisable"
-      {{else}}
+      - "--arc-rpc-upstream-url=http://{{consensus.inner.name}}{{#if consensus.upgrade_image}}_u{{/if}}:31000"
       - "--ipcpath=/sockets/reth.ipc"
+      {{#if consensus_ipc}}
+      - "--consensus-ipcpath=/sockets/consensus.ipc"
+      {{/if}}
       - "--auth-ipc"
       - "--auth-ipc.path=/sockets/auth.ipc"
-      {{/if}}
       - "--p2p-secret-key=/data/reth/execution-data/nodekey"
       {{#if (lookup ../trusted_peers this.name)}}
       - "--trusted-peers={{lookup ../trusted_peers this.name}}"
       {{/if}}
   {{/if}}
 
-  {{#if ../images.cl_upgrade}}
+  {{#if consensus.upgrade_image}}
 
   {{consensus.inner.name}}_u:
     container_name: {{consensus.inner.name}}_u
-    image: {{../images.cl_upgrade}}
+    image: {{consensus.upgrade_image}}
     entrypoint: ["/app/assets/entrypoint_cl.sh"]
     cap_add:
       - NET_ADMIN
@@ -305,9 +286,7 @@ services:
       {{#if ../latency_emulation}}
       - ./{{name}}/latency_setup.sh:/usr/local/bin/latency_setup.sh
       {{/if}}
-      {{#unless ../rpc}}
       - ./{{name}}/sockets:/sockets/
-      {{/unless}}
     ports:
       - "{{consensus.consensus_port}}:27000"
       - "{{consensus.metrics_port}}:29000"
@@ -332,15 +311,12 @@ services:
       {{#each consensus.cli_flags_upgraded}}
       - "{{{yaml_dq_escape this}}}"
       {{/each}}
-      {{#if ../rpc}}
-      - "--eth-rpc-endpoint=http://{{execution.inner.name}}_u:8545"
-      - "--execution-endpoint=http://{{execution.inner.name}}_u:8551"
-      - "--execution-ws-endpoint=ws://{{execution.inner.name}}_u:8546"
-      - "--execution-jwt=/app/assets/jwtsecret"
+      {{#if consensus_ipc}}
+      - "--eth-socket=/sockets/consensus.ipc"
       {{else}}
       - "--eth-socket=/sockets/reth.ipc"
-      - "--execution-socket=/sockets/auth.ipc"
       {{/if}}
+      - "--execution-socket=/sockets/auth.ipc"
   {{/if}}
 
   {{! Copied and modified from deployments/remote-signer.yaml }}
@@ -349,19 +325,24 @@ services:
     container_name: {{name}}-signer-proxy
     image: "${REMOTE_SIGNER_IMAGE}"
     platform: linux/amd64
+    restart: unless-stopped
     networks:
-      {{#each consensus.inner.subnet_ips}}
+      {{#each signer_proxy_ips}}
       {{@key}}:
+        ipv4_address: {{this}}
       {{/each}}
-      host-access:
+      signer-egress:
     environment:
       <<: *aws-base
       APP_ENV: ${APP_ENV:-dev}
       APP_PROVIDER_ENCLAVE_CLIENT_BASEURL: {{name}}-signer-enclave:10350
+      {{! The default requestTimeoutMS (500) may be insufficient in emulated containers. }}
+      APP_PROVIDER_ENCLAVE_CLIENT_REQUESTTIMEOUTMS: ${APP_PROVIDER_ENCLAVE_CLIENT_REQUESTTIMEOUTMS:-15000}
       APP_PROVIDER_SECRETS_LOCALSTACK_ENABLED: false
       APP_SERVICE_SIGNER_KEYID: ${APP_SERVICE_SIGNER{{inc @index}}_KEYID:-dev/arc/remote-signer/{{remote_signer}}}
       APP_PROVIDER_AWSKMS_ARNS: ${APP_PROVIDER_AWSKMS_ARNS}
       APP_PROVIDER_ENCLAVE_NITROENCLAVE_ENABLED: ${APP_PROVIDER_ENCLAVE_NITROENCLAVE_ENABLED:-false}
+      AWS_ENDPOINT_URL_DYNAMODB: http://localstack:4566
     ulimits:
       memlock: -1
     volumes:
@@ -370,19 +351,24 @@ services:
     depends_on:
       {{name}}-signer-enclave:
         condition: service_healthy
+      localstack:
+        condition: service_healthy
+    {{! Cannot use curl: recent signer images don't ship curl. }}
     healthcheck:
-      test: ["CMD-SHELL", "curl -f --insecure --http2-prior-knowledge -H 'Content-Type: application/grpc' -X POST http://localhost:10340"]
+      test: ["CMD", "grpc_health_probe", "-addr=localhost:10340"]
       <<: *health-retry
 
   {{name}}-signer-enclave:
     container_name: {{name}}-signer-enclave
     image: "${REMOTE_SIGNER_IMAGE}"
     platform: linux/amd64
+    restart: unless-stopped
     networks:
-      {{#each consensus.inner.subnet_ips}}
+      {{#each signer_enclave_ips}}
       {{@key}}:
+        ipv4_address: {{this}}
       {{/each}}
-      host-access:
+      signer-egress:
     environment:
       APP_ENV: ${APP_ENV:-dev}
       CGO_CFLAGS: "-O -D__BLST_PORTABLE__"
@@ -391,12 +377,66 @@ services:
     ulimits:
       memlock: -1
     entrypoint: ["/usr/local/circle/run_enclave.dev.sh"]
+    depends_on:
+      vsockproxy:
+        condition: service_healthy
     healthcheck:
       test: ["CMD", "grpc_health_probe", "-addr=localhost:10350"]
       <<: *health-retry
   {{/if}}
 
 {{/each}}
+{{#if remote_signer_present}}
+  {{! The enclave process routes KMS traffic through this host-side bridge, which is why
+      the bridge holds the AWS credentials and the enclave holds none. The service key
+      must be exactly `vsockproxy`: the enclave dials that DNS name. }}
+  vsockproxy:
+    container_name: {{compose_project_name}}-vsockproxy
+    image: "${REMOTE_SIGNER_IMAGE}"
+    platform: linux/amd64
+    networks:
+      {{#each networks}}
+      {{name}}:
+      {{/each}}
+      host-access:
+    environment:
+      <<: *aws-base
+      APP_ENV: ${APP_ENV:-dev}
+      APP_PROVIDER_AWSKMS_ARNS: ${APP_PROVIDER_AWSKMS_ARNS}
+      APP_PROVIDER_AWSKMS_LOCALSTACK_ENABLED: false
+      APP_PROVIDER_ENCLAVE_NITROENCLAVE_ENABLED: ${APP_PROVIDER_ENCLAVE_NITROENCLAVE_ENABLED:-false}
+      APP_VSOCKPROXY_BASEPORT: "10316"
+      APP_VSOCKPROXY_MAXCONNS: "50"
+      {{! run-vsockproxy writes this sentinel once its listener is bound. }}
+      VSOCKPROXY_READY_FILE: /tmp/vsockproxy.ready
+    volumes:
+      - "${AWS_PROFILE_PATH:-/dev/null}:/home/circle/.aws/credentials"
+      - "${AWS_PROFILE_PATH:-/dev/null}:/root/.aws/credentials"
+    entrypoint: ["/usr/local/circle/app", "--config", "/usr/local/circle/configs/app.yaml", "run-vsockproxy"]
+    healthcheck:
+      test: ["CMD-SHELL", "test -e /tmp/vsockproxy.ready"]
+      <<: *health-retry
+
+  {{! One shared LocalStack holding the signer's DynamoDB watermark table. }}
+  localstack:
+    container_name: {{compose_project_name}}-localstack
+    image: localstack/localstack:3
+    networks:
+      {{#each networks}}
+      {{name}}:
+      {{/each}}
+      host-access:
+    environment:
+      SERVICES: dynamodb
+      LOCALSTACK_HOST: localstack
+      LOCALSTACK_PORT: 4566
+    volumes:
+      - "{{deployments_dir}}/localstack_scripts/create-watermark-table.sh:/etc/localstack/init/ready.d/create-watermark-table.sh"
+    healthcheck:
+      test: ["CMD-SHELL", "awslocal dynamodb describe-table --table-name watermarks >/dev/null 2>&1"]
+      <<: *health-retry
+{{/if}}
+
   ### Blockscout ###
 
   # Blockscout will be available at http://localhost
@@ -485,6 +525,8 @@ networks:
         - subnet: 172.20.0.0/16
   # Non-internal network for port publishing from containers on internal subnet networks
   host-access:
+    driver: bridge
+  signer-egress:
     driver: bridge
 
 secrets:

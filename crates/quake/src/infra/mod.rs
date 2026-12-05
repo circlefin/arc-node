@@ -92,6 +92,13 @@ pub(crate) trait InfraProvider: Send + Sync + std::any::Any {
     /// Start the given node names or container names, or the whole testnet if no targets are given.
     fn start(&self, targets: &[NodeOrContainerName]) -> Result<()>;
 
+    /// Start the given containers without touching their declared dependencies.
+    ///
+    /// Restores containers a perturbation took down, where the dependencies were
+    /// already running and must be left alone: resolving them would make an
+    /// unrelated dependency's state — paused, unhealthy — fail the restore.
+    fn start_without_deps(&self, containers: &[ContainerName]) -> Result<()>;
+
     /// Stop the given node names or container names, or the whole testnet if no targets are given.
     fn stop(&self, targets: &[NodeOrContainerName]) -> Result<()>;
 

@@ -15,10 +15,15 @@ repository.workspace = true
 
 # alloy
 alloy-consensus.workspace = true
+alloy-eips.workspace = true
 alloy-primitives.workspace = true
 alloy-rlp.workspace = true
+alloy-rpc-types-engine.workspace = true
+arc-consensus-types.workspace = true
+arc-execution-config.workspace = true
 arc-execution-txpool.workspace = true
 arc-precompiles.workspace = true
+arc-primitives.workspace = true
 eyre.workspace = true
 metrics.workspace = true
 
@@ -26,6 +31,7 @@ metrics.workspace = true
 reth-basic-payload-builder.workspace = true
 reth-chainspec.workspace = true
 reth-consensus-common.workspace = true
+reth-engine-primitives.workspace = true
 reth-errors.workspace = true
 reth-ethereum = { workspace = true, features = ["storage-api", "trie"] }
 reth-ethereum-engine-primitives.workspace = true
@@ -45,9 +51,13 @@ reth-trie-parallel.workspace = true
 
 # revm
 revm.workspace = true
+serde = { workspace = true, features = ["derive"] }
+thiserror.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+arc-consensus-types = { workspace = true, features = ["test-utils"] }
+arc-evm.workspace = true
 reth-evm-ethereum.workspace = true
 reth-provider = { workspace = true, features = ["test-utils"] }
 reth-transaction-pool = { workspace = true, features = ["test-utils"] }

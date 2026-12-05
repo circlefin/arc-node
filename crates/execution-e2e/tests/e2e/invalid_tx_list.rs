@@ -31,6 +31,7 @@
 //! - Disabled invalid_tx_list falls through to full validation
 //! - Payload builder panic populates cache and resubmission is rejected
 
+use alloy_network::ReceiptResponse;
 use alloy_primitives::{address, TxHash};
 use alloy_rpc_types_eth::TransactionRequest;
 use arc_execution_e2e::{ArcSetup, ArcTestNode, TxKind};

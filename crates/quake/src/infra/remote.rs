@@ -108,7 +108,12 @@ impl RemoteInfra {
             &self.root_dir,
             cmd,
         )
-        .wrap_err_with(|| format!("SSH to CC failed for command: {cmd}"))
+        .wrap_err_with(|| {
+            format!(
+                "SSH to CC failed for command: {}",
+                shell::redact_mnemonic_for_log(cmd)
+            )
+        })
     }
 
     /// Same as [`Self::ssh_cc_with_output`], but streams the remote command's
@@ -124,7 +129,12 @@ impl RemoteInfra {
             cmd,
             prefix,
         )
-        .wrap_err_with(|| format!("SSH to CC failed for command: {cmd}"))
+        .wrap_err_with(|| {
+            format!(
+                "SSH to CC failed for command: {}",
+                shell::redact_mnemonic_for_log(cmd)
+            )
+        })
     }
 
     /// SSH a command to a node. If no command is provided, an interactive shell will be opened.
@@ -657,6 +667,10 @@ impl InfraProvider for RemoteInfra {
 
     fn start(&self, containers: &[NodeOrContainerName]) -> Result<()> {
         self.exec_on_containers("docker compose up -d", containers)
+    }
+
+    fn start_without_deps(&self, containers: &[ContainerName]) -> Result<()> {
+        self.exec_on_containers("docker compose up -d --no-deps", containers)
     }
 
     fn stop(&self, containers: &[NodeOrContainerName]) -> Result<()> {

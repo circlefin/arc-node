@@ -94,6 +94,33 @@ pub(crate) async fn wait_for_node(
     Ok(())
 }
 
+/// Wait until every given node's CL RPC answers `/status`, i.e. its consensus process is up.
+/// Requires a 2xx: in remote mode the URL goes through a proxy that answers for a down CL too.
+pub(crate) async fn wait_for_cl_rpc(
+    node_urls: Vec<(NodeName, Url)>,
+    timeout: Duration,
+) -> Result<()> {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .build()?;
+    let deadline = Instant::now() + timeout;
+    for (node, url) in node_urls {
+        let status_url = format!("{}/status", url.as_str().trim_end_matches('/'));
+        loop {
+            match client.get(&status_url).send().await {
+                Ok(resp) if resp.status().is_success() => break,
+                Ok(resp) => debug!("⏳ {node} CL RPC not ready: HTTP {}", resp.status()),
+                Err(e) => debug!("⏳ {node} CL RPC not ready: {e}"),
+            }
+            if Instant::now() >= deadline {
+                bail!("⌛️ Timeout waiting for {node} CL RPC ({status_url}) to come up");
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    }
+    Ok(())
+}
+
 /// Wait for all given nodes to finish syncing (eth_syncing returns false).
 pub(crate) async fn wait_for_nodes_sync(
     node_urls: Vec<(NodeName, Url)>,
@@ -297,5 +324,50 @@ fn print_round_summary(histogram: &BTreeMap<i64, u64>, total: u64) {
             0.0
         };
         info!("  round {round}: {count} blocks ({pct:.1}%)");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{http::StatusCode, routing::get, Router};
+
+    /// Serve `/val-1/cl/status` with the given HTTP status on a loopback port and return the
+    /// CL base URL, shaped like the remote-mode proxy URL.
+    async fn serve_status(status: StatusCode) -> Url {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = Router::new().route("/val-1/cl/status", get(move || async move { status }));
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        Url::parse(&format!("http://{addr}/val-1/cl/")).unwrap()
+    }
+
+    #[tokio::test]
+    async fn wait_for_cl_rpc_returns_once_status_answers() {
+        let url = serve_status(StatusCode::OK).await;
+        wait_for_cl_rpc(vec![("val-1".into(), url)], Duration::from_secs(5))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn wait_for_cl_rpc_keeps_waiting_through_proxy_errors() {
+        let url = serve_status(StatusCode::BAD_GATEWAY).await;
+        let err = wait_for_cl_rpc(vec![("val-1".into(), url)], Duration::from_secs(1))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("Timeout waiting for val-1 CL RPC"));
+    }
+
+    #[tokio::test]
+    async fn wait_for_cl_rpc_times_out_when_nothing_listens() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+        let url = Url::parse(&format!("http://{addr}")).unwrap();
+        let err = wait_for_cl_rpc(vec![("val-1".into(), url)], Duration::from_secs(1))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("Timeout waiting for val-1 CL RPC"));
     }
 }

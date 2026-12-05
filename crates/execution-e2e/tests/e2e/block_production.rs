@@ -22,7 +22,9 @@ use alloy_rpc_types_eth::BlockNumberOrTag;
 use arc_execution_e2e::{ArcSetup, ArcTestNode};
 use eyre::Result;
 
-use super::helpers::payload::{forkchoice_state, mutate_payload, next_payload_attributes};
+use super::helpers::payload::{
+    build_attributes, forkchoice_state, mutate_payload, next_payload_attributes,
+};
 
 /// Test produce a single block.
 #[tokio::test]
@@ -66,6 +68,25 @@ async fn test_incremental_block_production() -> Result<()> {
     Ok(())
 }
 
+/// Test that dev-mode block production sets `prev_randao` deterministically to zero.
+#[tokio::test]
+async fn test_prev_randao_is_zero_in_dev_mode() -> Result<()> {
+    reth_tracing::init_test_tracing();
+
+    let mut node = ArcTestNode::start(ArcSetup::new()).await?;
+    for _ in 0..2 {
+        node.produce_block().await?;
+        let block = node.get_block(BlockNumberOrTag::Latest).await?;
+        assert_eq!(
+            block.header.mix_hash,
+            B256::ZERO,
+            "prev_randao mismatch in block {}",
+            block.header.number
+        );
+    }
+    Ok(())
+}
+
 /// Test that blocks with corrupted state root are rejected.
 #[tokio::test]
 async fn test_block_with_corrupted_state_root_rejected() -> Result<()> {
@@ -83,9 +104,9 @@ async fn test_block_with_corrupted_state_root_rejected() -> Result<()> {
 
     let parent = node.get_block(BlockNumberOrTag::Latest).await?;
     let fork_choice_state = forkchoice_state(parent.header.hash);
-    let payload_attributes = next_payload_attributes(parent.header.timestamp);
+    let payload_attributes = next_payload_attributes(&parent.header);
     let fcu_result = node
-        .fork_choice_updated(fork_choice_state, Some(payload_attributes))
+        .fork_choice_updated(fork_choice_state, build_attributes(payload_attributes))
         .await?;
     let payload_id = fcu_result
         .payload_id

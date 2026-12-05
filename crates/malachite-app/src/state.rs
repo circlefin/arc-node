@@ -18,9 +18,11 @@
 //! A regular application would have mempool implemented, a proper database and input methods like RPC.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use eyre::Context as _;
+use tokio::sync::Semaphore;
 use tracing::warn;
 
 use malachitebft_app_channel::app::streaming::StreamId;
@@ -34,18 +36,19 @@ use arc_consensus_types::{
     ConsensusParams, ConsensusSpec, Height, NetworkId, ValidatorSet, ValueId,
 };
 use arc_eth_engine::json_structures::ExecutionBlock;
-use arc_eth_engine::persistence_meter::{NoopPersistenceMeter, PersistenceMeter};
 use arc_signer::ArcSigningProvider;
 use malachitebft_core_types::HeightParams;
 
 use crate::env_config::EnvConfig;
+use crate::handlers::finalized::FinalizationTask;
 use crate::metrics::app::AppMetrics;
 use crate::node::ConsensusIdentity;
 use crate::request::Status;
+use crate::schedule::BlockSchedule;
 use crate::stats::Stats;
 use crate::store::Store;
 use crate::streaming::PartStreamsMap;
-use crate::utils::sync_state::SyncState;
+use crate::utils::sync_state::{sync_state, SyncState};
 use arc_consensus_types::proposal_monitor::ProposalMonitor;
 
 /// A snapshot of the volatile consensus state fields needed to serve status queries.
@@ -56,7 +59,7 @@ use arc_consensus_types::proposal_monitor::ProposalMonitor;
 /// The snapshot is eventually consistent with `State`: it is republished after the
 /// consensus loop finishes handling a message, so a reader may observe a snapshot
 /// that is up to one consensus-message stale. Fields derived from it (e.g. the
-/// `(height, round)` used to query `get_undecided_blocks`) inherit that staleness.
+/// `(height, round)` used to count undecided blocks) inherit that staleness.
 /// This is acceptable for the `/status` RPC — strict freshness would require
 /// re-coupling the request handler to the consensus loop.
 #[derive(Clone, Debug, PartialEq)]
@@ -68,14 +71,37 @@ pub struct StatusSnapshot {
     pub public_key: PublicKey,
     pub previous_block: Option<ExecutionBlock>,
     pub validator_set: ValidatorSet,
+    /// Last decided sync classification. `/ready` must not use this directly:
+    /// it is only updated on decide, so it never decays if consensus stalls.
     pub sync_state: SyncState,
+    /// Threshold used to recompute [`Self::live_sync_state`] at read time.
+    pub sync_catch_up_threshold: Duration,
+    /// Schedule used to age the last decided block from its slot, when present.
+    pub block_schedule: Option<BlockSchedule>,
 }
 
 impl StatusSnapshot {
+    /// Sync state as of this read.
+    ///
+    /// Recomputes from the last decided block's scheduled slot (or header second when
+    /// there is no schedule) so `/ready` cannot stay `InSync` after the node stalls
+    /// without a new decision.
+    pub fn live_sync_state(&self) -> SyncState {
+        match self.previous_block {
+            Some(block) => sync_state(
+                block.timestamp,
+                block.block_number,
+                self.block_schedule,
+                self.sync_catch_up_threshold,
+            ),
+            None => self.sync_state,
+        }
+    }
+
     /// Build the full `Status` response from this snapshot plus live DB/stats queries.
     pub async fn get_status(&self, store: &Store, stats: &Stats) -> eyre::Result<Status> {
         let undecided_blocks_count = store
-            .get_undecided_blocks(self.height, self.round)
+            .get_undecided_block_hashes(self.height, self.round)
             .await
             .wrap_err_with(|| {
                 format!(
@@ -97,6 +123,12 @@ impl StatusSnapshot {
             .wrap_err("Failed to get earliest height from the state")?
             .unwrap_or_default();
 
+        let history_min_height = store
+            .history_min_height()
+            .await
+            .wrap_err("Failed to get earliest history height from the state")?
+            .unwrap_or_default();
+
         let pending_proposal_parts = store
             .get_pending_proposal_parts_counts()
             .await
@@ -114,10 +146,11 @@ impl StatusSnapshot {
             prev_payload_hash: self.previous_block.map(|b| b.block_hash),
             db_latest_height,
             db_earliest_height,
+            history_min_height,
             undecided_blocks_count,
             pending_proposal_parts,
             validator_set: self.validator_set.clone(),
-            sync_state: self.sync_state,
+            sync_state: self.live_sync_state(),
         })
     }
 }
@@ -146,18 +179,6 @@ impl NextHeightInfo {
             self.target_time,
         )
     }
-}
-
-/// Represents whether or not a decision was successfully committed for the current height.
-/// This is used to determine the appropriate next steps when a height is finalized,
-/// such as whether to start the next height or restart the current height.
-#[derive(Debug)]
-pub enum Decision {
-    /// Decision was sucessfully committed, and we have the information needed to start the next height.
-    Success(Box<NextHeightInfo>),
-
-    /// Processing the decided value failed for the given height and round.
-    Failure(eyre::Report),
 }
 
 /// Proposal-monitor data captured for a height before its monitor exists.
@@ -299,6 +320,9 @@ pub struct State {
     env_config: EnvConfig,
     stats: Stats,
 
+    /// Slots for `GetDecidedValues` reads, one per read that runs at the same time.
+    sync_read_slots: Arc<Semaphore>,
+
     /// The genesis block of the execution layer, fetched at startup.
     genesis_block: ExecutionBlock,
 
@@ -317,9 +341,10 @@ pub struct State {
     pub current_round: Round,
     pub current_proposer: Option<Address>,
 
-    /// Whether the commit for the current height and round was successful or not,
-    /// along with relevant information for next steps.
-    pub decision: Option<Decision>,
+    /// The execution-layer finalization `Decided` started, awaited by
+    /// `Finalized`. At most one height is ever in flight, because consensus
+    /// cannot decide the next height before `Finalized` replies.
+    pub(crate) finalization: Option<FinalizationTask>,
 
     /// The current synchronization state of the node.
     pub sync_state: SyncState,
@@ -338,8 +363,13 @@ pub struct State {
     /// when round 0 of the matching height starts.
     early_arrivals: HashMap<Height, EarlyArrival>,
 
-    /// Meters EL block persistence to apply backpressure during sync catch-up.
-    persistence_meter: Box<dyn PersistenceMeter>,
+    /// Set when EL pipeline sync drove the EL to the network tip during the
+    /// startup handshake. The EL needs time to transition from staged pipeline
+    /// backfill to live sync, so the first synced payload afterward may return
+    /// `SYNCING`. This flag lets the sync path treat that one transient as
+    /// expected (logged and consumed, peer not penalized) instead of an error.
+    /// It is cleared after the first such occurrence.
+    expect_post_pipeline_syncing: bool,
 
     /// Consensus-layer chain spec (fork activation by height).
     #[allow(dead_code)]
@@ -347,6 +377,18 @@ pub struct State {
 
     /// Metrics for the application.
     pub metrics: AppMetrics,
+}
+
+/// Pending-proposal cap: `parallel_requests * batch_size`.
+///
+/// Sized to the consensus input buffer so every in-flight sync response can
+/// be held. Panics if the product overflows or is zero.
+fn pending_proposal_limit(parallel_requests: usize, batch_size: usize) -> usize {
+    let limit = parallel_requests
+        .checked_mul(batch_size)
+        .expect("max_pending_proposals overflow");
+    assert!(limit > 0, "max_pending_proposals must be greater than 0");
+    limit
 }
 
 #[bon::bon]
@@ -383,6 +425,15 @@ impl State {
             spec.fork_version_at(initial_height),
         );
 
+        let max_pending_proposals = pending_proposal_limit(
+            config.value_sync.parallel_requests,
+            config.value_sync.batch_size,
+        );
+
+        let sync_read_slots = Arc::new(Semaphore::new(
+            config.value_sync.max_concurrent_inbound_requests,
+        ));
+
         Self {
             ctx,
             identity,
@@ -392,20 +443,21 @@ impl State {
             validator_set: ValidatorSet::default(), // initially empty, will be updated from reth
             store,
             stream_nonce: 0,
-            streams_map: PartStreamsMap::new(initial_height, 0),
+            streams_map: PartStreamsMap::new(initial_height, 0, max_pending_proposals),
             config,
             env_config,
             stats: Stats::default(),
+            sync_read_slots,
             genesis_block,
             network_id,
             suggested_fee_recipient: AlloyAddress::ZERO.into(),
-            decision: None,
+            finalization: None,
             sync_state: SyncState::CatchingUp, // assume node is catching up at startup until we know more
             previous_block: None,
             consensus_params: ConsensusParams::default(),
             proposal_monitor: None,
             early_arrivals: HashMap::new(),
-            persistence_meter: Box::new(NoopPersistenceMeter),
+            expect_post_pipeline_syncing: false,
             spec,
             metrics,
         }
@@ -431,6 +483,10 @@ impl State {
         &self.metrics
     }
 
+    pub fn sync_read_slots(&self) -> &Arc<Semaphore> {
+        &self.sync_read_slots
+    }
+
     /// Get the chain ID.
     pub fn chain_id(&self) -> ChainId {
         self.spec.chain_id
@@ -453,8 +509,10 @@ impl State {
         self.identity.address()
     }
 
-    /// Get the signing provider
-    pub fn signing_provider(&self) -> &ArcSigningProvider {
+    /// The signing provider, or `None` on a node that does not sign.
+    ///
+    /// Verification does not go through this — that is `ArcVerifier`, which holds no key.
+    pub fn signing_provider(&self) -> Option<&ArcSigningProvider> {
         self.identity.signing_provider()
     }
 
@@ -479,14 +537,6 @@ impl State {
     pub fn set_consensus_params(&mut self, consensus_params: ConsensusParams) {
         self.metrics.update_consensus_params(&consensus_params);
         self.consensus_params = consensus_params;
-    }
-
-    pub fn persistence_meter(&self) -> &dyn PersistenceMeter {
-        self.persistence_meter.as_ref()
-    }
-
-    pub fn set_persistence_meter(&mut self, meter: Box<dyn PersistenceMeter>) {
-        self.persistence_meter = meter;
     }
 
     /// Get mutable reference to the streams map
@@ -564,18 +614,29 @@ impl State {
         self.early_arrivals.retain(|h, _| *h >= current_height);
     }
 
+    /// Record that EL pipeline sync ran during startup, so the next synced
+    /// payload that returns `SYNCING` is treated as the expected one-shot
+    /// pipeline→live transition rather than an error.
+    pub fn note_pipeline_sync_completed(&mut self) {
+        self.expect_post_pipeline_syncing = true;
+    }
+
+    /// Returns whether a post-pipeline `SYNCING` is currently expected, clearing
+    /// the flag so only the first occurrence is treated as expected. A second
+    /// `SYNCING` then surfaces normally (as an error), since a persistent
+    /// `SYNCING` indicates a real problem rather than the transition.
+    pub fn take_expect_post_pipeline_syncing(&mut self) -> bool {
+        std::mem::take(&mut self.expect_post_pipeline_syncing)
+    }
+
     /// Maximum number of pending proposals allowed
     /// Defined to be equal to the size of the consensus input buffer,
     /// which is itself sized to handle all in-flight sync responses.
     pub fn max_pending_proposals(&self) -> usize {
-        let limit = self
-            .config
-            .value_sync
-            .parallel_requests
-            .checked_mul(self.config.value_sync.batch_size)
-            .expect("max_pending_proposals overflow");
-        assert!(limit > 0, "max_pending_proposals must be greater than 0");
-        limit
+        pending_proposal_limit(
+            self.config.value_sync.parallel_requests,
+            self.config.value_sync.batch_size,
+        )
     }
 
     /// Create a snapshot of the volatile consensus state fields.
@@ -589,6 +650,11 @@ impl State {
             previous_block: self.previous_block,
             validator_set: self.validator_set().clone(),
             sync_state: self.sync_state,
+            sync_catch_up_threshold: self.env_config.sync_catch_up_threshold,
+            block_schedule: self
+                .consensus_params
+                .target_block_time()
+                .and_then(BlockSchedule::new),
         }
     }
 
@@ -601,8 +667,24 @@ impl State {
         self.current_height = info.next_height;
         self.current_round = Round::Nil;
 
-        // Update the previous block to the block that was decided
+        // Update the previous block to the block that was decided.
+        let decided_timestamp = info.decided_block.timestamp;
+        let decided_number = info.decided_block.block_number;
         self.previous_block = Some(info.decided_block);
+        // Age with the schedule still on `State` (params of this height), before the next set.
+        let schedule = self
+            .consensus_params
+            .target_block_time()
+            .and_then(BlockSchedule::new);
+        let classification = sync_state(
+            decided_timestamp,
+            decided_number,
+            schedule,
+            self.env_config.sync_catch_up_threshold,
+        );
+        // Fall-behind is counted only on this call.
+        self.metrics
+            .observe_sync_classification(classification, Some(decided_timestamp));
 
         // Update the validator set for the next height
         self.set_validator_set(info.validator_set);
@@ -628,50 +710,6 @@ impl State {
         streaming::new_stream_id(height, round, nonce)
     }
 
-    pub async fn restart_height(
-        &mut self,
-        height: Height,
-        validator_set: ValidatorSet,
-        consensus_params: ConsensusParams,
-    ) -> eyre::Result<()> {
-        // Reset the state to that of the height prior to the given height being restarted
-        self.current_height = height;
-        self.current_round = Round::Nil;
-        self.current_proposer = None;
-        self.set_validator_set(validator_set);
-        self.set_consensus_params(consensus_params);
-
-        let previous_block_height = height.saturating_sub(1);
-
-        self.previous_block = self
-            .store
-            .get_decided_block(previous_block_height)
-            .await
-            .wrap_err_with(|| format!(
-                "Failed to retrieve previous block at height {previous_block_height} for restart at height {height}"
-            ))?
-            .map(|b| b.execution_payload.payload_inner.payload_inner)
-            .map(|p| ExecutionBlock {
-                block_hash: p.block_hash,
-                block_number: p.block_number,
-                parent_hash: p.parent_hash,
-                timestamp: p.timestamp,
-            });
-
-        // Clean up any consensus data for the height that we are about to restart
-        self.store
-            .clean_stale_consensus_data(height)
-            .await
-            .wrap_err_with(|| {
-                format!("Failed to clean stale consensus data for restart at height {height}")
-            })?;
-
-        // Update metrics
-        self.metrics.inc_height_restart_count();
-
-        Ok(())
-    }
-
     /// Create a savepoint in the database to ensure the allocator state table is up to date.
     /// Doing this before shutting down the database can help avoid repair on next startup.
     pub fn savepoint(&self) {
@@ -679,9 +717,52 @@ impl State {
     }
 }
 
+/// Opens a `State` whose halt height is `halt_height`. The temp dir keeps the store alive.
+#[cfg(test)]
+pub(crate) async fn open_state_with_halt(
+    halt_height: Option<Height>,
+) -> (State, tempfile::TempDir) {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let store = Store::open(
+        dir.path().join("db"),
+        arc_consensus_db::DbMetrics::default(),
+        arc_consensus_db::DbUpgrade::Skip,
+        bytesize::ByteSize::mib(64),
+    )
+    .await
+    .expect("test store");
+
+    let key = arc_consensus_types::signing::PrivateKey::from([7u8; 32]);
+    let public_key = key.public_key();
+    let identity = ConsensusIdentity::full_node(Address::from_public_key(&public_key), public_key);
+
+    let env_config = EnvConfig {
+        halt_height,
+        ..EnvConfig::default()
+    };
+
+    let state = State::builder(ArcContext::new())
+        .identity(identity)
+        .store(store)
+        .config(Config::default())
+        .env_config(env_config)
+        .spec(ConsensusSpec::for_chain_id(ChainId::Localdev))
+        .genesis_block(ExecutionBlock {
+            block_hash: BlockHash::repeat_byte(0),
+            block_number: 0,
+            parent_hash: BlockHash::repeat_byte(0),
+            timestamp: 0,
+        })
+        .metrics(AppMetrics::default())
+        .build();
+
+    (state, dir)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use arc_consensus_types::payload::ArcPayload;
     use arc_consensus_types::{Value, B256};
     use malachitebft_app_channel::app::types::core::Validity;
 
@@ -967,5 +1048,150 @@ mod tests {
         attach_valid_proposal_value_ids(&mut monitor, height, Round::new(1), &[valid]);
 
         assert!(monitor.unwrap().value_id.is_none());
+    }
+
+    fn test_block(block_number: u64, timestamp: u64) -> ExecutionBlock {
+        ExecutionBlock {
+            block_hash: BlockHash::repeat_byte(1),
+            block_number,
+            parent_hash: BlockHash::repeat_byte(0),
+            timestamp,
+        }
+    }
+
+    fn test_snapshot(
+        previous_block: Option<ExecutionBlock>,
+        cached: SyncState,
+        threshold: Duration,
+    ) -> StatusSnapshot {
+        let key = arc_consensus_types::signing::PrivateKey::from([7u8; 32]);
+        let public_key = key.public_key();
+        let address = Address::from_public_key(&public_key);
+        StatusSnapshot {
+            height: Height::new(1),
+            round: Round::new(0),
+            proposer: None,
+            address,
+            public_key,
+            previous_block,
+            validator_set: ValidatorSet::new(vec![arc_consensus_types::Validator::new(
+                public_key, 1,
+            )]),
+            sync_state: cached,
+            sync_catch_up_threshold: threshold,
+            block_schedule: None,
+        }
+    }
+
+    #[test]
+    fn live_sync_state_decays_in_sync_when_last_block_is_old() {
+        let snapshot = test_snapshot(
+            Some(test_block(1, 0)),
+            SyncState::InSync,
+            Duration::from_secs(1),
+        );
+        assert_eq!(snapshot.live_sync_state(), SyncState::CatchingUp);
+    }
+
+    #[test]
+    fn live_sync_state_is_in_sync_when_last_block_is_recent() {
+        let now = SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock after unix epoch")
+            .as_secs();
+        let snapshot = test_snapshot(
+            Some(test_block(1, now)),
+            SyncState::CatchingUp,
+            Duration::from_secs(60),
+        );
+        assert_eq!(snapshot.live_sync_state(), SyncState::InSync);
+    }
+
+    #[tokio::test]
+    async fn move_to_next_height_counts_fall_behind_once() {
+        use crate::utils::sync_state::TimestampNowGuard;
+
+        // Default consensus params use a 500 ms target. Age is measured from the slot.
+        const FRESH_TS: u64 = 1_000;
+        const LATE_TS: u64 = 2_000;
+
+        let (mut state, _dir) = open_state_with_halt(None).await;
+        let threshold = state.env_config().sync_catch_up_threshold;
+        assert_eq!(state.metrics().sync_fell_behind_count(), 0);
+
+        let decide = |state: &mut State, height: u64, timestamp: u64| {
+            state.move_to_next_height(NextHeightInfo {
+                next_height: Height::new(height.saturating_add(1)),
+                validator_set: state.validator_set().clone(),
+                consensus_params: ConsensusParams::default(),
+                decided_block: test_block(height, timestamp),
+                target_time: None,
+            });
+        };
+
+        // Height 1 is due at FRESH_TS + 500 ms; clock at the slot keeps InSync.
+        let _clock =
+            TimestampNowGuard::set(Duration::from_secs(FRESH_TS) + Duration::from_millis(500));
+        decide(&mut state, 1, FRESH_TS);
+        assert_eq!(state.metrics().sync_fell_behind_count(), 0);
+        drop(_clock);
+
+        // Height 2 is due at LATE_TS + 0 ms. Clock past the slot by the threshold.
+        let _clock = TimestampNowGuard::set(Duration::from_secs(LATE_TS) + threshold);
+        decide(&mut state, 2, LATE_TS);
+        assert_eq!(state.metrics().sync_fell_behind_count(), 1);
+
+        // Height 3 is due at (LATE_TS + 1) + 500 ms. Same clock is still InSync for that slot.
+        decide(&mut state, 3, LATE_TS + 1);
+        assert_eq!(state.metrics().sync_fell_behind_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn get_status_counts_the_current_rounds_undecided_blocks() {
+        use crate::block::ConsensusBlock;
+        use alloy_rpc_types_engine::ExecutionPayloadV3;
+        use arbitrary::{Arbitrary, Unstructured};
+        use arc_consensus_db::{DbMetrics, DbUpgrade};
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(
+            dir.path().join("db"),
+            DbMetrics::default(),
+            DbUpgrade::Skip,
+            bytesize::ByteSize::mib(8),
+        )
+        .await
+        .unwrap();
+
+        let snapshot = test_snapshot(None, SyncState::CatchingUp, Duration::from_secs(1));
+        let other_round = Round::new(1);
+        for (round, seed) in [
+            (snapshot.round, 0x11),
+            (snapshot.round, 0x22),
+            (other_round, 0x33),
+        ] {
+            let bytes = [seed; 1024];
+            let mut execution_payload =
+                ExecutionPayloadV3::arbitrary(&mut Unstructured::new(&bytes)).unwrap();
+            execution_payload.payload_inner.payload_inner.block_hash = BlockHash::repeat_byte(seed);
+            store
+                .store_undecided_block(ConsensusBlock {
+                    height: snapshot.height,
+                    round,
+                    valid_round: Round::Nil,
+                    proposer: snapshot.address,
+                    validity: Validity::Valid,
+                    execution_payload: ArcPayload::Legacy(execution_payload),
+                    signature: None,
+                })
+                .await
+                .unwrap();
+        }
+
+        let status = snapshot
+            .get_status(&store, &Stats::default())
+            .await
+            .unwrap();
+        assert_eq!(status.undecided_blocks_count, 2);
     }
 }

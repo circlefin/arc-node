@@ -15,12 +15,13 @@
 // limitations under the License.
 
 //! Arc payload attributes builder for dev-mode local mining.
-//! Fork from https://github.com/paradigmxyz/reth/blob/v1.11.3/crates/engine/local/src/payload.rs
+//! Fork from <https://github.com/paradigmxyz/reth/blob/v1.11.3/crates/engine/local/src/payload.rs>
 //! - Uses `max(parent.timestamp, wall_clock)` instead of `max(parent.timestamp + 1, wall_clock)`
 //!   to allow equal timestamps, matching Arc's relaxed validation.
 
 use alloy_consensus::BlockHeader;
 use alloy_primitives::B256;
+use arc_consensus_types::payload_attributes::ArcPayloadAttributes;
 use reth_chainspec::{EthChainSpec, EthereumHardforks};
 use reth_ethereum_engine_primitives::EthPayloadAttributes;
 use reth_payload_primitives::PayloadAttributesBuilder;
@@ -44,12 +45,12 @@ impl<ChainSpec> ArcLocalPayloadAttributesBuilder<ChainSpec> {
     }
 }
 
-impl<ChainSpec> PayloadAttributesBuilder<EthPayloadAttributes, ChainSpec::Header>
+impl<ChainSpec> PayloadAttributesBuilder<ArcPayloadAttributes, ChainSpec::Header>
     for ArcLocalPayloadAttributesBuilder<ChainSpec>
 where
     ChainSpec: EthChainSpec + EthereumHardforks + 'static,
 {
-    fn build(&self, parent: &SealedHeader<ChainSpec::Header>) -> EthPayloadAttributes {
+    fn build(&self, parent: &SealedHeader<ChainSpec::Header>) -> ArcPayloadAttributes {
         let timestamp = std::cmp::max(
             parent.timestamp(),
             std::time::SystemTime::now()
@@ -58,27 +59,32 @@ where
                 .as_secs(),
         );
 
-        EthPayloadAttributes {
+        let inner = EthPayloadAttributes {
             slot_number: None,
+            target_gas_limit: None,
             timestamp,
-            prev_randao: B256::random(),
+            prev_randao: B256::ZERO,
             // Mock CL uses genesis coinbase as suggested fee recipient
             suggested_fee_recipient: self.chain_spec.genesis_header().beneficiary(),
             withdrawals: self
                 .chain_spec
                 .is_shanghai_active_at_timestamp(timestamp)
                 .then(Default::default),
+            // Arc has no beacon chain. The consensus layer sets it to parent hash.
             parent_beacon_block_root: self
                 .chain_spec
                 .is_cancun_active_at_timestamp(timestamp)
-                .then(B256::random),
-        }
+                .then(|| parent.hash()),
+        };
+        // Dev-mode mining has no consensus layer to name a proposer.
+        ArcPayloadAttributes::with_placeholder_proposer(inner)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use arc_consensus_types::Address;
     use reth_chainspec::ChainSpecBuilder;
     use reth_ethereum::primitives::Header;
     use reth_primitives_traits::SealedHeader;
@@ -95,7 +101,7 @@ mod tests {
             ..Default::default()
         });
         let attrs = b.build(&parent);
-        assert_eq!(attrs.timestamp, u64::MAX / 2);
+        assert_eq!(attrs.inner().timestamp, u64::MAX / 2);
     }
 
     #[test]
@@ -111,7 +117,7 @@ mod tests {
             ..Default::default()
         });
         let attrs = b.build(&parent);
-        assert_eq!(attrs.timestamp, future);
+        assert_eq!(attrs.inner().timestamp, future);
     }
 
     #[test]
@@ -126,7 +132,7 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_secs();
-        assert!(attrs.timestamp >= now.saturating_sub(1));
+        assert!(attrs.inner().timestamp >= now.saturating_sub(1));
     }
 
     #[test]
@@ -134,6 +140,27 @@ mod tests {
         let b = builder();
         let parent = SealedHeader::seal_slow(Header::default());
         let attrs = b.build(&parent);
-        assert_eq!(attrs.withdrawals, Some(vec![])); // empty array
+        assert_eq!(attrs.inner().withdrawals.as_ref(), Some(&vec![])); // empty array
+        assert_eq!(attrs.proposer(), Address::ZERO);
+    }
+
+    #[test]
+    fn prev_randao_is_zero() {
+        let b = builder();
+        let parent = SealedHeader::seal_slow(Header::default());
+        let attrs = b.build(&parent);
+        assert_eq!(attrs.inner().prev_randao, B256::ZERO);
+    }
+
+    #[test]
+    fn beacon_root_is_the_parent_hash() {
+        let b = builder();
+        let parent = SealedHeader::seal_slow(Header {
+            // Cancun activates by timestamp on mainnet, so this has to be past it.
+            timestamp: u64::MAX / 2,
+            ..Default::default()
+        });
+        let attrs = b.build(&parent);
+        assert_eq!(attrs.inner().parent_beacon_block_root, Some(parent.hash()));
     }
 }

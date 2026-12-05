@@ -19,6 +19,7 @@
 //! E2E tests verifying native value transfer balance changes.
 
 use super::helpers::utils::{fee, send_and_mine};
+use alloy_network::ReceiptResponse;
 use alloy_primitives::{address, Address, U256};
 use alloy_rpc_types_eth::TransactionRequest;
 use arc_execution_e2e::{ArcSetup, ArcTestNode, TxKind};

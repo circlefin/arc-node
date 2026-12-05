@@ -24,7 +24,7 @@ use crate::cli_version::ensure_cl_image_supported;
 use crate::manifest::subnets::Subnets;
 use crate::manifest::{
     default_subnet_singleton, ClGossipSubConfig, ClPruningPreset, DockerImages, ElConfigOverride,
-    EngineApiConnection, ImageOverride, Manifest, Node, NodeType, RemoteKeyId,
+    ImageOverride, Manifest, Node, NodeType, RemoteKeyId,
 };
 use crate::node::SubnetName;
 use crate::util::merge_toml_values;
@@ -248,6 +248,10 @@ pub struct RawNode {
     #[serde(skip_serializing_if = "is_default")]
     follow_endpoints: Vec<String>,
 
+    /// Run consensus on the EL's dedicated consensus IPC socket
+    #[serde(skip_serializing_if = "is_default")]
+    consensus_ipc: bool,
+
     /// Voting power for this validator in the genesis validator set.
     /// Only meaningful for validator nodes. When set, all validators must specify it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -262,6 +266,43 @@ pub struct RawNode {
     /// rather than fully-connected. Also applies to their dedicated sentries.
     #[serde(default, skip_serializing_if = "is_default")]
     external: bool,
+
+    /// Per-node consensus layer upgrade image override. Takes precedence over any
+    /// node-group override and the global `image_cl_upgrade`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    image_cl_upgrade: Option<String>,
+
+    /// Per-node execution layer upgrade image override. Takes precedence over any
+    /// node-group override and the global `image_el_upgrade`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    image_el_upgrade: Option<String>,
+}
+
+/// Per-field overrides for `ProtocolConfig.consensusParams` written into the genesis.
+/// All fields are optional; omitted fields keep the TypeScript builder defaults.
+///
+/// The field set mirrors `schemaConsensusParamsOverride` in `assets/localdev/genesis.config.ts`,
+/// which is the source of truth. When a new param is added there, add the matching
+/// `Option<u64>` field here (with `skip_serializing_if`) and a row to the defaults table in
+/// `crates/quake/README.md` under "Genesis Protocol Parameters".
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub(crate) struct ConsensusParamsOverride {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timeout_propose_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timeout_propose_delta_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timeout_prevote_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timeout_prevote_delta_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timeout_precommit_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timeout_precommit_delta_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timeout_rebroadcast_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_block_time_ms: Option<u64>,
 }
 
 /// Raw representation of the manifest as it appears in TOML.
@@ -285,7 +326,6 @@ pub struct RawManifest {
     /// Uses `el.config` syntax in TOML.
     #[serde(skip_serializing_if = "is_default")]
     el: ElConfig,
-    engine_api_connection: Option<EngineApiConnection>,
     #[serde(default)]
     arc_image_tag: Option<String>,
     #[serde(default)]
@@ -321,6 +361,10 @@ pub struct RawManifest {
     /// ProtocolConfig blockGasLimit and genesis header gas limit.
     /// Defaults to 30_000_000 when unset.
     block_gas_limit: Option<u64>,
+    /// Per-field overrides for `ProtocolConfig.consensusParams` in the genesis.
+    /// Declare as `[consensus_params]` in the manifest TOML; omitted fields keep defaults.
+    #[serde(default)]
+    consensus_params: Option<ConsensusParamsOverride>,
     /// Root EBS volume type for nodes (e.g. "gp3", "io2") (remote only).
     node_volume_type: Option<String>,
     /// Provisioned IOPS for the node root EBS volume (remote only).
@@ -360,7 +404,6 @@ impl Default for RawManifest {
             monitoring_bind_host: None,
             cl: ClConfig::default(),
             el: ElConfig::default(),
-            engine_api_connection: None,
             arc_image_tag: None,
             arc_image_registry: None,
             nodes: IndexMap::new(),
@@ -377,6 +420,7 @@ impl Default for RawManifest {
             cc_disk_gb: None,
             extra_account_balance_usdc: None,
             block_gas_limit: None,
+            consensus_params: None,
             node_volume_type: None,
             node_volume_iops: None,
             node_data_on_instance_store: false,
@@ -424,6 +468,8 @@ fn group_image_override(
 ) -> Result<ImageOverride> {
     let mut cl: Option<(&str, &str)> = None;
     let mut el: Option<(&str, &str)> = None;
+    let mut cl_upgrade: Option<(&str, &str)> = None;
+    let mut el_upgrade: Option<(&str, &str)> = None;
     for (gname, ovr) in group_images {
         let Some(members) = node_groups.get(gname) else {
             continue;
@@ -443,10 +489,24 @@ fn group_image_override(
             }
             el = Some((gname, img));
         }
+        if let Some(img) = ovr.image_cl_upgrade.as_deref() {
+            if let Some((prev, _)) = cl_upgrade {
+                bail!("Node '{node_name}' gets image_cl_upgrade from groups '{prev}' and '{gname}'; remove the overlap");
+            }
+            cl_upgrade = Some((gname, img));
+        }
+        if let Some(img) = ovr.image_el_upgrade.as_deref() {
+            if let Some((prev, _)) = el_upgrade {
+                bail!("Node '{node_name}' gets image_el_upgrade from groups '{prev}' and '{gname}'; remove the overlap");
+            }
+            el_upgrade = Some((gname, img));
+        }
     }
     Ok(ImageOverride {
         image_cl: cl.map(|(_, i)| i.to_string()),
         image_el: el.map(|(_, i)| i.to_string()),
+        image_cl_upgrade: cl_upgrade.map(|(_, i)| i.to_string()),
+        image_el_upgrade: el_upgrade.map(|(_, i)| i.to_string()),
     })
 }
 
@@ -500,6 +560,7 @@ impl TryFrom<RawManifest> for Manifest {
                 bail!("group_images references unknown node group '{group_name}'");
             }
             ensure_cl_image_supported(ovr.image_cl.as_deref())?;
+            ensure_cl_image_supported(ovr.image_cl_upgrade.as_deref())?;
         }
 
         // Merge default CL and EL configs with manifest's global config.
@@ -565,26 +626,17 @@ impl TryFrom<RawManifest> for Manifest {
             let group_ovr = group_image_override(&key, &raw.group_images, &node_groups)?;
             let image_cl = raw_node.image_cl.or(group_ovr.image_cl);
             let image_el = raw_node.image_el.or(group_ovr.image_el);
+            let image_cl_upgrade = raw_node.image_cl_upgrade.or(group_ovr.image_cl_upgrade);
+            let image_el_upgrade = raw_node.image_el_upgrade.or(group_ovr.image_el_upgrade);
             ensure_cl_image_supported(image_cl.as_deref())?;
+            ensure_cl_image_supported(image_cl_upgrade.as_deref())?;
 
-            // Extract trusted_peers from el.config: expand group/node names, remove self,
-            // and strip the key so it is not forwarded as a Reth CLI flag.
-            let el_trusted_peers = if !el_config.trusted_peers.is_empty() {
-                let names = el_config.trusted_peers;
-                el_config.trusted_peers = vec![];
-                let peers: Vec<String> = expand_node_group(&names, &node_groups)
+            let el_trusted_peers = el_config.trusted_peers.take().map(|names| {
+                expand_node_group(&names, &node_groups)
                     .into_iter()
-                    .filter(|n| *n != key)
-                    .collect();
-                // Normalize: empty after self-filtering means "no explicit peers" → None
-                if peers.is_empty() {
-                    None
-                } else {
-                    Some(peers)
-                }
-            } else {
-                None
-            };
+                    .filter(|name| name != &key)
+                    .collect()
+            });
 
             node_subnets.insert(key.clone(), raw_node.subnets);
             nodes.insert(
@@ -604,10 +656,13 @@ impl TryFrom<RawManifest> for Manifest {
                     remote_signer: raw_node.remote_signer,
                     follow: raw_node.follow,
                     follow_endpoints: raw_node.follow_endpoints,
+                    consensus_ipc: raw_node.consensus_ipc,
                     cl_voting_power: raw_node.cl_voting_power,
                     cl_prune_preset: raw_node.cl_prune_preset,
                     cl_suggested_fee_recipient: raw_node.cl_suggested_fee_recipient,
                     external: raw_node.external,
+                    image_cl_upgrade,
+                    image_el_upgrade,
                     el_env,
                     cl_env,
                 },
@@ -624,7 +679,6 @@ impl TryFrom<RawManifest> for Manifest {
             description: raw.description,
             latency_emulation: raw.latency_emulation,
             monitoring_bind_host: raw.monitoring_bind_host,
-            engine_api_connection: raw.engine_api_connection,
             subnets: Subnets::new(&node_subnets),
             images,
             nodes,
@@ -636,6 +690,7 @@ impl TryFrom<RawManifest> for Manifest {
             cc_disk_gb: raw.cc_disk_gb,
             extra_account_balance_usdc: raw.extra_account_balance_usdc,
             block_gas_limit: raw.block_gas_limit,
+            consensus_params: raw.consensus_params,
             node_volume_type: raw.node_volume_type,
             node_volume_iops: raw.node_volume_iops,
             node_data_on_instance_store: raw.node_data_on_instance_store,
@@ -660,7 +715,6 @@ impl TryFrom<Manifest> for RawManifest {
             monitoring_bind_host: manifest.monitoring_bind_host,
             cl: ClConfig::default(),
             el: ElConfig::default(),
-            engine_api_connection: manifest.engine_api_connection,
             nodes: manifest
                 .nodes
                 .iter()
@@ -692,6 +746,7 @@ impl TryFrom<Manifest> for RawManifest {
             cc_disk_gb: manifest.cc_disk_gb,
             extra_account_balance_usdc: manifest.extra_account_balance_usdc,
             block_gas_limit: manifest.block_gas_limit,
+            consensus_params: manifest.consensus_params,
             node_volume_type: manifest.node_volume_type,
             node_volume_iops: manifest.node_volume_iops,
             node_data_on_instance_store: manifest.node_data_on_instance_store,
@@ -704,18 +759,21 @@ impl TryFrom<Manifest> for RawManifest {
 }
 
 impl RawNode {
-    /// Create a RawNode from a Node, filtering out config values that match the global config.
+    /// Builds a `RawNode` from a `Node`, keeping only the config that differs
+    /// from the defaults so the serialized manifest stays small.
     ///
-    /// The caller (Manifest → RawManifest conversion) must ensure `el_config` already contains
-    /// `trusted_peers` when the node has `el_trusted_peers` set, so that config_diff round-trips
-    /// correctly. See the map closure in `From<Manifest> for RawManifest`.
+    /// When a manifest is parsed, a node's trusted-peer list is moved out of
+    /// `el_config` into the separate `el_trusted_peers` field, so `node.el_config`
+    /// no longer holds it. The caller passes that list back in as `trusted_peers`;
+    /// this function puts it back into `el_config` before comparing against the
+    /// defaults, so the list reappears in the `[el.config]` section on the way out.
     fn from_node_with_global_config(
         node: Node,
         subnets: &[SubnetName],
         trusted_peers: Option<Vec<String>>,
     ) -> Result<Self> {
         let mut el_config = node.el_config.clone();
-        el_config.trusted_peers = trusted_peers.unwrap_or_default();
+        el_config.trusted_peers = trusted_peers;
         let node_el_table = toml::Table::try_from(el_config)?;
         let default_el_config: toml::Table = toml::Table::try_from(ElConfigOverride::default())?;
 
@@ -749,9 +807,12 @@ impl RawNode {
             remote_signer: node.remote_signer,
             follow: node.follow,
             follow_endpoints: node.follow_endpoints,
+            consensus_ipc: node.consensus_ipc,
             cl_voting_power: node.cl_voting_power,
             cl_suggested_fee_recipient: node.cl_suggested_fee_recipient,
             external: node.external,
+            image_cl_upgrade: node.image_cl_upgrade,
+            image_el_upgrade: node.image_el_upgrade,
         })
     }
 
@@ -865,7 +926,7 @@ mod tests {
             Some(vec!["val2".to_string()])
         );
         assert!(
-            manifest1.nodes["val1"].el_config.trusted_peers.is_empty(),
+            manifest1.nodes["val1"].el_config.trusted_peers.is_none(),
             "trusted-peers must be stripped from el_config after extraction"
         );
 
@@ -885,9 +946,8 @@ mod tests {
         );
     }
 
-    /// When trusted_peers is set at the global [el.config] level it is inherited by all nodes.
-    /// On round-trip, config_diff omits it from per-node sections (values match global), so it
-    /// stays in the global section and is re-inherited on re-parse.
+    /// Global trusted_peers is inherited, self-filtered, and serialized per node
+    /// because reverse conversion resets the global EL config.
     #[test]
     fn test_el_trusted_peers_global_roundtrip() {
         let toml = r#"
@@ -899,16 +959,16 @@ mod tests {
         "#;
 
         // val1 inherits global trusted_peers ["val2"] (self-filtered: val2 remains).
-        // val2 inherits global trusted_peers ["val2"] (self-filtered: only itself → None).
+        // val2 inherits the list and preserves it as empty after self-filtering.
         let manifest1 = Manifest::from_string(toml).unwrap();
         assert_eq!(
             manifest1.nodes["val1"].el_trusted_peers,
             Some(vec!["val2".to_string()]),
         );
-        assert_eq!(manifest1.nodes["val2"].el_trusted_peers, None);
+        assert_eq!(manifest1.nodes["val2"].el_trusted_peers, Some(vec![]));
 
-        // Serialize back: since Manifest no longer tracks global config separately,
-        // trusted_peers will appear in per-node sections (val1 only, since val2 has None).
+        // Reverse conversion resets global EL config and diffs against defaults, so
+        // trusted_peers appears in both per-node sections.
         let raw = RawManifest::try_from(manifest1).unwrap();
         let serialized = toml::to_string(&raw).unwrap();
         assert!(
@@ -922,7 +982,45 @@ mod tests {
             manifest2.nodes["val1"].el_trusted_peers,
             Some(vec!["val2".to_string()]),
         );
-        assert_eq!(manifest2.nodes["val2"].el_trusted_peers, None);
+        assert_eq!(manifest2.nodes["val2"].el_trusted_peers, Some(vec![]));
+    }
+
+    #[test]
+    fn test_el_trusted_peers_omitted_is_none() {
+        let toml = r#"
+        [nodes.val1]
+        "#;
+
+        let manifest = Manifest::from_string(toml).unwrap();
+
+        assert_eq!(manifest.nodes["val1"].el_trusted_peers, None);
+    }
+
+    #[test]
+    fn test_el_trusted_peers_explicit_empty_is_preserved() {
+        let toml = r#"
+        [nodes.val1.el.config]
+        trusted_peers = []
+        "#;
+
+        let manifest = Manifest::from_string(toml).unwrap();
+
+        assert_eq!(manifest.nodes["val1"].el_trusted_peers, Some(vec![]));
+    }
+
+    #[test]
+    fn test_el_trusted_peers_node_empty_overrides_global() {
+        let toml = r#"
+        [el.config]
+        trusted_peers = ["val2"]
+        [nodes.val1.el.config]
+        trusted_peers = []
+        [nodes.val2]
+        "#;
+
+        let manifest = Manifest::from_string(toml).unwrap();
+
+        assert_eq!(manifest.nodes["val1"].el_trusted_peers, Some(vec![]));
     }
 
     #[test]
@@ -985,7 +1083,7 @@ mod tests {
         assert!(result.is_err());
         let msg = result.unwrap_err().to_string();
         assert!(
-            msg.contains("Failed to merge toml values: array and string"),
+            msg.contains("invalid type") && msg.contains("sequence"),
             "unexpected error: {msg}"
         );
     }
@@ -1102,6 +1200,66 @@ mod tests {
         assert!(manifest2.node_data_on_instance_store);
     }
 
+    /// Per-node `image_cl_upgrade`/`image_el_upgrade` survive the
+    /// TOML → Manifest → RawManifest → TOML round-trip; a node without them
+    /// stays `None`.
+    #[test]
+    fn test_per_node_upgrade_roundtrip() {
+        let toml = r#"
+        [nodes.val0]
+        image_cl_upgrade = "arc_consensus:v1"
+        image_el_upgrade = "arc_execution:v1"
+        [nodes.val1]
+        "#;
+
+        let manifest1 = Manifest::from_string(toml).unwrap();
+        assert_eq!(
+            manifest1.nodes["val0"].image_cl_upgrade,
+            Some("arc_consensus:v1".to_string())
+        );
+        assert_eq!(
+            manifest1.nodes["val0"].image_el_upgrade,
+            Some("arc_execution:v1".to_string())
+        );
+        assert!(manifest1.nodes["val1"].image_cl_upgrade.is_none());
+        assert!(manifest1.nodes["val1"].image_el_upgrade.is_none());
+
+        let raw = RawManifest::try_from(manifest1).unwrap();
+        let serialized = toml::to_string(&raw).unwrap();
+        assert!(serialized.contains("image_cl_upgrade = \"arc_consensus:v1\""));
+        assert!(serialized.contains("image_el_upgrade = \"arc_execution:v1\""));
+
+        let manifest2 = Manifest::from_string(&serialized).unwrap();
+        assert_eq!(
+            manifest2.nodes["val0"].image_cl_upgrade,
+            Some("arc_consensus:v1".to_string())
+        );
+        assert!(manifest2.nodes["val1"].image_cl_upgrade.is_none());
+    }
+
+    /// `consensus_ipc` defaults to false and survives a serialize round trip.
+    #[test]
+    fn test_consensus_ipc_roundtrip() {
+        let toml = r#"
+        [nodes.val0]
+        consensus_ipc = true
+        [nodes.val1]
+        "#;
+
+        let manifest1 = Manifest::from_string(toml).unwrap();
+        assert!(manifest1.nodes["val0"].consensus_ipc);
+        assert!(!manifest1.nodes["val1"].consensus_ipc);
+
+        let raw = RawManifest::try_from(manifest1).unwrap();
+        let serialized = toml::to_string(&raw).unwrap();
+        assert_eq!(serialized.matches("consensus_ipc = true").count(), 1);
+        assert!(!serialized.contains("consensus_ipc = false"));
+
+        let manifest2 = Manifest::from_string(&serialized).unwrap();
+        assert!(manifest2.nodes["val0"].consensus_ipc);
+        assert!(!manifest2.nodes["val1"].consensus_ipc);
+    }
+
     /// Omitting node_data_on_instance_store defaults to false (datadir stays on root EBS).
     #[test]
     fn test_node_data_on_instance_store_defaults_to_false() {
@@ -1214,6 +1372,70 @@ mod tests {
                 "{label} value should be rejected, got: {err}"
             );
         }
+    }
+
+    /// Omitting [consensus_params] leaves the field as None.
+    #[test]
+    fn test_consensus_params_absent_is_none() {
+        let manifest = Manifest::from_string("[nodes.val1]\n").unwrap();
+        assert!(manifest.consensus_params.is_none());
+    }
+
+    /// [consensus_params] with a subset of fields set: present fields are Some, absent ones are None.
+    #[test]
+    fn test_consensus_params_partial_parse() {
+        let toml = r#"
+        [consensus_params]
+        timeout_propose_ms = 9999
+        target_block_time_ms = 250
+        [nodes.val1]
+        "#;
+
+        let manifest = Manifest::from_string(toml).unwrap();
+        let cp = manifest
+            .consensus_params
+            .as_ref()
+            .expect("consensus_params should be Some");
+        assert_eq!(cp.timeout_propose_ms, Some(9999));
+        assert_eq!(cp.target_block_time_ms, Some(250));
+        // Unset fields must remain None (no implicit defaults injected at parse time).
+        assert!(cp.timeout_propose_delta_ms.is_none());
+        assert!(cp.timeout_prevote_ms.is_none());
+        assert!(cp.timeout_prevote_delta_ms.is_none());
+        assert!(cp.timeout_precommit_ms.is_none());
+        assert!(cp.timeout_precommit_delta_ms.is_none());
+        assert!(cp.timeout_rebroadcast_ms.is_none());
+    }
+
+    /// [consensus_params] survives a full Manifest → RawManifest → TOML → Manifest round-trip.
+    #[test]
+    fn test_consensus_params_roundtrip() {
+        let toml = r#"
+        [consensus_params]
+        timeout_propose_ms = 1000
+        timeout_propose_delta_ms = 200
+        timeout_prevote_ms = 800
+        timeout_prevote_delta_ms = 150
+        timeout_precommit_ms = 900
+        timeout_precommit_delta_ms = 175
+        timeout_rebroadcast_ms = 4000
+        target_block_time_ms = 300
+        [nodes.val1]
+        "#;
+
+        let manifest1 = Manifest::from_string(toml).unwrap();
+        let cp1 = manifest1.consensus_params.as_ref().unwrap();
+        assert_eq!(cp1.timeout_propose_ms, Some(1000));
+        assert_eq!(cp1.target_block_time_ms, Some(300));
+        let expected_cp = manifest1.consensus_params.clone();
+
+        let raw = RawManifest::try_from(manifest1).unwrap();
+        let serialized = toml::to_string(&raw).unwrap();
+        assert!(serialized.contains("timeout_propose_ms = 1000"));
+        assert!(serialized.contains("target_block_time_ms = 300"));
+
+        let manifest2 = Manifest::from_string(&serialized).unwrap();
+        assert_eq!(manifest2.consensus_params, expected_cp);
     }
 
     /// Per-node env survives the Manifest → RawManifest → TOML → Manifest round-trip.

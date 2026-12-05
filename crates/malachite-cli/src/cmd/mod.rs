@@ -19,3 +19,6 @@ pub mod download;
 pub mod init;
 pub mod key;
 pub mod start;
+pub mod telemetry;
+
+pub use telemetry::TelemetryCli;

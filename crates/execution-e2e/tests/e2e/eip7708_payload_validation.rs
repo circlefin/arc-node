@@ -19,23 +19,31 @@
 //! Verifies that Engine API accepts payloads containing EIP-7708 Transfer logs
 //! and rejects payloads with corrupted state roots.
 
+use alloy_network::ReceiptResponse;
 use alloy_primitives::{address, B256, U256};
 use alloy_rpc_types_engine::PayloadStatusEnum;
-use alloy_rpc_types_eth::{BlockNumberOrTag, TransactionRequest};
+use alloy_rpc_types_eth::TransactionRequest;
+use arc_consensus_types::header::ArcHeaderVersion;
 use arc_execution_e2e::{ArcSetup, ArcTestNode, TxKind};
 use eyre::Result;
+use rstest::rstest;
 
 use super::helpers::{
-    payload::{forkchoice_state, mutate_payload, next_payload_attributes},
+    payload::{build_arc_payload, mutate_arc_payload},
     utils::send_and_mine,
 };
 
 /// Test #42: Payload with EIP-7708 Transfer log is accepted as VALID.
+#[rstest]
+#[case::v1(Some(ArcHeaderVersion::V1))]
+#[case::legacy(None)]
 #[tokio::test]
-async fn test_payload_with_eip7708_log_accepted() -> Result<()> {
+async fn test_payload_with_eip7708_log_accepted(
+    #[case] version: Option<ArcHeaderVersion>,
+) -> Result<()> {
     reth_tracing::init_test_tracing();
 
-    let mut node = ArcTestNode::start(ArcSetup::new()).await?;
+    let mut node = ArcTestNode::start(ArcSetup::new().with_forced_header_version(version)).await?;
     let signer = node.wallet_signer(0)?;
 
     // Produce block 1 with a value transfer (triggers EIP-7708 log)
@@ -54,30 +62,25 @@ async fn test_payload_with_eip7708_log_accepted() -> Result<()> {
     .await?;
     assert!(receipt.status());
 
-    // Now build the next payload and submit via Engine API.
-    let parent = node.get_block(BlockNumberOrTag::Latest).await?;
-    let fork_choice_state = forkchoice_state(parent.header.hash);
-    let payload_attributes = next_payload_attributes(parent.header.timestamp);
-    let fcu_result = node
-        .fork_choice_updated(fork_choice_state, Some(payload_attributes))
-        .await?;
-    let payload_id = fcu_result
-        .payload_id
-        .ok_or_else(|| eyre::eyre!("forkChoiceUpdated did not return a payload ID"))?;
-    let payload = node.get_payload(payload_id).await?;
+    let payload = build_arc_payload(&node).await?;
 
-    let status = node.new_payload(payload).await?;
+    let status = node.new_payload_arc(&payload).await?;
     assert!(matches!(status, PayloadStatusEnum::Valid));
 
     Ok(())
 }
 
 /// Test #43: Payload with corrupted stateRoot after EIP-7708 tx is rejected as INVALID.
+#[rstest]
+#[case::v1(Some(ArcHeaderVersion::V1))]
+#[case::legacy(None)]
 #[tokio::test]
-async fn test_payload_with_corrupted_state_root_rejected() -> Result<()> {
+async fn test_payload_with_corrupted_state_root_rejected(
+    #[case] version: Option<ArcHeaderVersion>,
+) -> Result<()> {
     reth_tracing::init_test_tracing();
 
-    let mut node = ArcTestNode::start(ArcSetup::new()).await?;
+    let mut node = ArcTestNode::start(ArcSetup::new().with_forced_header_version(version)).await?;
     let signer = node.wallet_signer(0)?;
     // Produce block 1 with a value transfer
     send_and_mine(
@@ -94,24 +97,14 @@ async fn test_payload_with_corrupted_state_root_rejected() -> Result<()> {
     )
     .await?;
 
-    // Build next payload.
-    let parent = node.get_block(BlockNumberOrTag::Latest).await?;
-    let fork_choice_state = forkchoice_state(parent.header.hash);
-    let payload_attributes = next_payload_attributes(parent.header.timestamp);
-    let fcu_result = node
-        .fork_choice_updated(fork_choice_state, Some(payload_attributes))
-        .await?;
-    let payload_id = fcu_result
-        .payload_id
-        .ok_or_else(|| eyre::eyre!("forkChoiceUpdated did not return a payload ID"))?;
-    let mut payload = node.get_payload(payload_id).await?;
+    let mut payload = build_arc_payload(&node).await?;
 
     // Corrupt the state root
-    mutate_payload(&mut payload, |payload| {
-        payload.as_v1_mut().state_root = B256::repeat_byte(0xDE);
+    mutate_arc_payload(&mut payload, |inner| {
+        inner.payload_inner.payload_inner.state_root = B256::repeat_byte(0xDE);
     })?;
 
-    let status = node.new_payload(payload).await?;
+    let status = node.new_payload_arc(&payload).await?;
 
     assert!(
         matches!(status, PayloadStatusEnum::Invalid { .. }),

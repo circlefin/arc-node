@@ -19,23 +19,23 @@
 //! This module provides transaction pool components including a custom validator
 //! that wraps the standard Ethereum validator and adds blocklist checking functionality.
 
-use reth_transaction_pool::{
-    CoinbaseTipOrdering, EthPooledTransaction, TransactionValidationTaskExecutor,
-};
+use reth_transaction_pool::{CoinbaseTipOrdering, TransactionValidationTaskExecutor};
 
 mod error;
 mod pool;
+mod pooled;
 mod validator;
 
 pub use error::ArcTransactionValidatorError;
 pub use pool::ArcPoolBuilder;
+pub use pooled::ArcPooledTransaction;
 pub use validator::{
     ArcTransactionValidator, InvalidTxList, InvalidTxListConfig, ARC_INVALID_TX_LIST_DEFAULT_CAP,
 };
 
 /// Type alias for Arc transaction pool with custom validator
 pub type ArcTransactionPool<Provider, BlobStore, Evm> = reth_transaction_pool::Pool<
-    TransactionValidationTaskExecutor<ArcTransactionValidator<Provider, EthPooledTransaction, Evm>>,
-    CoinbaseTipOrdering<EthPooledTransaction>,
+    TransactionValidationTaskExecutor<ArcTransactionValidator<Provider, ArcPooledTransaction, Evm>>,
+    CoinbaseTipOrdering<ArcPooledTransaction>,
     BlobStore,
 >;

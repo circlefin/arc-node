@@ -19,15 +19,21 @@
 //! Implements the core EVM traits that bind all of the execution layer
 //! functionality together.
 
+pub mod arc_engine_api;
 pub mod engine;
 pub mod node;
 pub mod payload;
 pub mod rebroadcast;
 pub mod rpc;
+pub mod rpc_convert;
 pub mod rpc_middleware;
+pub mod rpc_types;
 
 // Re-export commonly used types
+pub use arc_execution_payload::ArcEngineTypes;
 pub use engine::ArcEngineValidator;
 pub use rpc_middleware::{
-    ArcRpcLayer, ARC_RPC_MAX_BATCH_ENTRIES_DEFAULT, DEFAULT_TX_RELAY_TIMEOUT,
+    ArcRpcLayer, ArcRpcLimits, CallManyLimits, ARC_RPC_MAX_BATCH_ENTRIES_DEFAULT,
+    ARC_RPC_MAX_CALL_MANY_CALLS_DEFAULT, ARC_RPC_MAX_CALL_MANY_STATE_OVERRIDES_DEFAULT,
+    DEFAULT_TX_RELAY_TIMEOUT,
 };

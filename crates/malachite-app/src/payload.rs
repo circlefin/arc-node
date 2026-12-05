@@ -17,21 +17,24 @@
 use std::time::Duration;
 
 use backon::{BackoffBuilder, ConstantBuilder, Retryable};
-use tracing::{error, warn};
+use tracing::{debug, error, warn};
 
 use malachitebft_app_channel::app::types::core::Validity;
 
-use alloy_rpc_types_engine::{ExecutionPayloadV3, PayloadStatusEnum};
+use alloy_rpc_types_engine::PayloadStatusEnum;
 
+use arc_consensus_types::payload::ArcPayload;
 use arc_consensus_types::{Address, BlockHash, Height, Round};
 use arc_eth_engine::deadline::EngineDeadline;
 use arc_eth_engine::engine::Engine;
+use arc_eth_engine::errors::EngineApiRpcError;
 use arc_eth_engine::json_structures::ExecutionBlock;
-use arc_eth_engine::rpc::EngineApiRpcError;
 
 use crate::block::ConsensusBlock;
 use crate::metrics::app::{AppMetrics, InvalidPayloadSource};
+use crate::schedule::{self, BlockSchedule, StampOutcome};
 use crate::store::repositories::InvalidPayloadsRepository;
+use crate::utils::sync_state::SyncState;
 use arc_consensus_db::invalid_payloads::InvalidPayload;
 
 pub async fn generate_payload_with_retry(
@@ -39,30 +42,34 @@ pub async fn generate_payload_with_retry(
     fee_recipient: &Address,
     generator: &impl PayloadGenerator,
     metrics: &AppMetrics,
-) -> eyre::Result<ExecutionPayloadV3> {
+    schedule: Option<BlockSchedule>,
+    sync_state: SyncState,
+) -> eyre::Result<ArcPayload> {
     const MAX_RETRIES: usize = 5;
     const RETRY_POLICY: ConstantBuilder = ConstantBuilder::new()
         .with_delay(Duration::from_millis(100))
         .with_max_times(MAX_RETRIES);
 
+    // Derive the timestamp from the parent, not this node's clock; without a schedule this is a
+    // plain non-decreasing `max(parent, now)`. Computed once: a retry re-forks the same parent,
+    // so the stamp — and its log — must not change between attempts.
+    let now_millis = Engine::timestamp_now_millis();
+    let (timestamp, outcome) = schedule::next_timestamp(
+        schedule,
+        previous_block.timestamp,
+        previous_block.block_number,
+        now_millis,
+    );
+    log_stamp(
+        schedule,
+        outcome,
+        sync_state,
+        previous_block,
+        now_millis,
+        timestamp,
+    );
+
     let call_once = || async {
-        // Ensure timestamp is non-decreasing by setting it to max(previous_block.timestamp, now())
-        // This allows us to continue making progress, proposing blocks that have
-        // the same block timestamp as the "jumped" block until enough time has elapsed such
-        // that we can continue making progress with advancing timestamps.
-        let now = Engine::timestamp_now();
-        let timestamp = std::cmp::max(previous_block.timestamp, now);
-
-        if previous_block.timestamp > now {
-            // timestamp >= now (since max chose previous_block.timestamp > now)
-            let skew = timestamp.saturating_sub(now);
-            warn!(
-                timestamp = timestamp,
-                skew = skew,
-                "Clock skew detected: using parent timestamp",
-            );
-        }
-
         let _guard = metrics.start_engine_api_timer("generate_block");
 
         generator
@@ -86,7 +93,8 @@ pub async fn generate_payload_with_retry(
                 attempt = attempt_num,
                 attempts_left,
                 delay_ms = dur.as_millis(),
-                "reth forgot its payload id; retrying (forking off the same previous block)"
+                "getPayload returned UnknownPayload (payload job dropped, or its build \
+                 failed); retrying off the same previous block"
             );
         })
         .when(|e| {
@@ -97,6 +105,93 @@ pub async fn generate_payload_with_retry(
         .await
 }
 
+/// Logs how the proposer stamped one proposal attempt.
+///
+/// This lives outside the pure schedule module because the log level depends on the node's sync
+/// state: a hold (a parent ahead of this node's clock) and an in-sync re-anchor warn; a normal
+/// stamp and a catching-up re-anchor debug.
+fn log_stamp(
+    schedule: Option<BlockSchedule>,
+    outcome: StampOutcome,
+    sync_state: SyncState,
+    parent: &ExecutionBlock,
+    now_millis: u64,
+    timestamp_seconds: u64,
+) {
+    let parent_height = parent.block_number;
+    let parent_slot_millis = schedule.map(|s| s.instant_millis(parent.timestamp, parent_height));
+    match (outcome, parent_slot_millis) {
+        (StampOutcome::Normal, Some(parent_slot_millis)) => debug!(
+            parent_height,
+            parent_slot_millis,
+            now_millis,
+            timestamp_seconds,
+            "Block stamp: normal, one target interval after the parent slot",
+        ),
+        (StampOutcome::Normal, None) => debug!(
+            parent_height,
+            now_millis, timestamp_seconds, "Block stamp: no schedule, using wall clock",
+        ),
+        (StampOutcome::Hold, Some(parent_slot_millis)) => warn!(
+            parent_height,
+            parent_slot_millis,
+            now_millis,
+            timestamp_seconds,
+            ahead_millis = parent_slot_millis.saturating_sub(now_millis),
+            "Block stamp: re-using parent timestamp as it is ahead of the wall clock",
+        ),
+        (StampOutcome::Hold, None) => warn!(
+            parent_timestamp = parent.timestamp,
+            now_seconds = now_millis.saturating_div(1_000),
+            skew_seconds = parent
+                .timestamp
+                .saturating_sub(now_millis.saturating_div(1_000)),
+            "Block stamp: clock skew detected, parent timestamp is ahead of the wall clock",
+        ),
+        // Re-anchor is only reachable on the scheduled path, so the slot is always present.
+        // `timestamp_seconds` is logged because `reanchor()` rounds to the nearest second, so the
+        // stamp is not derivable from `parent_slot_millis`/`now_millis` like the others.
+        (StampOutcome::Reanchor, Some(parent_slot_millis)) => {
+            let target_millis = schedule.map_or(0, BlockSchedule::target_millis);
+            // How far past its own due instant (one interval past the parent slot) the height ran.
+            let behind_millis = now_millis
+                .saturating_sub(parent_slot_millis)
+                .saturating_sub(target_millis);
+            if reanchor_is_alarming(sync_state) {
+                warn!(
+                    parent_height,
+                    parent_slot_millis,
+                    now_millis,
+                    behind_millis,
+                    timestamp_seconds,
+                    "Block stamp: over an interval behind, re-anchoring to the wall clock",
+                );
+            } else {
+                debug!(
+                    parent_height,
+                    parent_slot_millis,
+                    now_millis,
+                    behind_millis,
+                    timestamp_seconds,
+                    "Block stamp: re-anchoring to the wall clock while catching up",
+                );
+            }
+        }
+        // Re-anchor only happens on the scheduled path, so the slot is always present.
+        (StampOutcome::Reanchor, None) => {
+            debug_assert!(
+                false,
+                "re-anchor requires a schedule, so parent_slot is always Some"
+            );
+        }
+    }
+}
+
+/// Whether a re-anchor warrants a warning: only when the node is in sync.
+fn reanchor_is_alarming(sync_state: SyncState) -> bool {
+    sync_state == SyncState::InSync
+}
+
 /// Introduced to improve testability of `generate_payload_with_retry`
 #[cfg_attr(test, mockall::automock)]
 pub trait PayloadGenerator: Send + Sync {
@@ -105,7 +200,7 @@ pub trait PayloadGenerator: Send + Sync {
         parent: &ExecutionBlock,
         timestamp: u64,
         fee_recipient: &Address,
-    ) -> eyre::Result<ExecutionPayloadV3>;
+    ) -> eyre::Result<ArcPayload>;
 }
 
 pub struct EnginePayloadGenerator<'a> {
@@ -113,6 +208,9 @@ pub struct EnginePayloadGenerator<'a> {
     /// Consensus budget for the proposer's build sequence; extends the
     /// engine's per-call timeout floors when set.
     pub deadline: Option<EngineDeadline>,
+    /// The consensus proposer's address; the payload builder stamps it into the V1 header's
+    /// `proposer`.
+    pub proposer: Address,
 }
 
 impl<'a> PayloadGenerator for EnginePayloadGenerator<'a> {
@@ -121,9 +219,15 @@ impl<'a> PayloadGenerator for EnginePayloadGenerator<'a> {
         parent: &ExecutionBlock,
         timestamp: u64,
         fee_recipient: &Address,
-    ) -> eyre::Result<ExecutionPayloadV3> {
+    ) -> eyre::Result<ArcPayload> {
         self.engine
-            .generate_block(parent, timestamp, fee_recipient, self.deadline)
+            .generate_block(
+                parent,
+                timestamp,
+                fee_recipient,
+                self.proposer,
+                self.deadline,
+            )
             .await
     }
 }
@@ -136,10 +240,8 @@ impl<'a> PayloadGenerator for EnginePayloadGenerator<'a> {
 #[cfg_attr(test, mockall::automock)]
 pub trait PayloadValidator {
     /// Validates an execution payload via the engine.
-    async fn validate_payload(
-        &self,
-        payload: &ExecutionPayloadV3,
-    ) -> eyre::Result<PayloadValidationResult>;
+    async fn validate_payload(&self, payload: &ArcPayload)
+        -> eyre::Result<PayloadValidationResult>;
 }
 
 impl<T> PayloadValidator for &T
@@ -148,7 +250,7 @@ where
 {
     async fn validate_payload(
         &self,
-        payload: &ExecutionPayloadV3,
+        payload: &ArcPayload,
     ) -> eyre::Result<PayloadValidationResult> {
         (*self).validate_payload(payload).await
     }
@@ -192,7 +294,7 @@ impl<'a> EnginePayloadValidator<'a> {
 impl PayloadValidator for EnginePayloadValidator<'_> {
     async fn validate_payload(
         &self,
-        payload: &ExecutionPayloadV3,
+        payload: &ArcPayload,
     ) -> eyre::Result<PayloadValidationResult> {
         validate_payload(self.engine, payload, self.metrics, self.deadline).await
     }
@@ -221,6 +323,23 @@ impl std::fmt::Display for PayloadValidationResult {
     }
 }
 
+/// The engine returned a status that yields no validity verdict — `SYNCING` or
+/// `ACCEPTED`. In steady state ARC keeps the CL and EL in lockstep, so this is
+/// unexpected; the one case where it is expected is the brief transition right
+/// after EL pipeline sync, when the EL has not yet switched from staged backfill
+/// to live sync. Returned as a typed error so callers can recognize it (e.g. via
+/// [`eyre::Report::chain`]) and downgrade the log for that expected case.
+#[derive(Debug, thiserror::Error)]
+#[error("engine not ready (status {status}) for block {block_hash} at height {height}")]
+pub struct EngineNotReady {
+    /// Debug rendering of the engine `PayloadStatusEnum` (e.g. `Syncing`).
+    pub status: String,
+    /// Hash of the payload that triggered the status.
+    pub block_hash: arc_consensus_types::BlockHash,
+    /// Block height of the payload.
+    pub height: u64,
+}
+
 /// Validates an execution payload by sending it to the engine via `newPayload`.
 ///
 /// # Return values
@@ -233,11 +352,11 @@ impl std::fmt::Display for PayloadValidationResult {
 ///   internal error, or an unrelated internal error occurred in the call stack.
 async fn validate_payload(
     engine: &Engine,
-    execution_payload: &ExecutionPayloadV3,
+    execution_payload: &ArcPayload,
     metrics: &AppMetrics,
     deadline: Option<EngineDeadline>,
 ) -> eyre::Result<PayloadValidationResult> {
-    let block_hash = execution_payload.payload_inner.payload_inner.block_hash;
+    let block_hash = execution_payload.block_hash();
 
     // EIP-4844 blobs are not supported and not needed for our use case.
     //
@@ -272,15 +391,17 @@ async fn validate_payload(
             // - ACCEPTED: we don't expect to have side chains in ARC, so this status
             //   should never be returned.
             _ => {
-                let height = execution_payload.payload_inner.payload_inner.block_number;
+                let height = execution_payload.execution_block_number();
                 warn!(
                     %block_hash,
                     %height,
                     "Unexpected payload status: {status:?}",
                 );
-                Err(eyre::eyre!(
-                    "unexpected {status:?} status from engine for block {block_hash} at height {height}"
-                ))
+                Err(eyre::Report::new(EngineNotReady {
+                    status: format!("{:?}", status.status),
+                    block_hash,
+                    height,
+                }))
             }
         },
         Err(e) => {
@@ -305,24 +426,53 @@ async fn validate_payload(
     }
 }
 
-/// Validates a consensus block's payload and stores it in the database
-/// if the engine rejects it.
+/// Where the bytes under validation came from.
+///
+/// This is not stored. It only decides whether a rejection is written as an
+/// [`InvalidPayload`]. [`Self::UnverifiedSync`] never is: those bytes are
+/// unsigned, and the forensic row would name the certificate proposer as their
+/// author.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PayloadOrigin {
+    /// A proposal signature covers the block, or the stored row still has one.
+    Signed,
+    /// This node built the block. Validation runs before that block is signed.
+    SelfBuilt,
+    /// Value-sync bytes. The proposer is the certificate's, not a signer of these bytes.
+    UnverifiedSync,
+}
+
+impl PayloadOrigin {
+    /// Whether the named proposer is the author of these bytes.
+    ///
+    /// [`Self::SelfBuilt`] counts: this node produced the block, before it is
+    /// signed. [`Self::UnverifiedSync`] does not: the certificate proposer did
+    /// not sign the bytes.
+    pub(crate) const fn is_attributable(self) -> bool {
+        !matches!(self, Self::UnverifiedSync)
+    }
+}
+
+/// Validates a consensus block's payload and, when `payload_origin` allows it, stores
+/// a forensic record if the engine rejects it.
 ///
 /// This is the higher-level entry point for callers that have a
 /// [`ConsensusBlock`] and an [`InvalidPayloadsRepository`]. It delegates
 /// to [`PayloadValidator::validate_payload`] for the actual engine call
-/// and then persists an [`InvalidPayload`] record when the verdict is
-/// `Invalid`.
+/// and then, for [`PayloadOrigin::Signed`] and
+/// [`PayloadOrigin::SelfBuilt`], persists an [`InvalidPayload`] record
+/// if the verdict is `Invalid`. [`PayloadOrigin::UnverifiedSync`] never
+/// writes that record.
 ///
 /// # Return contract
 ///
 /// - `Ok(Validity::Valid)`: the engine accepted the payload.
-/// - `Ok(Validity::Invalid)`: the engine rejected the payload. Persisting
-///   the forensic [`InvalidPayload`] record is **best-effort**: a failure
-///   to append is logged at `error` but does not change the verdict
-///   returned to the caller. The engine's verdict is authoritative and
-///   must reach the consensus layer so the corresponding undecided block
-///   is marked `Invalid` rather than left with a placeholder `Valid`.
+/// - `Ok(Validity::Invalid)`: the engine rejected the payload. When the proposer
+///   is attributable, persisting the [`InvalidPayload`] is **best-effort**: a
+///   failure to append is logged at `error` but does not change the verdict
+///   returned to the caller. The engine's verdict is authoritative and must
+///   reach the consensus layer so the corresponding undecided block is marked
+///   `Invalid` rather than left with a placeholder `Valid`.
 /// - `Err(_)`: no verdict was obtained (engine transport error,
 ///   `SYNCING`/`ACCEPTED` status, etc.).
 pub async fn validate_consensus_block(
@@ -330,6 +480,7 @@ pub async fn validate_consensus_block(
     block: &ConsensusBlock,
     store: &impl InvalidPayloadsRepository,
     metrics: &AppMetrics,
+    payload_origin: PayloadOrigin,
 ) -> eyre::Result<Validity> {
     let result = payload_validator
         .validate_payload(&block.execution_payload)
@@ -344,18 +495,21 @@ pub async fn validate_consensus_block(
                 block_hash = %block.self_reported_block_hash(),
                 proposer = %block.proposer,
                 reason = %reason,
-                "Engine rejected payload, storing for forensics",
+                ?payload_origin,
+                "Engine rejected payload",
             );
             metrics.inc_invalid_payloads_count(InvalidPayloadSource::EngineReject);
-            let invalid = InvalidPayload::new_from_block(block, &reason);
-            if let Err(e) = store.append(invalid).await {
-                error!(
-                    height = %block.height,
-                    round = %block.round,
-                    block_hash = %block.self_reported_block_hash(),
-                    proposer = %block.proposer,
-                    "Failed to persist invalid-payload forensic record: {e}",
-                );
+            if payload_origin.is_attributable() {
+                let invalid = InvalidPayload::new_from_block(block, &reason);
+                if let Err(e) = store.append(invalid).await {
+                    error!(
+                        height = %block.height,
+                        round = %block.round,
+                        block_hash = %block.self_reported_block_hash(),
+                        proposer = %block.proposer,
+                        "Failed to persist invalid-payload forensic record: {e}",
+                    );
+                }
             }
             Ok(Validity::Invalid)
         }
@@ -363,6 +517,7 @@ pub async fn validate_consensus_block(
 }
 
 /// An execution payload that does not belong at its place in the chain.
+#[allow(clippy::enum_variant_names)]
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum PayloadBindingError {
     #[error("payload block number {actual} does not match consensus height {expected}")]
@@ -375,16 +530,21 @@ pub enum PayloadBindingError {
         expected: BlockHash,
         actual: BlockHash,
     },
+
+    #[error("payload proposer {actual} is not the round proposer {expected}")]
+    ProposerMismatch { expected: Address, actual: Address },
 }
 
 impl PayloadBindingError {
-    /// The counter label for this rule. A wrong block number is a property of the
-    /// payload alone. A wrong parent compares it against local state, so that label
-    /// also rises when this node holds the wrong view of the previous height.
+    /// The counter label for this rule. A wrong block number or proposer is a
+    /// property of the payload alone. A wrong parent compares it against local
+    /// state, so that label also rises when this node holds the wrong view of
+    /// the previous height.
     pub fn invalid_payload_source(&self) -> InvalidPayloadSource {
         match self {
             Self::HeightMismatch { .. } => InvalidPayloadSource::PayloadHeight,
             Self::ParentMismatch { .. } => InvalidPayloadSource::PayloadParent,
+            Self::ProposerMismatch { .. } => InvalidPayloadSource::PayloadProposer,
         }
     }
 }
@@ -399,17 +559,17 @@ impl PayloadBindingError {
 /// `previous_block` can lag by several heights. This function therefore applies
 /// the parent rule only when `previous_block` sits one height below `height`.
 pub fn check_payload_binding(
-    payload: &ExecutionPayloadV3,
+    payload: &ArcPayload,
     height: Height,
     previous_block: Option<&ExecutionBlock>,
 ) -> Result<(), PayloadBindingError> {
-    let payload = &payload.payload_inner.payload_inner;
     let height = height.as_u64();
+    let block_number = payload.execution_block_number();
 
-    if payload.block_number != height {
+    if block_number != height {
         return Err(PayloadBindingError::HeightMismatch {
             expected: height,
-            actual: payload.block_number,
+            actual: block_number,
         });
     }
 
@@ -421,14 +581,48 @@ pub fn check_payload_binding(
         return Ok(());
     }
 
-    if payload.parent_hash != previous.block_hash {
+    if payload.parent_hash() != previous.block_hash {
         return Err(PayloadBindingError::ParentMismatch {
             expected: previous.block_hash,
-            actual: payload.parent_hash,
+            actual: payload.parent_hash(),
         });
     }
 
     Ok(())
+}
+
+/// Makes sure the proposer a V1 payload commits to is the round's proposer.
+/// Legacy payloads carry no proposer field and pass.
+pub fn check_proposer_binding(
+    payload: &ArcPayload,
+    expected_proposer: Address,
+) -> Result<(), PayloadBindingError> {
+    let Some(fields) = payload.fields() else {
+        return Ok(());
+    };
+
+    if fields.proposer != expected_proposer {
+        return Err(PayloadBindingError::ProposerMismatch {
+            expected: expected_proposer,
+            actual: fields.proposer,
+        });
+    }
+
+    Ok(())
+}
+
+/// Runs [`check_payload_binding`] on `block`, then [`check_proposer_binding`] against
+/// `block.proposer` when `proposer_check` is [`ProposerCheck::Enforce`].
+pub fn check_block_binding(
+    block: &ConsensusBlock,
+    previous_block: Option<&ExecutionBlock>,
+    proposer_check: ProposerCheck,
+) -> Result<(), PayloadBindingError> {
+    check_payload_binding(&block.execution_payload, block.height, previous_block)?;
+    match proposer_check {
+        ProposerCheck::Enforce => check_proposer_binding(&block.execution_payload, block.proposer),
+        ProposerCheck::Skip => Ok(()),
+    }
 }
 
 /// A validity verdict together with the rule that produced it.
@@ -455,47 +649,126 @@ impl BlockVerdict {
     }
 }
 
-/// Establishes the validity of a block that arrived from the network.
+/// Whether [`establish_block_validity`] runs the proposer-binding rule.
 ///
-/// The binding rules run first. The engine never sees a payload that breaks
-/// them, so such a payload never enters the block tree of the execution client.
-/// A payload that keeps the rules gets its verdict from [`validate_consensus_block`].
+/// The rule needs `block.proposer` to be the round proposer the node validated
+/// against the validator set. A live proposal holds that, and so does a signed
+/// undecided row, which was checked before it was stored.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProposerCheck {
+    /// Enforce that a V1 payload commits the round proposer. Used on the live
+    /// proposal paths and when re-validating a signed undecided row.
+    Enforce,
+    /// Skip the proposer check. Used on the value-sync path, which ingests
+    /// already-decided blocks: their committed proposer is not re-validated
+    /// against the round here, and a block decided before the rule shipped stays
+    /// canonical. Re-validating an unsigned (value-sync) undecided row skips it
+    /// for the same reason.
+    Skip,
+}
+
+/// Decides whether a block from the network is valid.
+///
+/// Checks the payload's block number and parent hash, and the proposer a V1
+/// payload commits, before calling the execution client. A mismatch is invalid
+/// on its own: the engine is not asked, because it would accept a real block
+/// that belongs at another height and insert that block into its block tree.
+/// A payload that passes these checks gets its verdict from
+/// [`validate_consensus_block`].
+///
+/// `payload_origin` is forwarded to that path and also gates the forensic write when
+/// a binding check fails. [`PayloadOrigin::UnverifiedSync`] never writes that record.
+///
+/// `proposer_check` gates the proposer-binding rule (see [`ProposerCheck`]).
 pub async fn establish_block_validity(
     payload_validator: &impl PayloadValidator,
     block: &ConsensusBlock,
     previous_block: Option<&ExecutionBlock>,
     store: &impl InvalidPayloadsRepository,
     metrics: &AppMetrics,
+    payload_origin: PayloadOrigin,
+    proposer_check: ProposerCheck,
 ) -> eyre::Result<BlockVerdict> {
-    if let Err(error) =
-        check_payload_binding(&block.execution_payload, block.height, previous_block)
-    {
+    if let Err(error) = check_block_binding(block, previous_block, proposer_check) {
         warn!(
             height = %block.height,
             round = %block.round,
             block_hash = %block.self_reported_block_hash(),
             proposer = %block.proposer,
             reason = %error,
-            "Payload is not bound to its place in the chain, storing for forensics",
+            ?payload_origin,
+            "Payload failed a binding rule",
         );
 
         metrics.inc_invalid_payloads_count(error.invalid_payload_source());
 
-        persist_invalid_payload_best_effort(
-            store,
-            InvalidPayload::new_from_block(block, &error.to_string()),
-            block.height,
-            block.round,
-            block.proposer,
-        )
-        .await;
+        if payload_origin.is_attributable() {
+            persist_invalid_payload_best_effort(
+                store,
+                InvalidPayload::new_from_block(block, &error.to_string()),
+                block.height,
+                block.round,
+                block.proposer,
+            )
+            .await;
+        }
 
         return Ok(BlockVerdict::Unbound(error));
     }
 
-    validate_consensus_block(payload_validator, block, store, metrics)
+    validate_consensus_block(payload_validator, block, store, metrics, payload_origin)
         .await
         .map(BlockVerdict::Engine)
+}
+
+/// Outcome of (re-)validating a block whose verdict is already stored.
+///
+/// Derived from a [`validate_consensus_block`] result: an `Ok` is a definitive
+/// (deterministic) engine verdict computed against a known parent state; an
+/// `Err` is a transient outcome (`SYNCING`/`ACCEPTED`/transport) that carries no
+/// verdict.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VerdictOutcome {
+    /// The engine returned a definitive verdict.
+    Deterministic(Validity),
+    /// The engine could not produce a verdict (transient failure).
+    Transient,
+}
+
+/// How to reconcile a freshly-computed verdict with one already stored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FlipResolution {
+    /// Verdicts agree, or the fresh outcome is Transient: keep the stored verdict.
+    KeepStored,
+    /// Deterministic `Invalid -> Valid`: accept and persist the fresh `Valid` verdict.
+    AcceptFresh,
+    /// Deterministic `Valid -> Invalid`: a replay-divergence chain anomaly. The
+    /// node must fail-stop rather than silently overwrite the verdict.
+    HaltAnomaly,
+}
+
+/// Reconciles a stored verdict with a freshly-computed one for the same block.
+///
+/// The policy:
+/// - A transient outcome never flips a verdict (the stored verdict is kept).
+/// - A deterministic `Invalid -> Valid` flip is permitted — Malachite accepts it,
+///   and it can revive a stuck chain.
+/// - A deterministic `Valid -> Invalid` flip is a chain anomaly (binary,
+///   chainspec/hardfork, or EL-state divergence). It must not be silently
+///   overwritten; the node fail-stops and recovers via operator tooling.
+pub fn resolve_verdict_flip(stored: Validity, fresh: VerdictOutcome) -> FlipResolution {
+    let fresh = match fresh {
+        VerdictOutcome::Transient => return FlipResolution::KeepStored,
+        VerdictOutcome::Deterministic(fresh) => fresh,
+    };
+
+    match (stored, fresh) {
+        (Validity::Valid, Validity::Valid) | (Validity::Invalid, Validity::Invalid) => {
+            FlipResolution::KeepStored
+        }
+        (Validity::Invalid, Validity::Valid) => FlipResolution::AcceptFresh,
+        (Validity::Valid, Validity::Invalid) => FlipResolution::HaltAnomaly,
+    }
 }
 
 /// Persists a forensic [`InvalidPayload`] record on a best-effort basis.
@@ -526,6 +799,8 @@ mod tests {
 
     use eyre::eyre;
 
+    use arc_consensus_types::header::ArcHeaderFieldsV1;
+    use arc_consensus_types::payload::{ArcPayload, ArcPayloadV1, EncryptedApsStateRoot};
     use malachitebft_app_channel::app::types::core::Validity;
 
     use alloy_primitives::{Address as AlloyAddress, Bloom, Bytes as AlloyBytes, U256};
@@ -542,8 +817,8 @@ mod tests {
     use crate::store::repositories::mocks::MockInvalidPayloadsRepository;
     use arc_consensus_db::invalid_payloads::InvalidPayload;
 
-    fn test_payload(timestamp: u64) -> ExecutionPayloadV3 {
-        ExecutionPayloadV3 {
+    fn test_payload(timestamp: u64) -> ArcPayload {
+        ArcPayload::Legacy(ExecutionPayloadV3 {
             payload_inner: ExecutionPayloadV2 {
                 payload_inner: ExecutionPayloadV1 {
                     parent_hash: B256::ZERO,
@@ -565,7 +840,7 @@ mod tests {
             },
             blob_gas_used: 0,
             excess_blob_gas: 0,
-        }
+        })
     }
 
     #[tokio::test]
@@ -715,18 +990,13 @@ mod tests {
                 .await
                 .expect_err("payload validation should return an error");
 
-            let got_msg = result.to_string();
-            let want_status = PayloadStatus {
-                status,
-                latest_valid_hash: None,
-            };
-            let want_err_msg = format!(
-                "unexpected {want_status:?} status from engine for block {} \
-                 at height {}",
-                payload.payload_inner.payload_inner.block_hash,
-                payload.payload_inner.payload_inner.block_number,
-            );
-            assert_eq!(got_msg, want_err_msg);
+            let not_ready = result
+                .chain()
+                .find_map(|c| c.downcast_ref::<EngineNotReady>())
+                .expect("SYNCING/ACCEPTED must surface as a typed EngineNotReady error");
+            assert_eq!(not_ready.status, format!("{status:?}"));
+            assert_eq!(not_ready.block_hash, payload.block_hash());
+            assert_eq!(not_ready.height, payload.execution_block_number());
         }
     }
 
@@ -743,11 +1013,33 @@ mod tests {
     }
 
     /// Payload that carries `height` as its block number and `parent_hash` as its parent.
-    fn bound_payload(height: u64, parent_hash: B256) -> ExecutionPayloadV3 {
+    fn bound_payload(height: u64, parent_hash: B256) -> ArcPayload {
         let mut payload = test_payload(0);
-        payload.payload_inner.payload_inner.block_number = height;
-        payload.payload_inner.payload_inner.parent_hash = parent_hash;
+        let ArcPayload::Legacy(inner) = &mut payload else {
+            panic!("test_payload must return a Legacy payload");
+        };
+        inner.payload_inner.payload_inner.block_number = height;
+        inner.payload_inner.payload_inner.parent_hash = parent_hash;
         payload
+    }
+
+    /// V1 counterpart of [`bound_payload`] that commits `proposer` in its Arc fields.
+    fn bound_v1_payload(height: u64, parent_hash: B256, proposer: Address) -> ArcPayload {
+        let ArcPayload::Legacy(inner) = bound_payload(height, parent_hash) else {
+            panic!("bound_payload must return a Legacy payload");
+        };
+
+        ArcPayload::V1(ArcPayloadV1::new(
+            inner,
+            ArcHeaderFieldsV1 {
+                height,
+                fork_id: 0,
+                timestamp_nanos: 0,
+                proposer,
+                encrypted_aps_state_root: EncryptedApsStateRoot::ZERO,
+                next_block_validator_set_hash: B256::ZERO,
+            },
+        ))
     }
 
     fn prev_block(number: u64, block_hash: B256) -> ExecutionBlock {
@@ -759,7 +1051,7 @@ mod tests {
         }
     }
 
-    fn block_at(height: u64, payload: ExecutionPayloadV3) -> ConsensusBlock {
+    fn block_at(height: u64, payload: ArcPayload) -> ConsensusBlock {
         ConsensusBlock {
             height: Height::new(height),
             round: Round::new(0),
@@ -867,6 +1159,41 @@ mod tests {
             .expect("the parent rule needs a previous block");
     }
 
+    #[test]
+    fn proposer_binding_accepts_a_v1_payload_that_commits_the_round_proposer() {
+        let proposer = Address::new([0x11; 20]);
+        let payload = bound_v1_payload(11, B256::ZERO, proposer);
+
+        check_proposer_binding(&payload, proposer)
+            .expect("a V1 payload that commits the round proposer is bound");
+    }
+
+    #[test]
+    fn proposer_binding_rejects_a_v1_payload_that_commits_another_proposer() {
+        let round_proposer = Address::new([0x11; 20]);
+        let committed = Address::new([0x22; 20]);
+        let payload = bound_v1_payload(11, B256::ZERO, committed);
+
+        let error = check_proposer_binding(&payload, round_proposer)
+            .expect_err("a V1 payload committing a different proposer is not bound");
+
+        assert_eq!(
+            error,
+            PayloadBindingError::ProposerMismatch {
+                expected: round_proposer,
+                actual: committed,
+            },
+        );
+    }
+
+    #[test]
+    fn proposer_binding_skips_a_legacy_payload_that_carries_no_proposer() {
+        let payload = bound_payload(11, B256::ZERO);
+
+        check_proposer_binding(&payload, Address::new([0x11; 20]))
+            .expect("a Legacy payload carries no proposer commitment to bind");
+    }
+
     #[tokio::test]
     async fn establish_block_validity_rejects_an_unbound_payload_without_asking_the_engine() {
         let mut validator = MockPayloadValidator::new();
@@ -885,9 +1212,17 @@ mod tests {
         let metrics = AppMetrics::default();
         let block = block_at(11, bound_payload(5, B256::ZERO));
 
-        let verdict = establish_block_validity(&validator, &block, None, &store, &metrics)
-            .await
-            .expect("a binding error is a verdict, not a failure");
+        let verdict = establish_block_validity(
+            &validator,
+            &block,
+            None,
+            &store,
+            &metrics,
+            PayloadOrigin::Signed,
+            ProposerCheck::Enforce,
+        )
+        .await
+        .expect("a binding error is a verdict, not a failure");
 
         assert_eq!(
             verdict,
@@ -897,6 +1232,33 @@ mod tests {
             }),
             "the caller must be able to tell which rule rejected the payload",
         );
+        assert_eq!(verdict.validity(), Validity::Invalid);
+        assert_eq!(metrics.get_invalid_payloads_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn establish_block_validity_skips_persist_for_unverified_sync() {
+        let mut validator = MockPayloadValidator::new();
+        validator.expect_validate_payload().times(0);
+
+        let mut store = MockInvalidPayloadsRepository::new();
+        store.expect_append().times(0);
+
+        let metrics = AppMetrics::default();
+        let block = block_at(11, bound_payload(5, B256::ZERO));
+
+        let verdict = establish_block_validity(
+            &validator,
+            &block,
+            None,
+            &store,
+            &metrics,
+            PayloadOrigin::UnverifiedSync,
+            ProposerCheck::Skip,
+        )
+        .await
+        .expect("a binding error is a verdict, not a failure");
+
         assert_eq!(verdict.validity(), Validity::Invalid);
         assert_eq!(metrics.get_invalid_payloads_count(), 1);
     }
@@ -924,6 +1286,8 @@ mod tests {
             Some(&prev_block(10, expected)),
             &store,
             &metrics,
+            PayloadOrigin::Signed,
+            ProposerCheck::Enforce,
         )
         .await
         .expect("a binding error is a verdict, not a failure");
@@ -960,6 +1324,88 @@ mod tests {
             Some(&prev_block(10, parent)),
             &store,
             &metrics,
+            PayloadOrigin::Signed,
+            ProposerCheck::Enforce,
+        )
+        .await
+        .expect("should succeed");
+
+        assert_eq!(verdict, BlockVerdict::Engine(Validity::Valid));
+        assert_eq!(metrics.get_invalid_payloads_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn establish_block_validity_rejects_a_v1_payload_that_commits_the_wrong_proposer() {
+        let round_proposer = Address::new([0x11; 20]);
+        let committed = Address::new([0x22; 20]);
+
+        let mut validator = MockPayloadValidator::new();
+        validator.expect_validate_payload().times(0);
+
+        let mut store = MockInvalidPayloadsRepository::new();
+        store
+            .expect_append()
+            .times(1)
+            .withf(|ip: &InvalidPayload| ip.reason.contains("is not the round proposer"))
+            .returning(|_| Ok(()));
+
+        let metrics = AppMetrics::default();
+        let parent = B256::repeat_byte(0x11);
+        let mut block = block_at(11, bound_v1_payload(11, parent, committed));
+        block.proposer = round_proposer;
+
+        let verdict = establish_block_validity(
+            &validator,
+            &block,
+            Some(&prev_block(10, parent)),
+            &store,
+            &metrics,
+            PayloadOrigin::Signed,
+            ProposerCheck::Enforce,
+        )
+        .await
+        .expect("a binding error is a verdict, not a failure");
+
+        assert_eq!(
+            verdict,
+            BlockVerdict::Unbound(PayloadBindingError::ProposerMismatch {
+                expected: round_proposer,
+                actual: committed,
+            }),
+        );
+        assert_eq!(verdict.validity(), Validity::Invalid);
+        assert_eq!(
+            metrics.get_invalid_payloads_count_by_source(InvalidPayloadSource::PayloadProposer),
+            1,
+        );
+    }
+
+    #[tokio::test]
+    async fn establish_block_validity_asks_the_engine_about_a_v1_payload_whose_proposer_matches() {
+        let proposer = Address::new([0x11; 20]);
+        let parent = B256::repeat_byte(0x11);
+
+        let mut validator = MockPayloadValidator::new();
+        validator
+            .expect_validate_payload()
+            .times(1)
+            .returning(|_| Ok(PayloadValidationResult::Valid));
+
+        let mut store = MockInvalidPayloadsRepository::new();
+        store.expect_append().times(0);
+
+        let metrics = AppMetrics::default();
+        let mut block = block_at(11, bound_v1_payload(11, parent, proposer));
+        block.proposer = proposer;
+
+        let verdict = establish_block_validity(
+            &validator,
+            &block,
+            Some(&prev_block(10, parent)),
+            &store,
+            &metrics,
+            PayloadOrigin::Signed,
+            ProposerCheck::Enforce,
         )
         .await
         .expect("should succeed");
@@ -980,9 +1426,10 @@ mod tests {
 
         let metrics = AppMetrics::default();
         let block = test_block();
-        let result = validate_consensus_block(&validator, &block, &store, &metrics)
-            .await
-            .expect("should succeed");
+        let result =
+            validate_consensus_block(&validator, &block, &store, &metrics, PayloadOrigin::Signed)
+                .await
+                .expect("should succeed");
 
         assert_eq!(result, Validity::Valid);
         assert_eq!(metrics.get_invalid_payloads_count(), 0);
@@ -1012,9 +1459,43 @@ mod tests {
 
         let metrics = AppMetrics::default();
         let block = test_block();
-        let result = validate_consensus_block(&validator, &block, &store, &metrics)
-            .await
-            .expect("should succeed");
+        let result = validate_consensus_block(
+            &validator,
+            &block,
+            &store,
+            &metrics,
+            PayloadOrigin::SelfBuilt,
+        )
+        .await
+        .expect("should succeed");
+
+        assert_eq!(result, Validity::Invalid);
+        assert_eq!(metrics.get_invalid_payloads_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn validate_consensus_block_skips_persist_for_unverified_sync() {
+        let mut validator = MockPayloadValidator::new();
+        validator.expect_validate_payload().returning(|_| {
+            Ok(PayloadValidationResult::Invalid {
+                reason: "bad block".into(),
+            })
+        });
+
+        let mut store = MockInvalidPayloadsRepository::new();
+        store.expect_append().times(0);
+
+        let metrics = AppMetrics::default();
+        let block = test_block();
+        let result = validate_consensus_block(
+            &validator,
+            &block,
+            &store,
+            &metrics,
+            PayloadOrigin::UnverifiedSync,
+        )
+        .await
+        .expect("should succeed");
 
         assert_eq!(result, Validity::Invalid);
         assert_eq!(metrics.get_invalid_payloads_count(), 1);
@@ -1032,9 +1513,10 @@ mod tests {
 
         let metrics = AppMetrics::default();
         let block = test_block();
-        let err = validate_consensus_block(&validator, &block, &store, &metrics)
-            .await
-            .expect_err("should propagate error");
+        let err =
+            validate_consensus_block(&validator, &block, &store, &metrics, PayloadOrigin::Signed)
+                .await
+                .expect_err("should propagate error");
 
         assert!(
             err.to_string().contains("engine down"),
@@ -1067,9 +1549,10 @@ mod tests {
 
         let metrics = AppMetrics::default();
         let block = test_block();
-        let validity = validate_consensus_block(&validator, &block, &store, &metrics)
-            .await
-            .expect("verdict should be returned even when forensics persist fails");
+        let validity =
+            validate_consensus_block(&validator, &block, &store, &metrics, PayloadOrigin::Signed)
+                .await
+                .expect("verdict should be returned even when forensics persist fails");
 
         assert_eq!(validity, Validity::Invalid);
         assert_eq!(metrics.get_invalid_payloads_count(), 1);
@@ -1101,6 +1584,7 @@ mod tests {
     struct TestPayloadGenerator {
         scenario: Scenario,
         attempts: AtomicUsize,
+        seen_timestamps: std::sync::Mutex<Vec<u64>>,
     }
 
     impl TestPayloadGenerator {
@@ -1108,10 +1592,11 @@ mod tests {
             Self {
                 scenario,
                 attempts: AtomicUsize::new(0),
+                seen_timestamps: std::sync::Mutex::new(Vec::new()),
             }
         }
 
-        fn dummy_payload(timestamp: u64) -> ExecutionPayloadV3 {
+        fn dummy_payload(timestamp: u64) -> ArcPayload {
             test_payload(timestamp)
         }
     }
@@ -1122,8 +1607,12 @@ mod tests {
             _parent: &ExecutionBlock,
             timestamp: u64,
             _fee_recipient: &Address,
-        ) -> eyre::Result<ExecutionPayloadV3> {
+        ) -> eyre::Result<ArcPayload> {
             let attempt = self.attempts.fetch_add(1, Ordering::SeqCst) + 1;
+            self.seen_timestamps
+                .lock()
+                .expect("timestamps mutex poisoned")
+                .push(timestamp);
             match self.scenario {
                 Scenario::Success => Ok(Self::dummy_payload(timestamp)),
                 Scenario::UnknownPayloadUntil { succeed_on } => {
@@ -1158,17 +1647,131 @@ mod tests {
     #[tokio::test]
     async fn retry_success_first_attempt() {
         let generator = TestPayloadGenerator::new(Scenario::Success);
-        let payload =
-            generate_payload_with_retry(&parent_block(0), &fee_recipient(), &generator, &metrics())
-                .await
-                .expect("payload generation should succeed on first try");
+        let payload = generate_payload_with_retry(
+            &parent_block(0),
+            &fee_recipient(),
+            &generator,
+            &metrics(),
+            None,
+            SyncState::InSync,
+        )
+        .await
+        .expect("payload generation should succeed on first try");
 
         assert_eq!(
             generator.attempts.load(Ordering::SeqCst),
             1,
             "should only attempt once"
         );
-        assert!(payload.timestamp() >= parent_block(0).timestamp);
+        assert!(payload.execution_timestamp() >= parent_block(0).timestamp);
+    }
+
+    #[tokio::test]
+    async fn a_scheduled_payload_reads_the_schedule_out_of_the_parent_block() {
+        // Wiring only — the schedule's own behaviour is covered in `schedule`. A parent
+        // stamped well ahead of the clock must hold, which fixes the answer no matter when
+        // this runs, and is a different answer from the one every way of getting the two
+        // block fields wrong produces.
+        let schedule = BlockSchedule::new(Duration::from_millis(500));
+        let parent = ExecutionBlock {
+            block_hash: B256::ZERO,
+            block_number: 10,
+            parent_hash: B256::ZERO,
+            timestamp: Engine::timestamp_now().saturating_add(1_000),
+        };
+        let generator = TestPayloadGenerator::new(Scenario::Success);
+
+        let payload = generate_payload_with_retry(
+            &parent,
+            &fee_recipient(),
+            &generator,
+            &metrics(),
+            schedule,
+            SyncState::InSync,
+        )
+        .await
+        .expect("payload generation should succeed");
+
+        assert_eq!(payload.execution_timestamp(), parent.timestamp);
+    }
+
+    #[tokio::test]
+    async fn a_scheduled_payload_reads_the_clock_in_milliseconds() {
+        // The schedule works in milliseconds and the header in seconds, so this call site
+        // is the one place the unit can be got wrong. A parent ten seconds behind re-anchors
+        // on the clock, which lands within a second of now. Read the clock in seconds
+        // instead and the parent looks far ahead, the schedule holds, and the header stays
+        // ten seconds in the past — so the two units cannot both pass.
+        let schedule = BlockSchedule::new(Duration::from_millis(500));
+        let parent = ExecutionBlock {
+            block_hash: B256::ZERO,
+            block_number: 10,
+            parent_hash: B256::ZERO,
+            timestamp: Engine::timestamp_now().saturating_sub(10),
+        };
+        let generator = TestPayloadGenerator::new(Scenario::Success);
+
+        let payload = generate_payload_with_retry(
+            &parent,
+            &fee_recipient(),
+            &generator,
+            &metrics(),
+            schedule,
+            SyncState::InSync,
+        )
+        .await
+        .expect("payload generation should succeed");
+
+        let off_by = payload
+            .execution_timestamp()
+            .abs_diff(Engine::timestamp_now());
+        assert!(off_by <= 1, "stamped {off_by} s off the clock");
+    }
+
+    #[tokio::test]
+    async fn a_scheduled_stamp_is_computed_once_across_retries() {
+        // The stamp is read once, before the retry loop: a retry forks off the same parent, so it
+        // reuses that timestamp rather than re-read the clock and the schedule on each attempt. A
+        // parent stamped ahead of the clock holds, so every attempt sees that one held stamp.
+        let schedule = BlockSchedule::new(Duration::from_millis(500));
+        let parent = ExecutionBlock {
+            block_hash: B256::ZERO,
+            block_number: 10,
+            parent_hash: B256::ZERO,
+            timestamp: Engine::timestamp_now().saturating_add(1_000),
+        };
+        let generator = TestPayloadGenerator::new(Scenario::UnknownPayloadUntil { succeed_on: 3 });
+
+        let payload = generate_payload_with_retry(
+            &parent,
+            &fee_recipient(),
+            &generator,
+            &metrics(),
+            schedule,
+            SyncState::InSync,
+        )
+        .await
+        .expect("payload should eventually succeed");
+
+        let seen = generator
+            .seen_timestamps
+            .lock()
+            .expect("timestamps mutex poisoned")
+            .clone();
+        assert_eq!(seen.len(), 3, "should retry until success");
+        assert!(
+            seen.iter().all(|&t| t == parent.timestamp),
+            "every attempt must receive the single held stamp, got {seen:?}",
+        );
+        assert_eq!(payload.execution_timestamp(), parent.timestamp);
+    }
+
+    #[test]
+    fn a_reanchor_warns_only_when_in_sync() {
+        // Inverting this drives the log level on the re-anchor arm: a warn storm on every
+        // catch-up re-sync, or a silent stall in sync.
+        assert!(reanchor_is_alarming(SyncState::InSync));
+        assert!(!reanchor_is_alarming(SyncState::CatchingUp));
     }
 
     #[tokio::test]
@@ -1180,6 +1783,8 @@ mod tests {
             &fee_recipient(),
             &generator,
             &metrics(),
+            None,
+            SyncState::InSync,
         )
         .await
         .expect("payload should eventually succeed");
@@ -1189,7 +1794,7 @@ mod tests {
             succeed_on,
             "attempt count should equal succeed_on"
         );
-        assert!(payload.timestamp() >= parent_block(10).timestamp);
+        assert!(payload.execution_timestamp() >= parent_block(10).timestamp);
     }
 
     #[tokio::test]
@@ -1201,6 +1806,8 @@ mod tests {
             &fee_recipient(),
             &generator,
             &metrics(),
+            None,
+            SyncState::InSync,
         )
         .await
         .expect_err("should fail after exhausting retries");
@@ -1226,6 +1833,8 @@ mod tests {
             &fee_recipient(),
             &generator,
             &metrics(),
+            None,
+            SyncState::InSync,
         )
         .await
         .expect_err("should fail immediately without retry");
@@ -1240,6 +1849,58 @@ mod tests {
             generator.attempts.load(Ordering::SeqCst),
             1,
             "should only attempt once"
+        );
+    }
+
+    #[test]
+    fn resolve_verdict_flip_keeps_stored_when_verdicts_match() {
+        assert_eq!(
+            resolve_verdict_flip(
+                Validity::Valid,
+                VerdictOutcome::Deterministic(Validity::Valid)
+            ),
+            FlipResolution::KeepStored,
+        );
+        assert_eq!(
+            resolve_verdict_flip(
+                Validity::Invalid,
+                VerdictOutcome::Deterministic(Validity::Invalid),
+            ),
+            FlipResolution::KeepStored,
+        );
+    }
+
+    #[test]
+    fn resolve_verdict_flip_keeps_stored_on_transient() {
+        assert_eq!(
+            resolve_verdict_flip(Validity::Valid, VerdictOutcome::Transient),
+            FlipResolution::KeepStored,
+        );
+        assert_eq!(
+            resolve_verdict_flip(Validity::Invalid, VerdictOutcome::Transient),
+            FlipResolution::KeepStored,
+        );
+    }
+
+    #[test]
+    fn resolve_verdict_flip_accepts_fresh_on_invalid_to_valid() {
+        assert_eq!(
+            resolve_verdict_flip(
+                Validity::Invalid,
+                VerdictOutcome::Deterministic(Validity::Valid),
+            ),
+            FlipResolution::AcceptFresh,
+        );
+    }
+
+    #[test]
+    fn resolve_verdict_flip_halts_on_valid_to_invalid() {
+        assert_eq!(
+            resolve_verdict_flip(
+                Validity::Valid,
+                VerdictOutcome::Deterministic(Validity::Invalid),
+            ),
+            FlipResolution::HaltAnomaly,
         );
     }
 }

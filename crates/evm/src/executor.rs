@@ -22,12 +22,16 @@ use reth_chainspec::Hardforks;
 use reth_ethereum::{
     evm::primitives::{
         execute::{BlockExecutionError, BlockExecutor},
-        Database, OnStateHook,
+        Database,
     },
     provider::BlockExecutionResult,
 };
 use reth_evm::eth::EthBlockExecutionCtx;
-use revm::{context::Block, context_interface::result::ResultAndState};
+use revm::{context::Block, context_interface::result::ResultAndState, DatabaseCommit};
+
+use crate::validator_set::{
+    active_validator_set_on_evm, NextValidatorSetHashMismatch, ValidatorSetReadError,
+};
 
 use alloy_consensus::transaction::Transaction;
 use alloy_consensus::transaction::TransactionEnvelope;
@@ -36,7 +40,6 @@ use alloy_eips::eip2718::Encodable2718;
 use alloy_eips::eip7685::Requests;
 use alloy_evm::block::BlockValidationError;
 use alloy_evm::block::InternalBlockExecutionError;
-use alloy_evm::block::StateChangeSource;
 use alloy_evm::block::SystemCaller;
 use alloy_evm::eth::receipt_builder::ReceiptBuilderCtx;
 use alloy_evm::eth::spec::EthExecutorSpec;
@@ -44,7 +47,7 @@ use alloy_evm::Evm;
 use alloy_evm::FromRecoveredTx;
 use alloy_evm::FromTxWithEncoded;
 use alloy_evm::RecoveredTx;
-use alloy_primitives::{Address, Log};
+use alloy_primitives::{Address, Log, B256};
 use arc_execution_config::chainspec::{BaseFeeConfigProvider, BlockGasLimitProvider};
 use arc_execution_config::gas_fee::{
     self, arc_calc_next_block_base_fee, decode_base_fee_from_bytes,
@@ -52,11 +55,9 @@ use arc_execution_config::gas_fee::{
 use arc_execution_config::native_coin_control::{
     compute_is_blocklisted_storage_slot, is_blocklisted_status,
 };
-use arc_execution_config::protocol_config;
+use arc_execution_config::protocol_config::{self, EvmErrorExt};
 use arc_precompiles::helpers::ERR_BLOCKED_ADDRESS;
 use arc_precompiles::system_accounting;
-use reth_evm::block::StateChangePostBlockSource;
-use revm::DatabaseCommit;
 
 const ERR_BLOCK_NUMBER_CONVERSION_FAILED: &str = "Failed to convert block number to u64";
 
@@ -87,6 +88,42 @@ where
     }
 }
 
+/// The verdict on a V1 header's `next_block_validator_set_hash` given the registry read on the
+/// block's post-execution state.
+///
+/// A mismatch, a revert, a halt, or a set that will not decode makes the block invalid
+/// ([`BlockValidationError`]; reth marks the payload INVALID). A local database or EVM fault is
+/// [`BlockExecutionError::Internal`], so reth does not cache a valid block as invalid. A missing
+/// registry reads as zero, matching what a registry-less seal stamps.
+fn check_validator_set_hash(
+    read: Result<B256, ValidatorSetReadError>,
+    expected: B256,
+) -> Result<(), BlockExecutionError> {
+    let recomputed = match read {
+        Ok(hash) => hash,
+        Err(ValidatorSetReadError::RegistryAbsent) => B256::ZERO,
+        Err(err @ (ValidatorSetReadError::Database(_) | ValidatorSetReadError::Evm(_))) => {
+            return Err(BlockExecutionError::Internal(
+                InternalBlockExecutionError::Other(Box::new(err)),
+            ));
+        }
+        Err(
+            err @ (ValidatorSetReadError::Reverted(_)
+            | ValidatorSetReadError::Halted(_)
+            | ValidatorSetReadError::Decode(_)),
+        ) => return Err(BlockValidationError::other(err).into()),
+    };
+
+    if recomputed != expected {
+        return Err(BlockValidationError::other(NextValidatorSetHashMismatch {
+            expected: recomputed,
+            actual: expected,
+        })
+        .into());
+    }
+    Ok(())
+}
+
 /// Custom block executor for Arc
 ///
 /// This functionality is mostly forked from: https://github.com/alloy-rs/evm/blob/v0.23.2/crates/evm/src/eth/block.rs
@@ -104,29 +141,18 @@ pub struct ArcBlockExecutor<'a, Evm, Spec, R: ReceiptBuilder> {
     receipt_builder: R,
     /// Receipts of executed transactions.
     receipts: Vec<R::Receipt>,
+    /// Expected V1 `next_block_validator_set_hash` on the validate and import paths; `None` on
+    /// build and for Legacy. `finish` recomputes the registry's active-set hash on the
+    /// post-execution state and compares it to this.
+    expected_next_block_validator_set_hash: Option<B256>,
     /// Total gas used by transactions in this block.
     gas_used: u64,
     /// Total blob gas used by transactions in this block.
     blob_gas_used: u64,
-    /// Tracks whether a state hook is currently installed.
-    ///
-    /// The payload builder calls `set_state_hook(None)` unconditionally before
-    /// finalization, even when no sparse-trie hook was installed. Only a real
-    /// `Some(..)` -> `None` transition should flush post-block writes early.
-    state_hook_active: bool,
-    /// Tracks whether the post-execution block work (gas accounting writes via
-    /// `system_accounting::store_gas_values` + state-hook notification) has
-    /// already run, so it can be invoked early from `set_state_hook(None)`
-    /// (to keep the sparse-trie state hook live across the write) and
-    /// idempotently skipped by `finish()` thereafter.
+    /// Tracks whether the post-execution block work (gas accounting writes) has
+    /// already run, so `finish()` and an early `flush_before_root_finalize` call can both
+    /// invoke `apply_post_block_writes` without double-applying.
     post_block_applied: bool,
-    /// Stores an error from an early `set_state_hook(None)` post-block write attempt.
-    ///
-    /// The payload builder asks the sparse-trie task for the precomputed state root
-    /// immediately after clearing the hook. If the early post-block write failed, `finish()`
-    /// must surface that error instead of retrying after the hook has been detached and the
-    /// sparse-trie root may already have been computed from the pre-error state.
-    post_block_error: Option<BlockExecutionError>,
 }
 
 impl<'a, Evm, Spec, R> ArcBlockExecutor<'a, Evm, Spec, R>
@@ -142,14 +168,37 @@ where
             evm,
             ctx,
             receipts: Vec::new(),
+            expected_next_block_validator_set_hash: None,
             gas_used: 0,
             blob_gas_used: 0,
             system_caller: SystemCaller::new(spec.clone()),
             receipt_builder,
-            state_hook_active: false,
             post_block_applied: false,
-            post_block_error: None,
         }
+    }
+
+    /// Sets the expected V1 `next_block_validator_set_hash` for `finish` to check. Only
+    /// [`ArcEvmConfig::create_executor`] calls this, with the value from the execution context, so
+    /// build stays `None` and the validate and import paths carry the header field.
+    ///
+    /// [`ArcEvmConfig::create_executor`]: crate::ArcEvmConfig
+    pub(crate) fn with_expected_validator_set_hash(mut self, expected: Option<B256>) -> Self {
+        self.expected_next_block_validator_set_hash = expected;
+        self
+    }
+
+    /// Rechecks an imported block's V1 `next_block_validator_set_hash` against the block's own
+    /// post-execution registry state. Runs on the validate and import paths (`newPayload`,
+    /// downloads, pipeline sync); a build carries no expected hash, so this is a no-op there.
+    ///
+    /// Reads the registry on `self.evm` after every commit and post-block write, so it sees the same
+    /// state the block's `state_root` commits to. See [`check_validator_set_hash`] for the verdict.
+    fn verify_next_block_validator_set_hash(&mut self) -> Result<(), BlockExecutionError> {
+        let Some(expected) = self.expected_next_block_validator_set_hash else {
+            return Ok(());
+        };
+        let read = active_validator_set_on_evm(&mut self.evm).map(|set| set.hash());
+        check_validator_set_hash(read, expected)
     }
 
     /// Current block number as `u64`.
@@ -205,21 +254,21 @@ where
     E: Evm<
         DB: alloy_evm::block::state::StateDB,
         Tx: FromRecoveredTx<R::Transaction> + FromTxWithEncoded<R::Transaction>,
+        Error: EvmErrorExt + core::fmt::Display,
     >,
     Spec:
         EthExecutorSpec + Hardforks + EthChainSpec + BlockGasLimitProvider + BaseFeeConfigProvider,
     R: ReceiptBuilder<Transaction: Transaction + Encodable2718, Receipt: TxReceipt<Log = Log>>,
 {
     /// Runs the Arc-specific post-block work: computes the next-block gas values
-    /// (raw + smoothed + next base fee), writes them to the `SystemAccounting`
-    /// precompile via `store_gas_values`, and notifies the state hook of the
-    /// resulting state diff.
+    /// (raw + smoothed + next base fee) and writes them to the `SystemAccounting`
+    /// precompile via `store_gas_values`, which commits the diff (any installed
+    /// `OnStateHook` sees it automatically).
     ///
-    /// Idempotent — subsequent calls are no-ops. Called early from
-    /// `set_state_hook(None)` (so the writes flow through the still-active
-    /// sparse-trie state hook) and again from `finish()` for execution paths
-    /// that do not clear the hook first.
-    fn apply_post_block_writes(&mut self) -> Result<(), BlockExecutionError> {
+    /// Idempotent — called from `finish()` and, on the sparse-trie payload path, once more
+    /// eagerly via `FlushBeforeRootFinalize` before the trie's state hook is cleared. No-op
+    /// on the second call.
+    pub(crate) fn apply_post_block_writes(&mut self) -> Result<(), BlockExecutionError> {
         if self.post_block_applied {
             return Ok(());
         }
@@ -227,14 +276,7 @@ where
         let block_number = self.block_number_u64()?;
 
         let fee_params = protocol_config::retrieve_fee_params(&mut self.evm)
-            .inspect_err(|e| {
-                tracing::error!(
-                    error = %e,
-                    block_number,
-                    "Failed to retrieve fee params from ProtocolConfig"
-                );
-            })
-            .ok();
+            .map_err(BlockExecutionError::other)?;
         let gas_values = self.compute_gas_values(block_number, fee_params)?;
 
         // ADR-004: enforce extra_data matches what is computed, but only when executing an
@@ -244,19 +286,14 @@ where
             self.validate_extra_data_base_fee(block_number, gas_values.nextBaseFee)?;
         }
 
-        let state = system_accounting::store_gas_values(block_number, gas_values, &mut self.evm)
-            .map_err(|e| {
+        // `store_gas_values` commits its state diff to `self.evm.db_mut()`, which notifies
+        // any installed `OnStateHook` automatically (revm 40).
+        system_accounting::store_gas_values(block_number, gas_values, &mut self.evm).map_err(
+            |e| {
                 tracing::error!(error = %e, "Failed to store gas values to SystemAccounting");
                 BlockExecutionError::Internal(InternalBlockExecutionError::Other(Box::new(e)))
-            })?;
-
-        // BalanceIncrements is semantically imprecise (this is a storage write, not a balance
-        // change), but it's the least-wrong variant available in the upstream enum, and functionally
-        // equivalent to others.
-        self.system_caller.on_state(
-            StateChangeSource::PostBlock(StateChangePostBlockSource::BalanceIncrements),
-            &state,
-        );
+            },
+        )?;
 
         self.post_block_applied = true;
         Ok(())
@@ -354,6 +391,7 @@ where
     E: Evm<
         DB: alloy_evm::block::state::StateDB,
         Tx: FromRecoveredTx<R::Transaction> + FromTxWithEncoded<R::Transaction>,
+        Error: EvmErrorExt + core::fmt::Display,
     >,
     Spec:
         EthExecutorSpec + Hardforks + EthChainSpec + BlockGasLimitProvider + BaseFeeConfigProvider,
@@ -383,10 +421,7 @@ where
         // ADR-0003: Stateful gas limit validation against ProtocolConfig.
         let block_gas_limit = self.evm.block().gas_limit();
         let fee_params = protocol_config::retrieve_fee_params(&mut self.evm)
-            .inspect_err(|err| {
-                tracing::warn!(error = ?err, block_number, "Failed to get fee params from ProtocolConfig for gas limit validation");
-            })
-            .ok();
+            .map_err(BlockExecutionError::other)?;
 
         let gas_limit_config = self.chain_spec.block_gas_limit_config(block_number);
         let expected = protocol_config::expected_gas_limit(fee_params.as_ref(), &gas_limit_config);
@@ -448,9 +483,6 @@ where
             tx_type,
         } = output;
 
-        self.system_caller
-            .on_state(StateChangeSource::Transaction(self.receipts.len()), &state);
-
         let gas_used = result.tx_gas_used();
 
         self.gas_used = self
@@ -481,15 +513,8 @@ where
         // EIP-6110 not activated
         let requests = Requests::default();
 
-        if let Some(err) = self.post_block_error.take() {
-            return Err(err);
-        }
-
-        // Runs post-block gas-accounting writes idempotently — no-op if they
-        // were already applied by `set_state_hook(None)` (the payload-builder
-        // path that needs the writes streamed through the still-live state
-        // hook for the sparse-trie pipeline).
         self.apply_post_block_writes()?;
+        self.verify_next_block_validator_set_hash()?;
 
         Ok((
             self.evm,
@@ -504,38 +529,6 @@ where
 
     fn receipts(&self) -> &[Self::Receipt] {
         &self.receipts
-    }
-
-    fn set_state_hook(&mut self, hook: Option<Box<dyn OnStateHook>>) {
-        // When the payload builder transitions from an installed hook to "no
-        // more state updates" by clearing the hook (the canonical
-        // end-of-stream signal for the shared sparse-trie pipeline), flush the
-        // post-block writes through the still-active hook FIRST. This keeps
-        // the sparse-trie's view of state in sync with what `bundle_state`
-        // will hold once `finish()` runs — without this, the SystemAccounting
-        // `store_gas_values` write happens inside `finish()` after the hook
-        // has been dropped, the sparse-trie misses it, and its computed
-        // state_root diverges from canonical re-execution by exactly that
-        // delta.
-        //
-        // A bare `set_state_hook(None)` is also used by the payload builder
-        // when there was no hook to clear. That path must keep the normal
-        // `finish()` ordering, so only flush on an actual Some -> None
-        // transition.
-        //
-        // Errors are intentionally deferred here: `set_state_hook` is not a
-        // fallible operation in the `BlockExecutor` trait, so we cannot
-        // propagate. `finish()` surfaces the stored error instead of retrying
-        // after the hook is detached, because the sparse-trie root may already
-        // have been requested from the pre-error state by then.
-        let clearing_active_hook = hook.is_none() && self.state_hook_active;
-        if let Some(Err(err)) = (clearing_active_hook && !self.post_block_applied)
-            .then(|| self.apply_post_block_writes())
-        {
-            self.post_block_error = Some(err);
-        }
-        self.state_hook_active = hook.is_some();
-        self.system_caller.with_state_hook(hook);
     }
 
     fn evm_mut(&mut self) -> &mut Self::Evm {
@@ -554,6 +547,7 @@ mod tests {
     use super::*;
 
     use reth_ethereum::evm::revm::db::State;
+    use rstest::rstest;
 
     use alloy_genesis::Genesis;
     use alloy_primitives::address;
@@ -562,20 +556,22 @@ mod tests {
     use alloy_primitives::KECCAK256_EMPTY;
     use arc_execution_config::hardforks::ArcHardfork;
     use reth_chainspec::{EthChainSpec, ForkCondition};
+    use reth_ethereum::evm::revm_spec_by_timestamp_and_block_number;
     use reth_evm::ConfigureEvm;
     use reth_evm::EvmEnv;
 
     use revm::{
         context::{BlockEnv, CfgEnv},
         database::InMemoryDB,
-        state::{AccountInfo, Bytecode, EvmState},
+        state::{AccountInfo, Bytecode},
     };
     use revm_primitives::ruint::aliases::U256;
     use revm_primitives::{hardfork::SpecId, keccak256};
     use revm_primitives::{StorageKey, StorageValue};
 
     use arc_execution_config::chainspec::{
-        localdev_with_hardforks, ArcChainSpec, BaseFeeConfigProvider, LOCAL_DEV,
+        localdev_with_block_gas_limit, localdev_with_hardforks,
+        localdev_with_protocol_config_reverts, ArcChainSpec, BaseFeeConfigProvider, LOCAL_DEV,
     };
 
     // Build env from localdev genesis so ProtocolConfig is available
@@ -640,10 +636,10 @@ mod tests {
 
     /// Helper function to create an ArcEvmConfig
     fn create_evm_config(chain_spec: alloc::sync::Arc<ArcChainSpec>) -> crate::evm::ArcEvmConfig {
-        crate::evm::ArcEvmConfig::new(reth_ethereum::evm::EthEvmConfig::new_with_evm_factory(
+        crate::evm::ArcEvmConfig::new(
             chain_spec.clone(),
             crate::evm::ArcEvmFactory::new(chain_spec),
-        ))
+        )
     }
 
     fn mark_address_as_blocklisted(db: &mut InMemoryDB, beneficiary: Address) {
@@ -671,11 +667,10 @@ mod tests {
             block_env: block_env.clone(),
         };
 
-        let evm_config =
-            crate::evm::ArcEvmConfig::new(reth_ethereum::evm::EthEvmConfig::new_with_evm_factory(
-                chain_spec.clone(),
-                crate::evm::ArcEvmFactory::new(chain_spec.clone()),
-            ));
+        let evm_config = crate::evm::ArcEvmConfig::new(
+            chain_spec.clone(),
+            crate::evm::ArcEvmFactory::new(chain_spec.clone()),
+        );
 
         let mut state = reth_ethereum::evm::revm::db::State::builder()
             .with_database(db) // or `state.set_db(db)` depending on your version
@@ -962,11 +957,10 @@ mod tests {
             block_env: block_env.clone(),
         };
 
-        let evm_config =
-            crate::evm::ArcEvmConfig::new(reth_ethereum::evm::EthEvmConfig::new_with_evm_factory(
-                chain_spec.clone(),
-                crate::evm::ArcEvmFactory::new(chain_spec.clone()),
-            ));
+        let evm_config = crate::evm::ArcEvmConfig::new(
+            chain_spec.clone(),
+            crate::evm::ArcEvmFactory::new(chain_spec.clone()),
+        );
 
         let mut state = reth_ethereum::evm::revm::db::State::builder()
             .with_database(&mut db)
@@ -977,12 +971,8 @@ mod tests {
         // Non-empty extra_data signals payload execution (consensus set the value); wrong on purpose
         ctx.extra_data = arc_execution_config::gas_fee::encode_base_fee_to_bytes(1);
 
-        let mut executor = ArcBlockExecutor::new(
-            evm,
-            ctx,
-            chain_spec,
-            evm_config.inner.executor_factory.receipt_builder(),
-        );
+        let mut executor =
+            ArcBlockExecutor::new(evm, ctx, chain_spec, &crate::receipt::ArcReceiptBuilder);
         executor.gas_used = GAS_USED;
 
         let err = executor
@@ -1047,7 +1037,7 @@ mod tests {
             evm,
             ctx,
             chain_spec.as_ref(),
-            evm_config.inner.executor_factory.receipt_builder(),
+            &crate::receipt::ArcReceiptBuilder,
         );
 
         let result = executor.apply_pre_execution_changes();
@@ -1097,7 +1087,7 @@ mod tests {
             evm,
             ctx,
             chain_spec.as_ref(),
-            evm_config.inner.executor_factory.receipt_builder(),
+            &crate::receipt::ArcReceiptBuilder,
         );
 
         let result = executor.apply_pre_execution_changes();
@@ -1116,6 +1106,185 @@ mod tests {
                 ERR_BLOCKED_ADDRESS, other
             ),
         }
+    }
+
+    #[rstest]
+    #[case::matches(50_000_000u64, true)]
+    #[case::mismatches(50_000_001u64, false)]
+    fn test_gas_limit_validation(#[case] gas_limit: u64, #[case] expect_match: bool) {
+        // Configure an on-chain blockGasLimit distinct from BlockGasLimitConfig::default()
+        // (30_000_000), so a passing "matches" case proves validation reads the stateful
+        // ProtocolConfig value rather than the default it would otherwise fall back to.
+        let chain_spec = localdev_with_block_gas_limit(50_000_000);
+
+        let mut db = InMemoryDB::default();
+        insert_alloc_into_db(&mut db, chain_spec.genesis());
+
+        let evm_config = create_evm_config(chain_spec.clone());
+
+        let mut block_env = get_mock_block_env();
+        block_env.number = U256::from(1u64);
+        block_env.beneficiary = Address::from([1u8; 20]);
+        block_env.gas_limit = gas_limit;
+
+        let spec = revm_spec_by_timestamp_and_block_number(
+            chain_spec.as_ref(),
+            block_env.timestamp.saturating_to(),
+            block_env.number.saturating_to(),
+        );
+        let cfg_env = CfgEnv::new()
+            .with_chain_id(chain_spec.chain_id())
+            .with_spec_and_mainnet_gas_params(spec);
+        let evm_env = EvmEnv { cfg_env, block_env };
+
+        let mut state = State::builder().with_database(db).build();
+        let evm = evm_config.evm_with_env(&mut state, evm_env);
+        let ctx = get_mock_execution_ctx();
+        let mut executor = ArcBlockExecutor::new(
+            evm,
+            ctx,
+            chain_spec.as_ref(),
+            &crate::receipt::ArcReceiptBuilder,
+        );
+
+        let result = executor.apply_pre_execution_changes();
+        if expect_match {
+            result.expect("gas_limit matches on-chain configured value; validation should pass");
+        } else {
+            match result {
+                Err(BlockExecutionError::Validation(err)) => {
+                    let err_msg = err.to_string();
+                    assert!(
+                        err_msg.contains("does not match expected"),
+                        "Expected 'does not match expected' in error, got: {err_msg}"
+                    );
+                }
+                other => panic!(
+                    "Expected BlockExecutionError::Validation with gas limit mismatch, got: {other:?}"
+                ),
+            }
+        }
+    }
+
+    #[test]
+    fn test_gas_limit_validation_falls_back_to_default_when_protocol_config_unavailable() {
+        // ProtocolConfig reverts → fee_params=None → expected = chain default (30_000_000)
+        let chain_spec = localdev_with_protocol_config_reverts();
+
+        let mut db = InMemoryDB::default();
+        insert_alloc_into_db(&mut db, chain_spec.genesis());
+
+        let evm_config = create_evm_config(chain_spec.clone());
+
+        // Default beneficiary (zero) is not blocklisted; beneficiary check warn-and-continues when
+        // ProtocolConfig reverts.
+        let block_env = get_mock_block_env(); // gas_limit = 30_000_000 = chain default
+
+        let spec = revm_spec_by_timestamp_and_block_number(
+            chain_spec.as_ref(),
+            block_env.timestamp.saturating_to(),
+            block_env.number.saturating_to(),
+        );
+        let cfg_env = CfgEnv::new()
+            .with_chain_id(chain_spec.chain_id())
+            .with_spec_and_mainnet_gas_params(spec);
+        let evm_env = EvmEnv { cfg_env, block_env };
+
+        let mut state = State::builder().with_database(db).build();
+        let evm = evm_config.evm_with_env(&mut state, evm_env);
+        let ctx = get_mock_execution_ctx();
+        let mut executor = ArcBlockExecutor::new(
+            evm,
+            ctx,
+            chain_spec.as_ref(),
+            &crate::receipt::ArcReceiptBuilder,
+        );
+
+        let result = executor.apply_pre_execution_changes();
+        result.expect(
+            "gas_limit falls back to chain default when ProtocolConfig is unavailable; validation should pass",
+        );
+    }
+
+    fn overwrite_protocol_config_code(db: &mut InMemoryDB, code: Option<alloy_primitives::Bytes>) {
+        let (code_hash, code) = match code {
+            Some(code) => (keccak256(&code), Some(Bytecode::new_raw(code))),
+            None => (KECCAK256_EMPTY, None),
+        };
+        db.insert_account_info(
+            protocol_config::PROTOCOL_CONFIG_ADDRESS,
+            AccountInfo {
+                balance: U256::ZERO,
+                nonce: 0,
+                code_hash,
+                code,
+                account_id: None,
+            },
+        );
+    }
+
+    fn assert_gas_limit_validation_falls_back_when_protocol_config_unreadable(db: InMemoryDB) {
+        let chain_spec = LOCAL_DEV.clone();
+        let evm_config = create_evm_config(chain_spec.clone());
+        let block_env = get_mock_block_env();
+        let spec = revm_spec_by_timestamp_and_block_number(
+            chain_spec.as_ref(),
+            block_env.timestamp.saturating_to(),
+            block_env.number.saturating_to(),
+        );
+        let cfg_env = CfgEnv::new()
+            .with_chain_id(chain_spec.chain_id())
+            .with_spec_and_mainnet_gas_params(spec);
+        let evm_env = EvmEnv { cfg_env, block_env };
+        let mut state = State::builder().with_database(db).build();
+        let evm = evm_config.evm_with_env(&mut state, evm_env);
+        let ctx = get_mock_execution_ctx();
+        let mut executor = ArcBlockExecutor::new(
+            evm,
+            ctx,
+            chain_spec.as_ref(),
+            evm_config.inner.executor_factory.receipt_builder(),
+        );
+
+        let fee_params = protocol_config::retrieve_fee_params(executor.evm_mut())
+            .expect("contract-level ProtocolConfig failures are not database faults");
+        assert!(
+            fee_params.is_none(),
+            "expected Ok(None) fallback, got Some(FeeParams)"
+        );
+
+        executor.apply_pre_execution_changes().expect(
+            "gas_limit falls back to chain default when ProtocolConfig output is unusable; validation should pass",
+        );
+    }
+
+    #[test]
+    fn test_gas_limit_validation_falls_back_when_protocol_config_account_absent() {
+        // Empty ProtocolConfig code: CALL succeeds with empty bytes. query_fee_params
+        // treats that as DecodingError (output() is Some(&[])), not EmptyOutput
+        // (output() is None). Both return Ok(None).
+        let chain_spec = LOCAL_DEV.clone();
+        let mut db = InMemoryDB::default();
+        insert_alloc_into_db(&mut db, chain_spec.genesis());
+        overwrite_protocol_config_code(&mut db, None);
+
+        assert_gas_limit_validation_falls_back_when_protocol_config_unreadable(db);
+    }
+
+    #[test]
+    fn test_gas_limit_validation_falls_back_when_protocol_config_output_undecodable() {
+        // PUSH1 0x01 PUSH1 0x00 RETURN — success with 1 byte, not a FeeParams ABI payload.
+        let chain_spec = LOCAL_DEV.clone();
+        let mut db = InMemoryDB::default();
+        insert_alloc_into_db(&mut db, chain_spec.genesis());
+        overwrite_protocol_config_code(
+            &mut db,
+            Some(alloy_primitives::Bytes::from(vec![
+                0x60, 0x01, 0x60, 0x00, 0xf3,
+            ])),
+        );
+
+        assert_gas_limit_validation_falls_back_when_protocol_config_unreadable(db);
     }
 
     #[derive(Debug, thiserror::Error)]
@@ -1192,7 +1361,7 @@ mod tests {
             evm,
             ctx,
             chain_spec.as_ref(),
-            evm_config.inner.executor_factory.receipt_builder(),
+            &crate::receipt::ArcReceiptBuilder,
         );
 
         let result = executor.apply_pre_execution_changes();
@@ -1213,20 +1382,158 @@ mod tests {
         }
     }
 
-    /// Regression guard for sparse-trie post-block error handling.
-    ///
-    /// Reproduces the payload-builder sequence where `set_state_hook(None)`
-    /// attempts to flush post-block writes before clearing the hook, but that
-    /// early flush fails. It asserts that:
-    ///
-    /// 1. The error is preserved for `finish()` and the idempotency flag stays
-    ///    unset, so the executor does not pretend the post-block write reached
-    ///    either `bundle_state` or the sparse-trie hook.
-    /// 2. The subsequent `finish()` returns the stored early error instead of
-    ///    retrying after the hook has been detached, when the sparse-trie root
-    ///    may already have been computed from the pre-error state.
+    #[derive(Debug, thiserror::Error)]
+    #[error("forced ProtocolConfig database read failure")]
+    struct ForcedProtocolConfigReadError;
+    impl revm::database_interface::DBErrorMarker for ForcedProtocolConfigReadError {}
+
+    #[derive(Debug)]
+    struct ProtocolConfigReadFailingDb {
+        inner: InMemoryDB,
+    }
+
+    impl ProtocolConfigReadFailingDb {
+        fn new(inner: InMemoryDB) -> Self {
+            Self { inner }
+        }
+    }
+
+    impl revm::Database for ProtocolConfigReadFailingDb {
+        type Error = ForcedProtocolConfigReadError;
+
+        fn basic(&mut self, address: Address) -> Result<Option<AccountInfo>, Self::Error> {
+            if address == protocol_config::PROTOCOL_CONFIG_ADDRESS {
+                return Err(ForcedProtocolConfigReadError);
+            }
+            <InMemoryDB as revm::Database>::basic(&mut self.inner, address)
+                .map_err(|infallible: core::convert::Infallible| match infallible {})
+        }
+
+        fn code_by_hash(&mut self, code_hash: AlloyB256) -> Result<Bytecode, Self::Error> {
+            <InMemoryDB as revm::Database>::code_by_hash(&mut self.inner, code_hash)
+                .map_err(|infallible: core::convert::Infallible| match infallible {})
+        }
+
+        fn storage(
+            &mut self,
+            address: Address,
+            index: StorageKey,
+        ) -> Result<StorageValue, Self::Error> {
+            if address == protocol_config::PROTOCOL_CONFIG_ADDRESS {
+                return Err(ForcedProtocolConfigReadError);
+            }
+            <InMemoryDB as revm::Database>::storage(&mut self.inner, address, index)
+                .map_err(|infallible: core::convert::Infallible| match infallible {})
+        }
+
+        fn block_hash(&mut self, number: u64) -> Result<AlloyB256, Self::Error> {
+            <InMemoryDB as revm::Database>::block_hash(&mut self.inner, number)
+                .map_err(|infallible: core::convert::Infallible| match infallible {})
+        }
+    }
+
+    fn assert_protocol_config_db_fault_is_internal(result: Result<(), BlockExecutionError>) {
+        match result {
+            Err(BlockExecutionError::Internal(
+                internal_err @ InternalBlockExecutionError::Other(_),
+            )) => {
+                assert!(
+                    internal_err
+                        .to_string()
+                        .contains("forced ProtocolConfig database read failure"),
+                    "Expected the underlying DB error to be preserved, got: {internal_err}"
+                );
+            }
+            other => panic!("Expected BlockExecutionError::Internal(Other), got: {other:?}"),
+        }
+    }
+
     #[test]
-    fn test_set_state_hook_none_preserves_post_block_error_without_retrying_after_hook_clear() {
+    fn test_gas_limit_validation_database_error_is_internal_not_fallback() {
+        // On-chain gas limit differs from the chainspec default so a mistaken
+        // ADR-0004 fallback would become Validation (50M header vs 30M default)
+        // rather than silently succeeding.
+        let chain_spec = localdev_with_block_gas_limit(50_000_000);
+
+        let mut base_db = InMemoryDB::default();
+        insert_alloc_into_db(&mut base_db, chain_spec.genesis());
+
+        let db = ProtocolConfigReadFailingDb::new(base_db);
+        let evm_config = create_evm_config(chain_spec.clone());
+
+        let mut block_env = get_mock_block_env();
+        block_env.number = U256::from(1u64);
+        block_env.beneficiary = Address::from([1u8; 20]);
+        block_env.gas_limit = 50_000_000;
+
+        let spec = revm_spec_by_timestamp_and_block_number(
+            chain_spec.as_ref(),
+            block_env.timestamp.saturating_to(),
+            block_env.number.saturating_to(),
+        );
+        let cfg_env = CfgEnv::new()
+            .with_chain_id(chain_spec.chain_id())
+            .with_spec_and_mainnet_gas_params(spec);
+        let evm_env = EvmEnv { cfg_env, block_env };
+
+        let mut state = State::builder().with_database(db).build();
+        let evm = evm_config.evm_with_env(&mut state, evm_env);
+        let ctx = get_mock_execution_ctx();
+        let mut executor = ArcBlockExecutor::new(
+            evm,
+            ctx,
+            chain_spec.as_ref(),
+            evm_config.inner.executor_factory.receipt_builder(),
+        );
+
+        assert_protocol_config_db_fault_is_internal(executor.apply_pre_execution_changes());
+    }
+
+    #[test]
+    fn test_post_block_database_error_is_internal_not_extra_data_validation() {
+        // extra_data is the clamped 20 gwei floor. ADR-0004 fallback skips that
+        // clamp and would Validation-mismatch; Database must Internal first.
+        let chain_spec = LOCAL_DEV.clone();
+
+        let mut base_db = InMemoryDB::default();
+        insert_alloc_into_db(&mut base_db, chain_spec.genesis());
+
+        let db = ProtocolConfigReadFailingDb::new(base_db);
+        let evm_config = create_evm_config(chain_spec.clone());
+        let block_env = get_mock_block_env();
+
+        let cfg_env = CfgEnv::new()
+            .with_chain_id(chain_spec.chain_id())
+            .with_spec_and_mainnet_gas_params(SpecId::PRAGUE);
+        let evm_env = EvmEnv { cfg_env, block_env };
+
+        let mut state = State::builder().with_database(db).build();
+        let evm = evm_config.evm_with_env(&mut state, evm_env);
+        let ctx = reth_evm::eth::EthBlockExecutionCtx {
+            parent_hash: AlloyB256::ZERO,
+            parent_beacon_block_root: None,
+            ommers: &[],
+            withdrawals: None,
+            extra_data: gas_fee::encode_base_fee_to_bytes(GENESIS_MIN_BASE_FEE),
+            tx_count_hint: None,
+            slot_number: None,
+        };
+        let executor = ArcBlockExecutor::new(
+            evm,
+            ctx,
+            chain_spec.as_ref(),
+            evm_config.inner.executor_factory.receipt_builder(),
+        );
+
+        let result = executor.finish().map(|_| ());
+        assert_protocol_config_db_fault_is_internal(result);
+    }
+
+    #[test]
+    fn test_apply_post_block_writes_idempotent_when_flushed_before_finish() {
+        // Mirrors the sparse-trie payload path: flush_before_root_finalize calls
+        // apply_post_block_writes early, then finish() calls it again — the second call
+        // must be a no-op and must not change the stored gas values.
         let block_env = get_mock_block_env();
         let chain_spec = LOCAL_DEV.clone();
 
@@ -1241,173 +1548,139 @@ mod tests {
             block_env: block_env.clone(),
         };
 
-        let evm_config = create_evm_config(chain_spec.clone());
+        let evm_config = crate::evm::ArcEvmConfig::new(
+            chain_spec.clone(),
+            crate::evm::ArcEvmFactory::new(chain_spec.clone()),
+        );
 
-        let mut state = State::builder().with_database(&mut db).build();
+        let mut state = reth_ethereum::evm::revm::db::State::builder()
+            .with_database(&mut db)
+            .build();
         let evm = evm_config.evm_with_env(&mut state, evm_env);
-
-        let mut ctx = get_mock_execution_ctx();
-        ctx.extra_data = arc_execution_config::gas_fee::encode_base_fee_to_bytes(1);
+        let ctx = get_mock_execution_ctx();
 
         let mut executor = ArcBlockExecutor::new(
             evm,
             ctx,
             chain_spec.clone(),
-            evm_config.inner.executor_factory.receipt_builder(),
+            &crate::receipt::ArcReceiptBuilder,
         );
         executor.gas_used = GAS_USED;
 
-        let hook = |_: StateChangeSource, _: &EvmState| {};
+        executor
+            .apply_post_block_writes()
+            .expect("early flush must succeed");
+        assert!(executor.post_block_applied);
 
-        executor.set_state_hook(Some(Box::new(hook)));
-        executor.set_state_hook(None);
-        assert!(
-            executor.post_block_error.is_some(),
-            "set_state_hook(None) must preserve post-block errors for finish()"
-        );
-        assert!(
-            !executor.post_block_applied,
-            "failed post-block writes must not mark the idempotency flag"
-        );
-
-        // Make a retry succeed if finish() attempted one. The expected error below
-        // proves finish() returned the stored early error instead.
-        executor.ctx.extra_data = Default::default();
-
-        let err = executor
-            .finish()
-            .expect_err("finish must surface the stored post-block error without retrying");
-        let err_msg = err.to_string();
-        assert!(
-            err_msg.contains("extra_data base fee mismatch"),
-            "unexpected error: {err_msg}"
-        );
+        let (mut evm_after, _result) = executor.finish().expect("finish() must no-op cleanly");
+        let stored = arc_precompiles::system_accounting::retrieve_gas_values(0, &mut evm_after)
+            .expect("retrieve");
+        assert_eq!(stored.gasUsed, GAS_USED);
     }
 
-    /// Regression guard for the non-sparse-trie payload-builder path.
-    ///
-    /// The payload builder calls `set_state_hook(None)` unconditionally before
-    /// finalization, even when it never installed a sparse-trie state hook. A
-    /// bare clear must remain a no-op for post-block writes, otherwise the
-    /// normal `finish()` ordering changes and block sealing can diverge from
-    /// `newPayload` re-execution.
-    #[test]
-    fn test_set_state_hook_none_without_active_hook_defers_post_block_writes_to_finish() {
-        let block_env = get_mock_block_env();
-        let chain_spec = LOCAL_DEV.clone();
+    /// Pins the verdict on the V1 `next_block_validator_set_hash`: which registry reads accept the
+    /// header, which make the block invalid, and which are local faults reth must not cache.
+    mod validator_set_hash_tests {
+        use super::super::check_validator_set_hash;
+        use crate::validator_set::{NextValidatorSetHashMismatch, ValidatorSetReadError};
+        use alloy_evm::block::{BlockExecutionError, BlockValidationError};
+        use alloy_primitives::{Bytes, B256};
+        use arc_consensus_types::validator_registry::ValidatorSetDecodeError;
+        use arc_shared::assertions::{assert_err, assert_err_matches, assert_ok};
 
-        let mut db = InMemoryDB::default();
-        insert_alloc_into_db(&mut db, chain_spec.genesis());
+        const HEADER_HASH: B256 = B256::repeat_byte(0x11);
 
-        let cfg_env = CfgEnv::new()
-            .with_chain_id(chain_spec.chain_id())
-            .with_spec_and_mainnet_gas_params(SpecId::PRAGUE);
-        let evm_env = EvmEnv {
-            cfg_env,
-            block_env: block_env.clone(),
-        };
+        fn local_fault() -> Box<dyn std::error::Error + Send + Sync> {
+            "disk read failed".into()
+        }
 
-        let evm_config = create_evm_config(chain_spec.clone());
+        #[test]
+        fn matching_hash_accepts_the_header() {
+            assert_ok!(check_validator_set_hash(Ok(HEADER_HASH), HEADER_HASH));
+        }
 
-        let mut state = State::builder().with_database(&mut db).build();
-        let evm = evm_config.evm_with_env(&mut state, evm_env);
+        #[test]
+        fn mismatch_is_invalid_and_carries_both_hashes() {
+            let recomputed = B256::repeat_byte(0x22);
 
-        let mut executor = ArcBlockExecutor::new(
-            evm,
-            get_mock_execution_ctx(),
-            chain_spec.clone(),
-            evm_config.inner.executor_factory.receipt_builder(),
-        );
-        executor.gas_used = GAS_USED;
+            let err = assert_err!(check_validator_set_hash(Ok(recomputed), HEADER_HASH));
 
-        executor.set_state_hook(None);
-        assert!(
-            !executor.post_block_applied,
-            "bare set_state_hook(None) must not flush post-block writes early"
-        );
+            let BlockExecutionError::Validation(BlockValidationError::Other(inner)) = err else {
+                panic!("a mismatch must be a validation error, got {err:?}");
+            };
+            assert_eq!(
+                inner.downcast_ref::<NextValidatorSetHashMismatch>(),
+                Some(&NextValidatorSetHashMismatch {
+                    expected: recomputed,
+                    actual: HEADER_HASH,
+                })
+            );
+        }
 
-        let _ = executor.finish().expect("finish");
-    }
+        #[test]
+        fn missing_registry_accepts_only_a_zero_header() {
+            assert_ok!(check_validator_set_hash(
+                Err(ValidatorSetReadError::RegistryAbsent),
+                B256::ZERO
+            ));
+            assert_err_matches!(
+                check_validator_set_hash(Err(ValidatorSetReadError::RegistryAbsent), HEADER_HASH),
+                BlockExecutionError::Validation(_)
+            );
+        }
 
-    /// Regression guard for the share-sparse-trie state-root divergence.
-    ///
-    /// Reproduces the payload-builder sequence — `set_state_hook(Some(...))` →
-    /// `set_state_hook(None)` → `finish()` — and asserts that:
-    ///
-    /// 1. The state hook installed before the transition observes the post-block
-    ///    `SystemAccounting.store_gas_values` write exactly once, fired through
-    ///    the still-active hook by `set_state_hook(None)`. This is the property
-    ///    the sparse-trie pipeline relies on for an accurate computed state
-    ///    root.
-    /// 2. The subsequent `finish()` is idempotent: no second hook fire, no
-    ///    second `store_gas_values` overwrite (which would invalidate the
-    ///    sparse-trie's view of the final state).
-    #[test]
-    fn test_set_state_hook_none_fires_post_block_writes_through_active_hook_and_finish_is_idempotent(
-    ) {
-        use alloc::sync::Arc;
-        use core::sync::atomic::{AtomicUsize, Ordering};
-        use revm::state::EvmState;
-        use revm_primitives::hardfork::SpecId;
+        #[test]
+        fn database_fault_is_internal() {
+            assert_err_matches!(
+                check_validator_set_hash(
+                    Err(ValidatorSetReadError::Database(local_fault())),
+                    HEADER_HASH
+                ),
+                BlockExecutionError::Internal(_)
+            );
+        }
 
-        let block_env = get_mock_block_env();
-        let chain_spec = LOCAL_DEV.clone();
+        #[test]
+        fn evm_fault_is_internal() {
+            assert_err_matches!(
+                check_validator_set_hash(
+                    Err(ValidatorSetReadError::Evm(local_fault())),
+                    HEADER_HASH
+                ),
+                BlockExecutionError::Internal(_)
+            );
+        }
 
-        let mut db = InMemoryDB::default();
-        insert_alloc_into_db(&mut db, chain_spec.genesis());
+        #[test]
+        fn reverting_registry_is_invalid() {
+            assert_err_matches!(
+                check_validator_set_hash(
+                    Err(ValidatorSetReadError::Reverted(Bytes::new())),
+                    HEADER_HASH
+                ),
+                BlockExecutionError::Validation(_)
+            );
+        }
 
-        let cfg_env = CfgEnv::new()
-            .with_chain_id(chain_spec.chain_id())
-            .with_spec_and_mainnet_gas_params(SpecId::PRAGUE);
-        let evm_env = EvmEnv {
-            cfg_env,
-            block_env: block_env.clone(),
-        };
+        #[test]
+        fn halting_registry_is_invalid() {
+            assert_err_matches!(
+                check_validator_set_hash(
+                    Err(ValidatorSetReadError::Halted("OutOfGas".to_string())),
+                    HEADER_HASH
+                ),
+                BlockExecutionError::Validation(_)
+            );
+        }
 
-        let evm_config = create_evm_config(chain_spec.clone());
+        #[test]
+        fn undecodable_set_is_invalid() {
+            let empty = ValidatorSetDecodeError::Empty { skipped: vec![] };
 
-        let mut state = State::builder().with_database(&mut db).build();
-        let evm = evm_config.evm_with_env(&mut state, evm_env);
-
-        let mut executor = ArcBlockExecutor::new(
-            evm,
-            get_mock_execution_ctx(),
-            chain_spec.clone(),
-            evm_config.inner.executor_factory.receipt_builder(),
-        );
-        executor.gas_used = GAS_USED;
-
-        // Counts only post-block writes, mirroring what the sparse-trie hook
-        // would see (other hook variants — pre-block, per-tx — are not part of
-        // this regression).
-        let post_block_hits = Arc::new(AtomicUsize::new(0));
-        let hook_counter = post_block_hits.clone();
-        let hook = move |source: StateChangeSource, _state: &EvmState| {
-            if matches!(
-                source,
-                StateChangeSource::PostBlock(StateChangePostBlockSource::BalanceIncrements)
-            ) {
-                hook_counter.fetch_add(1, Ordering::SeqCst);
-            }
-        };
-
-        executor.set_state_hook(Some(Box::new(hook)));
-
-        // Property 1: clearing the hook flushes the post-block write through
-        // the hook that's about to be detached.
-        executor.set_state_hook(None);
-        assert_eq!(
-            post_block_hits.load(Ordering::SeqCst),
-            1,
-            "set_state_hook(None) must fire the post-block write through the still-active hook"
-        );
-
-        // Property 2: finish() is idempotent — no double-write, no double-fire.
-        let _ = executor.finish().expect("finish");
-        assert_eq!(
-            post_block_hits.load(Ordering::SeqCst),
-            1,
-            "finish() must not re-fire post-block writes after set_state_hook(None) already did"
-        );
+            assert_err_matches!(
+                check_validator_set_hash(Err(ValidatorSetReadError::Decode(empty)), HEADER_HASH),
+                BlockExecutionError::Validation(_)
+            );
+        }
     }
 }

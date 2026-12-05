@@ -22,7 +22,9 @@ use alloy_rpc_types_eth::BlockNumberOrTag;
 use arc_execution_e2e::{chainspec::localdev_with_storage_override, ArcSetup, ArcTestNode};
 use eyre::Result;
 
-use super::helpers::payload::{forkchoice_state, mutate_payload, next_payload_attributes};
+use super::helpers::payload::{
+    build_attributes, forkchoice_state, mutate_payload, next_payload_attributes,
+};
 
 /// Ensure proposer-selected beneficiaries are rejected when blocklisted.
 ///
@@ -39,9 +41,9 @@ async fn test_proposer_selected_blocklisted_beneficiary_is_invalid() -> Result<(
 
     let parent = node.get_block(BlockNumberOrTag::Latest).await?;
     let fork_choice_state = forkchoice_state(parent.header.hash);
-    let payload_attributes = next_payload_attributes(parent.header.timestamp);
+    let payload_attributes = next_payload_attributes(&parent.header);
     let fcu_result = node
-        .fork_choice_updated(fork_choice_state, Some(payload_attributes))
+        .fork_choice_updated(fork_choice_state, build_attributes(payload_attributes))
         .await?;
     let payload_id = fcu_result
         .payload_id

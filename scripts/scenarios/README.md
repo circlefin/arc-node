@@ -9,6 +9,9 @@ Each scenario consists of three components:
 
 Scripts should automatically build, test, collect results to `target/test-results/`, and clean up.
 
+Shared helpers live in `scripts/scenarios/lib/` (e.g. `post_perturbation_gates.sh` for the hard-fail
+`health:stability` + `validation:basic` gate used by chaos and upgrade nightlies).
+
 GitHub Actions workflows run on schedule or can be manually triggered with configurable parameters.
 
 ## Available Scenarios
@@ -18,15 +21,18 @@ GitHub Actions workflows run on schedule or can be manually triggered with confi
 Tests rolling upgrades under transaction load. Validates that nodes can be upgraded one-by-one without disrupting consensus or transaction processing.
 
 ```bash
-./scripts/scenarios/nightly-upgrade.sh [scenario] [load_duration] [load_rate]
+./scripts/scenarios/nightly-upgrade.sh [scenario] [load_duration] [load_rate] [next_hardfork]
 ```
 
 - Tests parallel load and rolling upgrades
 - Maintains consensus with 4/5 validators during upgrades
+- Holds the network with 2 of 5 validators upgraded for `SPLIT_SOAK_SECONDS` (default 300) and fails if any CL persistent peer link drops or any node rejects a validator proof (`quake test net:cl_peer_stability`)
 - Verifies nodes sync after upgrade
 - Measures transaction throughput during disruption
+- Schedules `next_hardfork` (default `zero9`) after the upgrade; `none` skips it
+- After upgrades/restarts, hard-fails unless `quake test health:stability` and `quake test validation:basic` pass (rounds at 0, no height restarts, sync recovered, block-time bounds)
 
-Results saved to `target/test-results/`: `load_results.txt`, `upgrade_results.txt`, `final_heights.txt`
+Results saved to `target/test-results/`: `load_results.txt`, `upgrade_results.txt`, `final_heights.txt`, `invalid_payloads.txt`, `peer_stability.txt`, `health_stability.log`, `validation_basic.log`
 
 ### nightly-chaos-testing
 
@@ -38,6 +44,7 @@ Tests network resilience under chaos (random kill/pause/restart and valset chang
 
 - Default scenario: `crates/quake/scenarios/nightly-chaos-testing.toml`
 - Runs spammer and chaos loop in parallel; results in `target/nightly-chaos-testing-results/`
+- After chaos, hard-fails unless `quake test health:stability` and `quake test validation:basic` pass (rounds at 0, no height restarts, sync recovered, block-time bounds)
 
 ### nightly-tx-propagation
 

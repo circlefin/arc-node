@@ -121,7 +121,9 @@ terraform.tfvars*
 .claude/memory/
 .claude/worktrees/
 .claude/todo.md
+.claude/chord.json
 .planning
+.claude/chord.json
 
 deployments/certs/*
 !deployments/certs/.gitkeep

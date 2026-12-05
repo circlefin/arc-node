@@ -18,6 +18,28 @@ use proc_macro::TokenStream;
 use quote::quote;
 use syn::{parse_macro_input, ItemFn, Meta, MetaNameValue};
 
+/// Returns the value of a `key = "..."` argument, or `None` if it is not a string literal.
+fn str_value(value: &syn::Expr) -> Option<String> {
+    match value {
+        syn::Expr::Lit(syn::ExprLit {
+            lit: syn::Lit::Str(lit_str),
+            ..
+        }) => Some(lit_str.value()),
+        _ => None,
+    }
+}
+
+/// Returns the value of a `key = true|false` argument, or `false` if it is not a bool literal.
+fn bool_value(value: &syn::Expr) -> bool {
+    matches!(
+        value,
+        syn::Expr::Lit(syn::ExprLit {
+            lit: syn::Lit::Bool(syn::LitBool { value: true, .. }),
+            ..
+        })
+    )
+}
+
 /// Attribute macro for registering test functions.
 ///
 /// # Example
@@ -45,14 +67,22 @@ use syn::{parse_macro_input, ItemFn, Meta, MetaNameValue};
 ///     })
 /// }
 /// ```
+///
+/// # Attributes
+///
+/// - `group` (required) — group name.
+/// - `name` (required) — test name, unique within the group.
+/// - `disabled` — drop from the registry entirely; unreachable by any spec.
+/// - `default_exclude` — skip on a bare `quake test`; still runs when
+///   named explicitly or matched by a group/glob pattern.
 #[proc_macro_attribute]
 pub fn quake_test(attr: TokenStream, item: TokenStream) -> TokenStream {
     let input_fn = parse_macro_input!(item as ItemFn);
 
-    // Parse attribute tokens to extract group, name, and disabled
     let mut group = None;
     let mut name = None;
     let mut disabled = false;
+    let mut default_exclude = false;
 
     let attr_parser = syn::parse::Parser::parse2(
         |input: syn::parse::ParseStream| {
@@ -60,29 +90,13 @@ pub fn quake_test(attr: TokenStream, item: TokenStream) -> TokenStream {
                 let meta = input.parse::<Meta>()?;
                 if let Meta::NameValue(MetaNameValue { path, value, .. }) = meta {
                     if path.is_ident("group") {
-                        if let syn::Expr::Lit(syn::ExprLit {
-                            lit: syn::Lit::Str(lit_str),
-                            ..
-                        }) = value
-                        {
-                            group = Some(lit_str.value());
-                        }
+                        group = str_value(&value);
                     } else if path.is_ident("name") {
-                        if let syn::Expr::Lit(syn::ExprLit {
-                            lit: syn::Lit::Str(lit_str),
-                            ..
-                        }) = value
-                        {
-                            name = Some(lit_str.value());
-                        }
+                        name = str_value(&value);
                     } else if path.is_ident("disabled") {
-                        if let syn::Expr::Lit(syn::ExprLit {
-                            lit: syn::Lit::Bool(lit_bool),
-                            ..
-                        }) = value
-                        {
-                            disabled = lit_bool.value;
-                        }
+                        disabled = bool_value(&value);
+                    } else if path.is_ident("default_exclude") {
+                        default_exclude = bool_value(&value);
                     }
                 }
 
@@ -128,6 +142,7 @@ pub fn quake_test(attr: TokenStream, item: TokenStream) -> TokenStream {
                 name: #name,
                 test_fn: #fn_name,
                 disabled: #disabled,
+                default_exclude: #default_exclude,
             }
         }
     };

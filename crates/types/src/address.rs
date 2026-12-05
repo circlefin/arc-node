@@ -44,10 +44,16 @@ pub struct Address(AlloyAddress);
 impl Address {
     const LENGTH: usize = 20;
 
+    /// The all-zero address.
+    pub const ZERO: Self = Self(AlloyAddress::ZERO);
+
     pub const fn new(value: [u8; Self::LENGTH]) -> Self {
         Self(AlloyAddress::new(value))
     }
 
+    /// Derives a consensus validator address: the leading 20 bytes of
+    /// `Keccak256(ed25519_public_key)`. Distinct from EVM account addresses,
+    /// which hash a secp256k1 key and take the trailing 20 bytes.
     pub fn from_public_key(public_key: &PublicKey) -> Self {
         let hash = hash_public_key(public_key);
         let mut address = [0; Self::LENGTH];
@@ -59,7 +65,7 @@ impl Address {
         self.0.into()
     }
 
-    /// Creates a new [`FixedBytes`] where all bytes are set to `byte`.
+    /// Creates an address with every byte set to `byte`.
     #[inline]
     pub const fn repeat_byte(byte: u8) -> Self {
         Self(AlloyAddress::repeat_byte(byte))
@@ -79,7 +85,7 @@ fn hash_public_key(key: &PublicKey) -> [u8; 32] {
 
 impl Default for Address {
     fn default() -> Self {
-        Address(AlloyAddress::ZERO)
+        Self::ZERO
     }
 }
 
@@ -139,6 +145,25 @@ impl From<AlloyAddress> for Address {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_address_from_public_key_takes_leading_20_bytes() {
+        let public_key = PublicKey::from_bytes([
+            0xc9, 0x92, 0xc8, 0x69, 0x68, 0x18, 0xbd, 0xa1, 0x1d, 0x62, 0x8f, 0x38, 0x58, 0x40,
+            0x22, 0xa6, 0x33, 0x2c, 0x14, 0x4b, 0x7f, 0x92, 0x9b, 0x4d, 0x97, 0x2b, 0xd3, 0x9a,
+            0x23, 0x24, 0x4a, 0xec,
+        ])
+        .unwrap();
+
+        // Keccak256 of the key above is
+        // 0x66d496cb473e2552c09a7361b26e956b4c119fb02f190cf42ba3ccc82644f5ba,
+        // so the trailing-20-byte (EVM) reading would instead yield
+        // 0xb26e956b4c119fb02f190cf42ba3ccc82644f5ba.
+        assert_eq!(
+            Address::from_public_key(&public_key).to_string(),
+            "0x66d496cb473e2552c09a7361b26e956b4c119fb0"
+        );
+    }
 
     #[test]
     fn test_address_into_inner() {

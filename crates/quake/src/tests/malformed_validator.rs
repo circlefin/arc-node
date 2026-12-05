@@ -29,9 +29,6 @@
 //! quake test validator_set:malformed_key_skipped
 //! ```
 //!
-//! Lives in the `validator_set` group, which is excluded from the default `quake test`
-//! run (alongside `validation` and `health`) because it mutates persistent on-chain state.
-//!
 //! Local-only: requires `forge` on `PATH` and the Foundry default test mnemonic that
 //! localdev's anvil seeds. Cleanup zeroes the malformed validator's voting power so the
 //! testnet stays usable for subsequent runs.
@@ -47,7 +44,7 @@ use super::{quake_test, RpcClientFactory, TestParams, TestResult};
 use crate::testnet::Testnet;
 
 /// 32-byte non-zero blob that fails ed25519 curve decoding. Derived from `VALID_PK_A` in
-/// `crates/eth-engine/src/abi_utils.rs` by flipping bit 3 of byte 13 (`0x40` → `0x48`).
+/// `crates/types/src/validator_registry.rs` by flipping bit 3 of byte 13 (`0x40` → `0x48`).
 /// Passes the contract's `requirePublicKeyBasicSanity` check (length=32, not all-zero) so
 /// the registration broadcasts; the Rust decoder then rejects it as a malformed key,
 /// triggering the `record_skipped_validator` callback that backs the counter.
@@ -72,7 +69,12 @@ const MALFORMED_VOTING_POWER: &str = "20";
 /// 5s comfortably covers >1 block period at the localdev block time (~500ms).
 const DECODE_REFRESH_WAIT: Duration = Duration::from_secs(5);
 
-#[quake_test(group = "validator_set", name = "malformed_key_skipped")]
+/// Default-excluded: mutates persistent on-chain state (registers extra validators).
+#[quake_test(
+    group = "validator_set",
+    name = "malformed_key_skipped",
+    default_exclude = true
+)]
 fn malformed_key_skipped<'a>(
     testnet: &'a Testnet,
     _factory: &'a RpcClientFactory,
@@ -91,7 +93,7 @@ fn malformed_key_skipped<'a>(
         let metrics_urls = testnet.nodes_metadata.all_consensus_metrics_urls();
         let repo_root = testnet.repo_root_dir.clone();
 
-        let baseline = total_skipped(&arc_checks::fetch_all_metrics(&metrics_urls).await);
+        let baseline = total_skipped(&arc_checks::fetch_all_text(&metrics_urls).await);
         info!(baseline, "Baseline {METRIC} (sum across nodes)");
 
         // 1. registerValidator → capture registrationId from forge stdout.
@@ -149,7 +151,7 @@ fn malformed_key_skipped<'a>(
         );
         tokio::time::sleep(DECODE_REFRESH_WAIT).await;
 
-        let after = total_skipped(&arc_checks::fetch_all_metrics(&metrics_urls).await);
+        let after = total_skipped(&arc_checks::fetch_all_text(&metrics_urls).await);
         info!(
             after,
             baseline, "Post-registration {METRIC} (sum across nodes)"

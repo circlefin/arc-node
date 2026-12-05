@@ -364,7 +364,9 @@ describe('ProtocolConfig Smoke Tests', function () {
     this.afterEach(async function () {
       // Clean up
       await updateBlockGasLimit(originalBlockGasLimit)
-      await ProtocolConfig.attach(controller).write.updateTimeoutProposeMs([originalTimeoutProposeMs])
+      await ProtocolConfig.attach(controller)
+        .write.updateTimeoutProposeMs([originalTimeoutProposeMs])
+        .then(ReceiptVerifier.waitSuccess)
     })
 
     it('should update timeoutProposeMs via dedicated setter and still mine blocks', async function () {
@@ -431,19 +433,15 @@ describe('ProtocolConfig Smoke Tests', function () {
 
       // Try to submit a transaction that exceeds the block gas limit
       const tooHighGas = lowLimit + 100_000n
-      let rejected = false
-      try {
-        await sender.sendTransaction({
+      await expect(
+        sender.sendTransaction({
           to: receiver.account.address,
           value: 1n,
           gas: tooHighGas,
           gasPrice: await publicClient.getGasPrice(),
-        })
-        // If it returned a hash, wait briefly to see if the node rejected
-      } catch {
-        rejected = true
-      }
-      expect(rejected, 'tx exceeding block gas limit should be rejected').to.be.true
+        }),
+        'tx exceeding block gas limit should be rejected',
+      ).to.be.rejected
 
       // Raise the block gas limit to accept the same tx
       expect(tooHighGas).to.be.lessThanOrEqual(MAX_BLOCK_GAS_LIMIT)

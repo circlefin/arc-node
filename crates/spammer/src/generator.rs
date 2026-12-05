@@ -58,6 +58,7 @@ use crate::config::{
 use crate::ws::{WsClient, WsClientBuilder};
 
 use crate::erc20::TEST_TOKEN_ADDRESS;
+use crate::transaction::Eip1559Transfer;
 
 pub(crate) const TESTNET_CHAIN_ID: u64 = 1337;
 
@@ -65,10 +66,17 @@ pub(crate) const TESTNET_CHAIN_ID: u64 = 1337;
 ///
 /// Sized for 2x headroom over the testnet `maxBaseFee` ceiling (20,000 gwei) so
 /// the spammer keeps submitting when the base fee pegs at the ceiling.
-pub(crate) const MAX_FEE_PER_GAS: u128 = 40_000 * 1_000_000_000;
+pub const MAX_FEE_PER_GAS: u128 = 40_000 * 1_000_000_000;
 
 /// Max priority fee per gas (tip) in wei.
-pub(crate) const MAX_PRIORITY_FEE_PER_GAS: u128 = 1_000_000_000;
+pub const MAX_PRIORITY_FEE_PER_GAS: u128 = 1_000_000_000;
+
+/// Fee caps stamped on a built transaction.
+#[derive(Clone, Copy)]
+pub(crate) struct TxPricing {
+    pub max_fee_per_gas: u128,
+    pub max_priority_fee_per_gas: u128,
+}
 
 const GUZZLER_ADDRESS: Address = address!("45a834A6bB86F516D4157a8cBcc60f2F35F8398C");
 
@@ -162,23 +170,30 @@ pub(crate) struct TxGenerator {
     erc20_gas_cache: HashMap<Erc20Function, u64>,
     /// Cached gas limit per Guzzler function, estimated once in init() with 2× buffer.
     guzzler_gas_cache: HashMap<GuzzlerFunction, u64>,
+    /// Chain id stamped on every transaction. Older state files omit it and
+    /// keep the localdev id.
+    #[serde(default = "default_chain_id")]
+    chain_id: u64,
+    #[serde(default = "default_max_fee_per_gas")]
+    max_fee_per_gas: u128,
+    #[serde(default = "default_max_priority_fee_per_gas")]
+    max_priority_fee_per_gas: u128,
+}
+
+fn default_chain_id() -> u64 {
+    TESTNET_CHAIN_ID
+}
+
+fn default_max_fee_per_gas() -> u128 {
+    MAX_FEE_PER_GAS
+}
+
+fn default_max_priority_fee_per_gas() -> u128 {
+    MAX_PRIORITY_FEE_PER_GAS
 }
 
 impl TxGenerator {
-    #[allow(clippy::too_many_arguments)]
-    pub fn new(
-        id: usize,
-        signers_range: Range<usize>,
-        account_builder: AccountBuilder,
-        ws_client_builders: Vec<WsClientBuilder>,
-        tx_sender: Option<Sender<(TxEnvelope, usize)>>,
-        max_txs_per_account: u64,
-        query_latest_nonce: bool,
-        tx_input_size: usize,
-        guzzler_fn_weights: GuzzlerFnWeights,
-        erc20_fn_weights: Erc20FnWeights,
-        tx_type_mix: TxTypeMix,
-    ) -> Self {
+    pub fn new(id: usize, signers_range: Range<usize>, account_builder: AccountBuilder) -> Self {
         let size = signers_range.len();
         Self {
             id,
@@ -186,14 +201,14 @@ impl TxGenerator {
             signers_range,
             next_nonces: vec![None; size],
             account_builder,
-            ws_client_builders,
-            tx_sender,
-            max_txs_per_account,
-            query_latest_nonce,
-            tx_input_size,
-            guzzler_fn_weights,
-            erc20_fn_weights,
-            tx_type_mix,
+            ws_client_builders: Vec::new(),
+            tx_sender: None,
+            max_txs_per_account: 0,
+            query_latest_nonce: false,
+            tx_input_size: 0,
+            guzzler_fn_weights: GuzzlerFnWeights::default(),
+            erc20_fn_weights: Erc20FnWeights::default(),
+            tx_type_mix: TxTypeMix::default(),
             ws_clients: None,
             guzzler_verified: false,
             test_token_verified: false,
@@ -203,7 +218,70 @@ impl TxGenerator {
             skipped_accounts: HashSet::new(),
             erc20_gas_cache: HashMap::new(),
             guzzler_gas_cache: HashMap::new(),
+            chain_id: TESTNET_CHAIN_ID,
+            max_fee_per_gas: MAX_FEE_PER_GAS,
+            max_priority_fee_per_gas: MAX_PRIORITY_FEE_PER_GAS,
         }
+    }
+
+    pub fn with_ws_client_builders(mut self, ws_client_builders: Vec<WsClientBuilder>) -> Self {
+        self.ws_client_builders = ws_client_builders;
+        self
+    }
+
+    pub fn with_tx_sender(mut self, tx_sender: Sender<(TxEnvelope, usize)>) -> Self {
+        self.tx_sender = Some(tx_sender);
+        self
+    }
+
+    pub fn with_max_txs_per_account(mut self, max_txs_per_account: u64) -> Self {
+        self.max_txs_per_account = max_txs_per_account;
+        self
+    }
+
+    pub fn with_query_latest_nonce(mut self, query_latest_nonce: bool) -> Self {
+        self.query_latest_nonce = query_latest_nonce;
+        self
+    }
+
+    pub fn with_tx_input_size(mut self, tx_input_size: usize) -> Self {
+        self.tx_input_size = tx_input_size;
+        self
+    }
+
+    pub fn with_guzzler_fn_weights(mut self, guzzler_fn_weights: GuzzlerFnWeights) -> Self {
+        self.guzzler_fn_weights = guzzler_fn_weights;
+        self
+    }
+
+    pub fn with_erc20_fn_weights(mut self, erc20_fn_weights: Erc20FnWeights) -> Self {
+        self.erc20_fn_weights = erc20_fn_weights;
+        self
+    }
+
+    pub fn with_tx_type_mix(mut self, tx_type_mix: TxTypeMix) -> Self {
+        self.tx_type_mix = tx_type_mix;
+        self
+    }
+
+    fn tx_pricing(&self) -> TxPricing {
+        TxPricing {
+            max_fee_per_gas: self.max_fee_per_gas,
+            max_priority_fee_per_gas: self.max_priority_fee_per_gas,
+        }
+    }
+
+    /// Chain id stamped on generated transactions.
+    pub fn with_chain_id(mut self, chain_id: u64) -> Self {
+        self.chain_id = chain_id;
+        self
+    }
+
+    /// Fee caps stamped on generated transactions.
+    pub fn with_max_fees(mut self, max_fee_per_gas: u128, max_priority_fee_per_gas: u128) -> Self {
+        self.max_fee_per_gas = max_fee_per_gas;
+        self.max_priority_fee_per_gas = max_priority_fee_per_gas;
+        self
     }
 
     fn select_guzzler_function(&self) -> Result<GuzzlerFunction> {
@@ -572,6 +650,7 @@ impl TxGenerator {
             // Ensure the current signer is initialized.
             let signer_addr = self.ensure_signer(i)?.address();
 
+            let pricing = self.tx_pricing();
             let ws_clients = self
                 .ws_clients
                 .as_mut()
@@ -618,6 +697,8 @@ impl TxGenerator {
                         next_nonce,
                         function,
                         self.erc20_gas_cache.get(&function).copied(),
+                        self.chain_id,
+                        pricing,
                     )
                     .await?;
                     let sig = signer.sign_hash(&tx.signature_hash()).await?;
@@ -634,6 +715,8 @@ impl TxGenerator {
                         base_arg,
                         guzzler_function,
                         self.guzzler_gas_cache.get(&guzzler_function).copied(),
+                        self.chain_id,
+                        pricing,
                     )
                     .await?;
                     let sig = signer.sign_hash(&tx.signature_hash()).await?;
@@ -853,6 +936,7 @@ impl TxGenerator {
     }
 
     /// Prepare a GasGuzzler call tx: adjust argument, estimate gas, and build the tx
+    #[allow(clippy::too_many_arguments)]
     async fn prepare_guzzler_call_tx(
         ws_clients: &mut [WsClient],
         signer_addr: Address,
@@ -861,6 +945,8 @@ impl TxGenerator {
         base_arg: u64,
         guzzler_function: GuzzlerFunction,
         cached_gas: Option<u64>,
+        chain_id: u64,
+        pricing: TxPricing,
     ) -> Result<TxEip1559> {
         let factor: u64 = rand::thread_rng().gen_range(80u64..=120u64); // -/+ 20% random adjustment
         let adjusted_arg = core::cmp::max(1, base_arg.saturating_mul(factor) / 100);
@@ -881,6 +967,8 @@ impl TxGenerator {
             adjusted_arg,
             guzzler_function,
             gas_limit,
+            chain_id,
+            pricing,
         ))
     }
 
@@ -1017,17 +1105,17 @@ impl TxGenerator {
         let input = Bytes::from(vec![0u8; self.tx_input_size]);
         let input_gas = input.len() as u64 * 16;
 
-        TxEip1559 {
-            chain_id: TESTNET_CHAIN_ID,
+        Eip1559Transfer {
+            chain_id: self.chain_id,
             nonce,
-            max_priority_fee_per_gas: MAX_PRIORITY_FEE_PER_GAS,
-            max_fee_per_gas: MAX_FEE_PER_GAS,
+            max_priority_fee_per_gas: self.max_priority_fee_per_gas,
+            max_fee_per_gas: self.max_fee_per_gas,
             gas_limit: 30_000 + input_gas, // base tx + input gas, Arc requires ~26k for transfers (blocklist check)
-            to: Address::left_padding_from(&(nonce.wrapping_add(0x1000)).to_be_bytes()).into(), // avoid zero address and Ethereum precompile addresses
-            value: U256::from(1e16), // 0.01 ETH
+            to: Address::left_padding_from(&(nonce.wrapping_add(0x1000)).to_be_bytes()), // avoid zero address and Ethereum precompile addresses
+            value: U256::from(1e16),                                                     // 0.01 ETH
             input,
-            access_list: Default::default(),
         }
+        .into_transaction()
     }
 
     /// Create a legacy (Type 0) value transfer.
@@ -1036,9 +1124,9 @@ impl TxGenerator {
         let input_gas = input.len() as u64 * 16;
 
         TxLegacy {
-            chain_id: Some(TESTNET_CHAIN_ID),
+            chain_id: Some(self.chain_id),
             nonce,
-            gas_price: MAX_FEE_PER_GAS,
+            gas_price: self.max_fee_per_gas,
             gas_limit: 30_000 + input_gas,
             to: Address::left_padding_from(&(nonce.wrapping_add(0x1000)).to_be_bytes()).into(),
             value: U256::from(1e16), // 0.01 ETH
@@ -1053,13 +1141,15 @@ impl TxGenerator {
         arg: u64,
         guzzler_function: GuzzlerFunction,
         gas_limit: u64,
+        chain_id: u64,
+        pricing: TxPricing,
     ) -> TxEip1559 {
         let input = Self::encode_guzzler_calldata(guzzler_function, arg);
         TxEip1559 {
-            chain_id: TESTNET_CHAIN_ID,
+            chain_id,
             nonce,
-            max_priority_fee_per_gas: MAX_PRIORITY_FEE_PER_GAS,
-            max_fee_per_gas: MAX_FEE_PER_GAS,
+            max_priority_fee_per_gas: pricing.max_priority_fee_per_gas,
+            max_fee_per_gas: pricing.max_fee_per_gas,
             gas_limit,
             to: Some(addr).into(),
             value: U256::ZERO,
@@ -1125,25 +1215,20 @@ mod tests {
         max_txs_per_account: u64,
     ) -> TxGenerator {
         let account_builder = AccountBuilder::new(TEST_MNEMONIC.to_string());
-        TxGenerator::new(
-            0,
-            start..end,
-            account_builder,
-            vec![],
-            tx_sender,
-            max_txs_per_account,
-            false,
-            0,
-            GuzzlerFnWeights::default(),
-            Erc20FnWeights {
+        let generator = TxGenerator::new(0, start..end, account_builder)
+            .with_max_txs_per_account(max_txs_per_account)
+            .with_erc20_fn_weights(Erc20FnWeights {
                 transfer: 100,
                 ..Default::default()
-            },
-            TxTypeMix {
+            })
+            .with_tx_type_mix(TxTypeMix {
                 transfer: 100,
                 ..Default::default()
-            },
-        )
+            });
+        match tx_sender {
+            Some(tx_sender) => generator.with_tx_sender(tx_sender),
+            None => generator,
+        }
     }
 
     #[test]
@@ -1152,7 +1237,9 @@ mod tests {
         // deserialise, and verify it round-trips. `signers` is `#[serde(skip)]`
         // — keys are re-derived lazily via `next_tx`, with capacity restored
         // by `ensure_signers_capacity` (exercised below).
-        let mut tg = make_generator(5, 10, None, 0);
+        let mut tg = make_generator(5, 10, None, 0)
+            .with_chain_id(5_042_001)
+            .with_max_fees(2, 1);
         for i in 0..5 {
             tg.next_nonces[i] = Some(i as u64 + 42);
             tg.tx_counts[i] = (i as u64 + 1) * 7;
@@ -1178,6 +1265,9 @@ mod tests {
         assert_eq!(restored.test_token_verified, tg.test_token_verified);
         assert_eq!(restored.erc20_gas_cache, tg.erc20_gas_cache);
         assert_eq!(restored.guzzler_gas_cache, tg.guzzler_gas_cache);
+        assert_eq!(restored.chain_id, 5_042_001);
+        assert_eq!(restored.max_fee_per_gas, 2);
+        assert_eq!(restored.max_priority_fee_per_gas, 1);
         // Skipped fields default on deserialise — signers, channels, WS clients.
         assert!(restored.signers.is_empty());
         assert!(restored.tx_sender.is_none());
@@ -1189,6 +1279,28 @@ mod tests {
         restored.ensure_signers_capacity();
         assert_eq!(restored.signers.len(), restored.signers_range.len());
         assert!(restored.signers.iter().all(Option::is_none));
+    }
+
+    #[test]
+    fn omitted_tx_params_keep_localdev_defaults() {
+        let tg = make_generator(0, 1, None, 0);
+        let mut value = serde_json::to_value(&tg).expect("serialise");
+        let obj = value.as_object_mut().expect("object");
+        obj.remove("chain_id");
+        obj.remove("max_fee_per_gas");
+        obj.remove("max_priority_fee_per_gas");
+        obj.get_mut("account_builder")
+            .and_then(|builder| builder.as_object_mut())
+            .expect("account builder")
+            .remove("derivation_path");
+        let restored: TxGenerator = serde_json::from_value(value).expect("deserialise");
+        assert_eq!(restored.chain_id, TESTNET_CHAIN_ID);
+        assert_eq!(restored.max_fee_per_gas, MAX_FEE_PER_GAS);
+        assert_eq!(restored.max_priority_fee_per_gas, MAX_PRIORITY_FEE_PER_GAS);
+        let tx = restored.make_eip1559_tx(0);
+        assert_eq!(tx.chain_id, TESTNET_CHAIN_ID);
+        assert_eq!(tx.max_fee_per_gas, MAX_FEE_PER_GAS);
+        assert_eq!(tx.max_priority_fee_per_gas, MAX_PRIORITY_FEE_PER_GAS);
     }
 
     #[tokio::test]
@@ -1291,22 +1403,11 @@ mod tests {
     #[tokio::test]
     async fn next_tx_legacy_produces_legacy_envelope() -> Result<()> {
         let account_builder = AccountBuilder::new(TEST_MNEMONIC.to_string());
-        let mut generator = TxGenerator::new(
-            0,
-            0..1,
-            account_builder,
-            vec![],
-            None,
-            0,
-            false,
-            0,
-            GuzzlerFnWeights::default(),
-            Erc20FnWeights::default(),
-            TxTypeMix {
+        let mut generator =
+            TxGenerator::new(0, 0..1, account_builder).with_tx_type_mix(TxTypeMix {
                 legacy: 100,
                 ..Default::default()
-            },
-        );
+            });
 
         let (envelope, _) = generator.next_tx().await?.expect("legacy tx");
         assert!(

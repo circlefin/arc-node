@@ -7,12 +7,22 @@ on:
         description: 'Tag to build and release (e.g. v0.6.0)'
         required: true
         type: string
+      previous_tag:
+        description: 'Earlier final tag (vX.Y.Z) to diff against. Empty, or a value that is not a strictly earlier final tag, discovers the previous final tag.'
+        required: false
+        type: string
+        default: ''
   workflow_dispatch:
     inputs:
       tag:
         description: 'Tag to build and release (e.g. v0.6.0)'
         required: true
         type: string
+      previous_tag:
+        description: 'Earlier final tag (vX.Y.Z) to diff against. Empty, or a value that is not a strictly earlier final tag, discovers the previous final tag.'
+        required: false
+        type: string
+        default: ''
 
 concurrency:
   group: release-binaries-${{ inputs.tag }}
@@ -182,6 +192,20 @@ jobs:
             echo "is_prerelease=false" >> "$GITHUB_OUTPUT"
           fi
 
+      - name: Checkout release tag
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          ref: ${{ format('refs/tags/{0}', inputs.tag) }}
+          path: tagged
+
+      - name: Checkout hardfork notes script
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          ref: ${{ github.sha }}
+          sparse-checkout: scripts/release-hardfork-notes.sh
+          sparse-checkout-cone-mode: false
+          path: note-tool
+
       - name: Download build artifacts
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
@@ -194,11 +218,12 @@ jobs:
           GH_REPO: ${{ github.repository }}
           TAG: ${{ steps.tag.outputs.tag }}
           IS_PRERELEASE: ${{ steps.tag.outputs.is_prerelease }}
+          PREVIOUS_TAG: ${{ inputs.previous_tag }}
         run: |
-          create_args=(--draft --generate-notes)
+          set -euo pipefail
+
           edit_args=(--draft=false)
           if [[ "$IS_PRERELEASE" == "true" ]]; then
-            create_args+=(--prerelease)
             edit_args+=(--prerelease=true)
           fi
 
@@ -212,6 +237,106 @@ jobs:
             gh release upload "${TAG}" release-assets/* --clobber
             gh release edit "${TAG}" "${edit_args[@]}"
             exit 0
+          fi
+
+          # The changelog update is not on the tag. Diff docs/hardforks.md on
+          # this tag against the previous final tag. An empty diff still
+          # publishes the no-activation sentence. A missing schedule file is a
+          # tag cut before that page existed: warn and publish generated notes.
+          # Anything else that prevents reading the schedule fails the publish,
+          # so a broken read is never published as "no activation".
+          hardfork_section=""
+          fork_line=""
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.+-]+)?$ ]]; then
+            echo "::notice::Tag ${TAG} is not a public version tag; publishing generated notes only"
+          elif [[ ! -f tagged/docs/hardforks.md ]]; then
+            echo "::warning::Tagged tree has no docs/hardforks.md; publishing generated notes only"
+          else
+            if ! grep -q '^| Hardfork |' tagged/docs/hardforks.md; then
+              echo "::error::tagged/docs/hardforks.md has no hardfork table"
+              exit 1
+            fi
+            PREV="${PREVIOUS_TAG:-}"
+            if [[ -n "$PREV" ]]; then
+              earliest=$(printf '%s\n%s\n' "$PREV" "$TAG" | sort -V)
+              earliest=${earliest%%$'\n'*}
+              if [[ ! "$PREV" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] \
+                || [[ "$PREV" == "$TAG" ]] \
+                || [[ "$earliest" != "$PREV" ]]; then
+                echo "::notice::previous_tag ${PREV} is not an earlier final version than ${TAG}; rediscovering"
+                PREV=""
+              fi
+            fi
+            if [[ -z "$PREV" ]]; then
+              if ! listed=$(gh api --paginate "repos/${GH_REPO}/git/matching-refs/tags/v" --jq '.[].ref'); then
+                echo "::error::Could not list the repository tags to find the previous final tag"
+                exit 1
+              fi
+              # A patch tag stays on its own minor line: v0.8.5 still diffs
+              # against v0.8.4 when a later minor tag exists.
+              PREV=$({
+                printf '%s\n' "$listed" | sed 's#^refs/tags/##' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' || true
+                printf '%s\n' "$TAG"
+              } | sort -V | awk -v want="$TAG" '$0 == want { print prev; exit } { prev = $0 }')
+            fi
+            prev_file=""
+            if [[ -n "$PREV" ]]; then
+              prev_fetch_err=$(mktemp)
+              if gh api "repos/${GH_REPO}/contents/docs/hardforks.md?ref=${PREV}" \
+                -H "Accept: application/vnd.github.raw" > prev-schedule.md 2>"${prev_fetch_err}"; then
+                if grep -q '^| Hardfork |' prev-schedule.md; then
+                  prev_file="prev-schedule.md"
+                else
+                  echo "::error::${PREV} docs/hardforks.md has no hardfork table"
+                  exit 1
+                fi
+              elif grep -q '404' "${prev_fetch_err}"; then
+                echo "::notice::${PREV} has no docs/hardforks.md; announcing only future timestamps"
+              else
+                echo "::error::Could not read ${PREV} docs/hardforks.md: $(cat "${prev_fetch_err}")"
+                exit 1
+              fi
+              rm -f "${prev_fetch_err}"
+            else
+              echo "::warning::No previous final tag; announcing only future timestamps"
+            fi
+            NOW=$(date +%s)
+            if ! hardfork_section=$(bash note-tool/scripts/release-hardfork-notes.sh \
+              tagged/docs/hardforks.md "${prev_file}" "${NOW}"); then
+              echo "::error::Could not build the hardfork activation section"
+              exit 1
+            fi
+            if ! fork_line=$(bash note-tool/scripts/release-hardfork-notes.sh --names \
+              tagged/docs/hardforks.md "${prev_file}" "${NOW}"); then
+              echo "::error::Could not derive the hardfork names for the release title"
+              exit 1
+            fi
+            if grep -q '^No longer scheduled:' <<< "$hardfork_section"; then
+              echo "::warning::A public hardfork left the schedule"
+            elif grep -qx 'No hardfork activates on mainnet or testnet in this release.' <<< "$hardfork_section"; then
+              echo "::notice::No hardfork activates on mainnet or testnet in this release."
+            fi
+          fi
+
+          if ! generated=$(gh api "repos/${GH_REPO}/releases/generate-notes" -f tag_name="$TAG" --jq .body); then
+            echo "::error::Could not generate release notes"
+            exit 1
+          fi
+          {
+            if [[ -n "$hardfork_section" ]]; then
+              printf '%s\n\n' "$hardfork_section"
+            fi
+            printf '%s\n' "$generated"
+          } > notes.md
+
+          title="$TAG"
+          if [[ -n "$fork_line" ]]; then
+            title="${TAG} (${fork_line})"
+          fi
+
+          create_args=(--draft --title "$title" --notes-file notes.md)
+          if [[ "$IS_PRERELEASE" == "true" ]]; then
+            create_args+=(--prerelease)
           fi
 
           gh release create "${TAG}" "${create_args[@]}"

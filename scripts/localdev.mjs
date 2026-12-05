@@ -113,7 +113,6 @@ const localdevManager = new ProcessManager({
     }
     return [
       'run',
-      '--release',
       ...(options.frozen ? ['--frozen'] : []),
       ...(options.offline ? ['--offline'] : []),
       '--package',

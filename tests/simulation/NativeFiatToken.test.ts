@@ -341,7 +341,7 @@ describe('NativeFiatToken simulation', () => {
       expect(res.results[0].status).to.be.eq('success')
       expect(res.results[1].status).to.be.eq('failure')
       expect(res.results[1].gasUsed).to.be.lessThan(gas)
-      expect(res.results[1].error?.message).to.contain('execution reverted: Blocked address')
+      expect(res.results[1].error?.message).to.contain('Blocked address')
     })
 
     it('transferFrom should reject when FROM address is blacklisted', async () => {

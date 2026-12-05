@@ -14,7 +14,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use alloy_rpc_types_engine::ExecutionPayloadV3;
+use arc_consensus_types::payload::ArcPayload;
 use arc_consensus_types::{Address, ArcContext, Height};
 use malachitebft_core_types::CommitCertificate;
 
@@ -30,7 +30,7 @@ pub trait DecidedBlocksRepository {
     async fn store(
         &self,
         certificate: CommitCertificate<ArcContext>,
-        execution_payload: ExecutionPayloadV3,
+        execution_payload: ArcPayload,
         proposer: Address,
     ) -> Result<(), Self::Error>;
 }
@@ -48,7 +48,7 @@ where
     async fn store(
         &self,
         certificate: CommitCertificate<ArcContext>,
-        execution_payload: ExecutionPayloadV3,
+        execution_payload: ArcPayload,
         proposer: Address,
     ) -> Result<(), Self::Error> {
         (*self)
@@ -67,7 +67,7 @@ impl DecidedBlocksRepository for Store {
     async fn store(
         &self,
         certificate: CommitCertificate<ArcContext>,
-        execution_payload: ExecutionPayloadV3,
+        execution_payload: ArcPayload,
         proposer: Address,
     ) -> Result<(), Self::Error> {
         self.store_decided_block(certificate, execution_payload, proposer)

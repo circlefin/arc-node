@@ -155,7 +155,9 @@ describe('Precompile bytecode (0xef)', () => {
     })
     const result = collision.results[0]
     expect(result.status).to.equal('failure')
-    const reason = (result as { error?: { cause?: { reason?: string } } }).error?.cause?.reason
-    expect(reason).to.equal('execution reverted')
+    // reth 2.3 serializes the proxy's empty revert output as data "0x", which viem classifies
+    // as a zero-data revert; a VM halt surfaces ContractFunctionRevertedError instead.
+    const errorName = (result as { error?: { cause?: { name?: string } } }).error?.cause?.name
+    expect(errorName).to.equal('ContractFunctionZeroDataError')
   })
 })

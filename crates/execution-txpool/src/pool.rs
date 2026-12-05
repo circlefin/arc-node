@@ -20,7 +20,7 @@ use crate::validator::InvalidTxList;
 use crate::{ArcTransactionPool, ArcTransactionValidator};
 use arc_execution_config::addresses_denylist::AddressesDenylistConfig;
 use arc_execution_config::chainspec::ArcChainSpec;
-use reth_ethereum_primitives::TransactionSigned;
+use arc_primitives::ArcTxEnvelope;
 use reth_evm::ConfigureEvm;
 use reth_node_api::{FullNodeTypes, NodePrimitives, NodeTypes};
 use reth_node_builder::{
@@ -63,7 +63,7 @@ where
     Node: FullNodeTypes<
         Types: NodeTypes<
             ChainSpec = ArcChainSpec,
-            Primitives: NodePrimitives<SignedTx = TransactionSigned>,
+            Primitives: NodePrimitives<SignedTx = ArcTxEnvelope>,
         >,
     >,
     Evm: ConfigureEvm<Primitives = <Node::Types as NodeTypes>::Primitives> + 'static,
@@ -141,7 +141,10 @@ mod tests {
         InMemoryBlobStore,
     ) {
         // MockEthProvider needs at least one header for best_block_number() to succeed
-        provider.add_block(B256::ZERO, reth_ethereum_primitives::Block::default());
+        // The pool reads its block gas limit from the tip header.
+        let mut tip = reth_ethereum_primitives::Block::default();
+        tip.header.gas_limit = 30_000_000;
+        provider.add_block(B256::ZERO, tip);
         let blob_store = InMemoryBlobStore::default();
 
         let mut builder = EthTransactionValidatorBuilder::new(provider, EthEvmConfig::mainnet());

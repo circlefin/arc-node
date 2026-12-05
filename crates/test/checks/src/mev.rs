@@ -23,10 +23,13 @@
 //!
 //! - **Pending-block suppression** — `eth_getBlockByNumber("pending")` returns null
 //! - **Pending state fallback** — state methods with `"pending"` tag match `"latest"`
-//! - **Pending-tx RPCs blocked** — `eth_newPendingTransactionFilter` returns `-32001`
-//! - **Bundle RPCs unavailable** — all six Reth bundle methods return method-not-found
+//! - **Pending-tx RPCs blocked** — `eth_newPendingTransactionFilter` and
+//!   `eth_pendingTransactions` return `-32001`
+//! - **IPC-only RPCs unavailable** — the six Reth bundle methods and `eth_getMultiProof`
+//!   return method-not-found
 //! - **Sensitive namespaces disabled** — txpool, debug, trace, admin, flashbots, mev, ots
 //! - **Mempool nonce lookup blocked** — `eth_getTransactionBySenderAndNonce` returns no data
+//!   for the account's current (unused) nonce
 
 use std::time::Duration;
 
@@ -292,7 +295,7 @@ async fn check_method_not_found(
         RpcOutcome::Ok(_) => CheckResult {
             name: node.into(),
             passed: false,
-            message: format!("{method} returned data; bundle RPC must not be exposed"),
+            message: format!("{method} returned data; method must not be exposed"),
         },
         RpcOutcome::Err { code, message } => CheckResult {
             name: node.into(),
@@ -439,18 +442,11 @@ async fn check_node(
     }
 
     // 8. Pending-tx RPCs blocked
-    checks.push(
-        check_blocked(
-            client,
-            url,
-            node,
-            "eth_newPendingTransactionFilter",
-            json!([]),
-        )
-        .await,
-    );
+    for method in ["eth_newPendingTransactionFilter", "eth_pendingTransactions"] {
+        checks.push(check_blocked(client, url, node, method, json!([])).await);
+    }
 
-    // 9. Bundle RPC methods are never exposed, independently of namespace selection
+    // 9. IPC-only RPC methods are never exposed, independently of namespace selection
     for method in [
         "eth_callBundle",
         "eth_sendBundle",
@@ -458,6 +454,10 @@ async fn check_node(
         "eth_sendPrivateTransaction",
         "eth_sendPrivateRawTransaction",
         "eth_cancelPrivateTransaction",
+        "eth_getMultiProof",
+        "debug_clearTxpool",
+        "debug_subscribe",
+        "debug_unsubscribe",
     ] {
         checks.push(check_method_not_found(client, url, node, method, json!([])).await);
     }

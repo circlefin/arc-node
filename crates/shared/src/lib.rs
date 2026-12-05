@@ -16,5 +16,14 @@
 
 //! Shared library between EL and CL components of Arc.
 
+// Compiled for arc-shared's own tests (`test`) and for consumers that opt into the `test-utils`
+// feature; kept out of production builds so test helpers, and `claims` with them, never ship.
+#[cfg(any(test, feature = "test-utils"))]
+pub mod alloc_counter;
+#[cfg(any(test, feature = "test-utils"))]
+pub mod assertions;
 pub mod chain_ids;
+pub mod consensus_key;
+pub mod ensure;
 pub mod metrics;
+pub mod precompile;

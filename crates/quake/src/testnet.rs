@@ -14,30 +14,35 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use std::{env, fs};
 
 use color_eyre::eyre::{self, bail, eyre, Context, Result};
-use indexmap::{IndexMap, IndexSet};
+use indexmap::IndexMap;
 use itertools::Itertools;
 use rand::Rng;
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
+use url::Url;
 
 use crate::infra::terraform::Terraform;
 use crate::infra::{self, local, remote, BuildProfile, InfraData, InfraProvider, InfraType};
 use crate::infra::{local::LocalInfra, remote::RemoteInfra};
 use crate::infra::{COMPOSE_PROJECT_NAME, PPROF_PROXY_SSM_PORT, RPC_PROXY_SSM_PORT};
 use crate::manifest::Manifest;
-use crate::node::{NodeMetadata, NodeName, EXECUTION_SUFFIX, RETH_HTTP_BASE_PORT};
+use crate::mempool::InfoMempoolSubcommand;
+use crate::node::{ContainerKind, NodeMetadata, NodeName, EXECUTION_SUFFIX, RETH_HTTP_BASE_PORT};
 use crate::nodes::{NodeOrContainerName, NodesMetadata};
 use crate::perturb::{self, Perturbation};
 use crate::rpc::RpcClient;
 use crate::rpc::{ControllerInfo, Controllers};
 use crate::valset::ValidatorPowerUpdate;
-use crate::wait::{check_ws_connectable, wait_for_nodes, wait_for_nodes_sync, wait_for_rounds};
+use crate::wait::{
+    check_ws_connectable, wait_for_cl_rpc, wait_for_nodes, wait_for_nodes_sync, wait_for_rounds,
+};
 use crate::{build, clean, info as info_mod, latency, monitor, setup, shell};
 use crate::{
     DownloadKindSubcommand, DownloadSubcommand, InfoSubcommand, MonitoringSubcommand,
@@ -109,6 +114,31 @@ fn resolve_archive_path(output: Option<PathBuf>, default_dir: &Path, prefix: &st
     }
 }
 
+/// Local (non-ghcr) image build targets for the current manifest. Each list is
+/// empty when its images are all pre-built `ghcr.io` refs; a named struct keeps
+/// the EL/CL lists from being swapped at a call site.
+struct LocalImageBuilds {
+    reth: Vec<setup::ImageBuild>,
+    malachite: Vec<setup::ImageBuild>,
+}
+
+impl LocalImageBuilds {
+    fn is_empty(&self) -> bool {
+        self.reth.is_empty() && self.malachite.is_empty()
+    }
+}
+
+/// Compute the EL/CL Docker images that must be built locally: every distinct
+/// per-node image plus every distinct per-node upgrade image, minus any `ghcr.io`
+/// ref (those are pulled, not built).
+fn local_image_builds(nodes_metadata: &NodesMetadata) -> LocalImageBuilds {
+    let (el_images, cl_images) = nodes_metadata.distinct_images();
+    let (el_upgrades, cl_upgrades) = nodes_metadata.distinct_upgrade_images();
+    let (reth, malachite) =
+        build::local_images_to_build(&el_images, &cl_images, &el_upgrades, &cl_upgrades);
+    LocalImageBuilds { reth, malachite }
+}
+
 impl Testnet {
     pub async fn from(manifest_file: &Option<PathBuf>, force_remote: bool) -> Result<Self> {
         if let Some(manifest_file) = manifest_file {
@@ -158,7 +188,10 @@ impl Testnet {
         // Now that we know the infrastructure type, define Docker images for the testnet
         let images = match infra_data.infra_type {
             InfraType::Local => manifest.images.to_local()?,
-            InfraType::Remote => manifest.images.to_remote()?,
+            InfraType::Remote => {
+                manifest.ensure_no_remote_per_node_upgrade()?;
+                manifest.images.to_remote()?
+            }
         };
 
         // Load list of upgraded containers from file
@@ -247,20 +280,12 @@ impl Testnet {
     pub async fn setup(
         &mut self,
         force: bool,
-        rpc: bool,
         num_extra_accounts: usize,
         extra_account_balance_usdc: Option<u64>,
         block_gas_limit: Option<u64>,
     ) -> Result<()> {
         debug!(dir=%self.dir.display(), "⚙️ Setting up testnet files");
-        debug!(
-            "Using {} for the Engine API connection between Consensus Layer (CL) and Execution Layer (EL)",
-            if rpc {
-                "authenticated RPC"
-            } else {
-                "default IPC"
-            }
-        );
+        debug!("Using IPC for the Engine API connection between Consensus Layer (CL) and Execution Layer (EL)");
 
         // Create testnet directory, sub-directories, and copy entrypoint scripts
         fs::create_dir_all(&self.dir).with_context(|| {
@@ -303,6 +328,7 @@ impl Testnet {
             el_init_hardfork: self.manifest.el_init_hardfork.as_deref(),
             extra_account_balance_usdc: effective_balance,
             block_gas_limit: effective_gas_limit,
+            consensus_params: self.manifest.consensus_params.as_ref(),
         })?;
 
         // We want access to files outside of the testnet directory.
@@ -310,8 +336,12 @@ impl Testnet {
         let relative_deployments_dir = &shell::relative_path(&deployments_dir, &self.dir)?;
         let relative_quake_dir = &shell::relative_path(&self.quake_dir, &self.dir)?;
 
+        // Write CL keys and map IPs to peer ids before flag generation, which needs them.
+        let peer_ids_by_ip =
+            setup::generate_app_private_keys(&self.dir, &self.nodes_metadata, force)?;
+
         // Generate CLI flags for each node BEFORE rendering compose templates
-        self.generate_cli_flags_for_nodes()?;
+        self.generate_cli_flags_for_nodes(&peer_ids_by_ip)?;
 
         // Generate nodekeys for Reth P2P identity, write them to disk, and
         // build the trusted_peers map for compose templates.
@@ -334,14 +364,12 @@ impl Testnet {
             InfraType::Local => {
                 let local_infra = self.local_infra()?;
 
-                // The Docker images to build locally, covering per-node overrides.
-                let (el_images, cl_images) = self.nodes_metadata.distinct_images();
-                let (reth_builds, malachite_builds) = build::local_images_to_build(
-                    &el_images,
-                    &cl_images,
-                    self.images.el_upgrade.as_ref(),
-                    self.images.cl_upgrade.as_ref(),
-                );
+                // The Docker images to build locally: every distinct per-node
+                // image plus every distinct per-node upgrade image.
+                let LocalImageBuilds {
+                    reth: reth_builds,
+                    malachite: malachite_builds,
+                } = local_image_builds(&self.nodes_metadata);
 
                 // Generate Docker Compose files
                 let compose_data = setup::ComposeTemplateDataLocal {
@@ -351,7 +379,6 @@ impl Testnet {
                     deployments_dir: relative_deployments_dir.to_string_lossy().to_string(),
                     quake_dir: relative_quake_dir.to_string_lossy().to_string(),
                     images: self.images.clone(),
-                    rpc,
                     reth_builds,
                     malachite_builds,
                     latency_emulation: self.manifest.latency_emulation,
@@ -361,6 +388,11 @@ impl Testnet {
                     el_memory_limit_gb: self.manifest.el_memory_limit_gb,
                     cl_cpu_limit: self.manifest.cl_cpu_limit,
                     cl_memory_limit_gb: self.manifest.cl_memory_limit_gb,
+                    remote_signer_present: self
+                        .manifest
+                        .nodes
+                        .values()
+                        .any(|node| node.remote_signer.is_some()),
                 };
                 // Compose file for building Docker images
                 setup::generate_compose_file(
@@ -403,8 +435,8 @@ impl Testnet {
                         .el_cli_flags()
                         .context("Failed to generate EL CLI flags")?;
 
-                    // Rewrite Docker-style --rpc.forwarder=http://{peer}_el:port to VPC IPs.
-                    setup::rewrite_rpc_forwarder_for_remote(
+                    // Rewrite Docker-style --arc.tx.relays=http://{peer}_el:port to VPC IPs.
+                    setup::rewrite_tx_relays_for_remote(
                         &mut el_cli_flags,
                         node_name,
                         &self.nodes_metadata,
@@ -460,6 +492,7 @@ impl Testnet {
                         Some(node),
                         "0.0.0.0", // Remote nodes listen on all interfaces
                         &peers_ips,
+                        &peer_ids_by_ip,
                         Some(node_images.cl.as_str()),
                         &follow_endpoint_urls,
                     )?;
@@ -470,12 +503,12 @@ impl Testnet {
                         el_container_name: remote::CONTAINER_NAME_EXECUTION.to_string(),
                         node_name: node_name.to_string(),
                         latency_emulation: self.manifest.latency_emulation,
-                        rpc,
                         remote_home_dir: format!("/home/{}", remote::USER_NAME),
                         images: node_images,
                         cl_cli_flags,
                         el_cli_flags,
                         trusted_peers: trusted_peers.get(node_name).cloned().unwrap_or_default(),
+                        consensus_ipc: node.consensus_ipc,
                         el_cpu_limit: self.manifest.el_cpu_limit,
                         el_memory_limit_gb: self.manifest.el_memory_limit_gb,
                         cl_cpu_limit: self.manifest.cl_cpu_limit,
@@ -498,15 +531,6 @@ impl Testnet {
                     )?;
                 }
             }
-        }
-
-        // Generate Malachite app private keys for each node.
-        // Validators must get keys first so their BIP39 indices match the genesis.
-        setup::generate_app_private_keys(&self.dir, &self.nodes_metadata, force)?;
-
-        // Generate JWT secret for authenticated RPC connection between Reth and Malachite
-        if rpc {
-            setup::generate_jwt_secret(&self.dir, force)?;
         }
 
         // Generate latency emulation scripts
@@ -558,6 +582,13 @@ impl Testnet {
                 info!(%image, "Pulling remote image");
                 infra::docker::pull(image)
             })?;
+
+            // Every image is a pulled ghcr.io ref, so arc_builders.yaml declares no
+            // services and `docker compose build` on it fails. Nothing to build.
+            if local_image_builds(&self.nodes_metadata).is_empty() {
+                info!("All node images are pre-built remote (ghcr.io) refs; skipping local Docker build");
+                return Ok(());
+            }
         }
 
         let infra = Arc::clone(&self.infra);
@@ -610,60 +641,80 @@ impl Testnet {
             .manifest
             .nodes
             .iter()
-            // produce a HashMap<u64, Vec<(&String, &Node)>>, where the keys
-            // are the starting heights of the nodes.
-            // The tuple (&String, &Node) represents the node's name as defined in
-            // the manifest, and its data.
             .into_group_map_by(|(_, node)| node.start_at.unwrap_or(0))
             .into_iter()
             .sorted_by_key(|(height, _)| *height)
             .map(|(height, nodes)| {
                 let names = nodes.iter().map(|(n, _)| (**n).clone()).collect::<Vec<_>>();
-                // builds tuples of (height, metadata of nodes scheduled to start at
-                // that height)
                 (height, self.nodes_metadata.filter_values(&names))
             });
 
         info!(dir=%self.dir.display(), "🚀 Starting testnet from manifest");
 
-        // Start node groups at their starting height
+        // Emulated inter-region latency slows genesis (multiple consensus rounds before the
+        // first block), so the start stall tolerance scales with it; computed once.
+        let max_latency_ms =
+            latency::emulated_max_latency_ms(&self.dir, self.manifest.latency_emulation)
+                .unwrap_or_else(|e| {
+                    warn!(
+                        "Cannot read emulated regions, start gate gets no latency headroom: {e:#}"
+                    );
+                    0
+                });
+
         let mut started_nodes: Vec<&NodeMetadata> = Vec::new();
-        for (height, nodes) in nodes_by_height {
+        for (manifest_height, nodes) in nodes_by_height {
             let started_node_names = started_nodes
                 .iter()
-                .map(|n| (n.name).clone())
+                .map(|n| n.name.clone())
                 .collect::<Vec<_>>();
 
-            // Wait for the running nodes to reach the starting height for this group
-            if !started_nodes.is_empty() && height > 0 {
+            // Wait for running nodes to advance to this group's start height.
+            if !started_nodes.is_empty() && manifest_height > 0 {
                 // Note: this timeout is arbitrary, but should be long enough for a test scenario.
-                self.wait(height, &started_node_names, Duration::from_secs(60))
-                    .await?;
+                self.wait(
+                    manifest_height,
+                    &started_node_names,
+                    Duration::from_secs(60),
+                )
+                .await?;
             }
 
-            let node_names = nodes.iter().map(|n| (n.name).clone()).collect::<Vec<_>>();
-            let names_str = node_names.as_slice().join(", ");
-            info!(nodes=%names_str, "Starting nodes at height {height}");
-
-            // In local mode, start monitoring services with the first group of nodes
+            // In local mode, start monitoring services with the first group of nodes.
             if monitoring && self.is_local() && started_nodes.is_empty() {
                 self.infra.start_monitoring()?;
             }
 
-            // Start containers associated with the node group
-            let containers: Vec<_> = nodes
-                .iter()
-                .flat_map(|n| n.running_container_names())
-                .collect();
-            debug!(containers=%containers.join(", "), "Starting containers");
-            self.infra.start(&containers)?;
+            let effective_height = std::cmp::max(1, manifest_height);
+            // Late-joining groups (h>0) need a longer stall tolerance to cover the
+            // initial peer-connection phase before catch-up sync can begin; latency
+            // emulation stretches genesis further still.
+            let stall_timeout = start_stall_timeout(manifest_height, max_latency_ms);
 
-            // Check that nodes have reached their starting height
-            let height = std::cmp::max(1, height);
-            self.wait(height, &node_names, Duration::from_secs(30))
-                .await?;
+            // At h=0, start consensus nodes first, then nodes that sync
+            // without consensus, then follow nodes. Each later round needs
+            // block 1 to exist on the nodes started before it.
+            for batch in start_batches_for_height_group(&nodes, manifest_height) {
+                let batch_names: Vec<_> = batch.iter().map(|n| n.name.clone()).collect();
+                let names_str = batch_names.join(", ");
+                info!(nodes=%names_str, "Starting nodes at height {manifest_height}");
 
-            info!(nodes=%names_str, "✅ Nodes have started at height {height}");
+                let containers: Vec<_> = batch
+                    .iter()
+                    .flat_map(|n| n.running_container_names())
+                    .collect();
+                debug!(containers=%containers.join(", "), "Starting containers");
+                self.infra.start(&containers)?;
+
+                // Don't charge a CL's bounded latency setup to the height-stall clock.
+                let cl_urls = self.nodes_metadata.to_consensus_rpc_urls(&batch_names);
+                wait_for_cl_rpc(cl_urls, CL_RPC_STARTUP_TIMEOUT).await?;
+
+                self.wait(effective_height, &batch_names, stall_timeout)
+                    .await?;
+                info!(nodes=%names_str, "✅ Nodes have started at height {effective_height}");
+            }
+
             started_nodes.extend(nodes);
         }
 
@@ -799,20 +850,37 @@ impl Testnet {
 
         // Validate input
         if matches!(action, Perturbation::Upgrade { .. }) {
-            if self.images.cl_upgrade.is_none() {
-                bail!("No arc_consensus upgrade version specified in the manifest");
-            }
-            if self.images.el_upgrade.is_none() {
-                bail!("No arc_execution upgrade version specified in the manifest");
-            }
-
-            // Filter out containers already upgraded; early return if none remain.
+            // Filter already-upgraded containers first; early return if none
+            // remain. Ordering matters: a re-run on an already-upgraded node
+            // whose upgrade image was since removed from the manifest is
+            // dropped here instead of failing the validation loop below.
             if !perturb::filter_upgraded_containers(&mut containers)? {
                 return Ok(());
             }
+
+            // A container can be upgraded only if its node defined an upgrade
+            // image for that layer (per-node override or global fallback).
+            for container in self.nodes_metadata.to_containers(&containers) {
+                let node = self
+                    .nodes_metadata
+                    .get(&container.node_name)
+                    .ok_or_else(|| eyre!("node '{}' not found in metadata", container.node_name))?;
+                let (image, flag) = match container.kind {
+                    ContainerKind::Consensus => (&node.consensus.upgrade_image, "image_cl_upgrade"),
+                    ContainerKind::Execution => (&node.execution.upgrade_image, "image_el_upgrade"),
+                };
+                if image.is_none() {
+                    bail!(
+                        "No upgrade image for container '{}'; set `{flag}` \
+                         on the node, the node's group, or at the global \
+                         level in the manifest",
+                        container.name()
+                    );
+                }
+            }
         }
 
-        action
+        let upgraded = action
             .apply(
                 self.infra.as_ref(),
                 &self.nodes_metadata,
@@ -827,7 +895,9 @@ impl Testnet {
         if matches!(action, Perturbation::Upgrade { .. }) {
             let upgraded_containers_file = self.quake_dir.join(UPGRADED_CONTAINERS_FILENAME);
 
-            perturb::persist_upgraded_containers(&upgraded_containers_file, containers)
+            // Record only the containers that actually upgraded: marking one that
+            // did not would exclude it from every later upgrade round.
+            perturb::persist_upgraded_containers(&upgraded_containers_file, upgraded)
                 .await
                 .wrap_err("failed to persist upgraded containers")?;
         }
@@ -920,9 +990,8 @@ impl Testnet {
             Some(InfoSubcommand::Heights { number }) => {
                 info_mod::loop_print_latest_heights(&node_urls, number).await?;
             }
-            Some(InfoSubcommand::Mempool) => {
-                println!("* Mempool status -- number of pending and queued transactions");
-                info_mod::loop_print_mempool(&node_urls).await?;
+            Some(InfoSubcommand::Mempool { command }) => {
+                self.info_mempool(command).await?;
             }
             Some(InfoSubcommand::Peers { all }) => {
                 info_mod::print_peers_info(&self.nodes_metadata, all).await?;
@@ -970,10 +1039,10 @@ impl Testnet {
                         println!("Warming up ({warmup_seconds}s) before first scrape...");
                         tokio::time::sleep(std::time::Duration::from_secs(warmup_seconds)).await;
                     }
-                    let raw_before = arc_checks::fetch_all_metrics(&metrics_urls).await;
+                    let raw_before = arc_checks::fetch_all_text(&metrics_urls).await;
                     println!("Observing ({observation_seconds}s) before second scrape...");
                     tokio::time::sleep(std::time::Duration::from_secs(observation_seconds)).await;
-                    let raw_after = arc_checks::fetch_all_metrics(&metrics_urls).await;
+                    let raw_after = arc_checks::fetch_all_text(&metrics_urls).await;
 
                     let nodes = crate::util::parse_perf_metrics_delta_with_groups(
                         &raw_before,
@@ -998,7 +1067,7 @@ impl Testnet {
                         );
                     }
                 } else {
-                    let raw_metrics = arc_checks::fetch_all_metrics(&metrics_urls).await;
+                    let raw_metrics = arc_checks::fetch_all_text(&metrics_urls).await;
                     let nodes = crate::util::parse_perf_metrics_with_groups(
                         &raw_metrics,
                         &self.manifest.nodes,
@@ -1043,7 +1112,7 @@ impl Testnet {
             }
             Some(InfoSubcommand::Health) => {
                 let metrics_urls = self.nodes_metadata.all_consensus_metrics_urls();
-                let raw_metrics = arc_checks::fetch_all_metrics(&metrics_urls).await;
+                let raw_metrics = arc_checks::fetch_all_text(&metrics_urls).await;
                 let mut nodes_data = arc_checks::parse_all_health_metrics(&raw_metrics);
 
                 crate::util::assign_node_groups(
@@ -1057,6 +1126,41 @@ impl Testnet {
             }
         }
         Ok(())
+    }
+
+    /// Dispatch `quake info mempool [SUBCOMMAND]`. With no subcommand, defaults
+    /// to the live pending/queued dashboard on all nodes
+    /// ([`InfoMempoolSubcommand::default`]). URL resolution (the one piece that
+    /// needs `Testnet`) happens here; everything else lives in [`crate::mempool`].
+    async fn info_mempool(&self, command: Option<InfoMempoolSubcommand>) -> Result<()> {
+        let command = command.unwrap_or_default();
+        let urls = self.execution_urls_for_node_selectors(command.nodes_filter())?;
+        crate::mempool::run(&urls, &command).await
+    }
+
+    /// Resolve `quake load`-style node/group selectors; empty = all nodes.
+    pub(crate) fn execution_urls_for_node_selectors(
+        &self,
+        filter: &[String],
+    ) -> Result<Vec<(NodeName, Url)>> {
+        if filter.is_empty() {
+            return Ok(self.nodes_metadata.all_execution_urls());
+        }
+        let resolved = self
+            .manifest
+            .resolve_node_selectors(filter)
+            .wrap_err("resolve node or group (see `quake load --help` for group names)")?;
+        let mut out = Vec::with_capacity(resolved.len());
+        for name in &resolved {
+            let url = self
+                .nodes_metadata
+                .execution_http_url(name)
+                .ok_or_else(|| {
+                    eyre!("Node '{name}' is not in the current testnet (no execution URL)")
+                })?;
+            out.push((name.clone(), url));
+        }
+        Ok(out)
     }
 
     /// Clean up testnet-related files, directories, infrastructure, and running processes.
@@ -1161,12 +1265,12 @@ impl Testnet {
             RemoteSubcommand::Load { args } => {
                 eprintln!("Warning: `remote load` is deprecated. Use `quake load` directly — it now works for both local and remote testnets.");
                 let cmd = crate::load::build_remote_spammer_cmd(&self.manifest, &args, false)?;
-                infra.ssh_cc(&cmd.join(" "), false)
+                infra.ssh_cc(&crate::load::shell_join(&cmd), false)
             }
             RemoteSubcommand::Spam { args } => {
                 eprintln!("Warning: `remote spam` is deprecated. Use `quake spam` directly — it now works for both local and remote testnets.");
                 let cmd = crate::load::build_remote_spammer_cmd(&self.manifest, &args, true)?;
-                infra.ssh_cc(&cmd.join(" "), false)
+                infra.ssh_cc(&crate::load::shell_join(&cmd), false)
             }
             RemoteSubcommand::Export {
                 path,
@@ -1390,7 +1494,10 @@ impl Testnet {
     }
 
     /// Generate CLI flags for each node based on their configuration
-    fn generate_cli_flags_for_nodes(&mut self) -> Result<()> {
+    fn generate_cli_flags_for_nodes(
+        &mut self,
+        peer_ids_by_ip: &HashMap<String, String>,
+    ) -> Result<()> {
         let node_names = self.nodes_metadata.node_names();
         for name in node_names {
             let node_config = self.manifest.nodes.get(&name);
@@ -1433,16 +1540,26 @@ impl Testnet {
                 node_config,
                 &listen_ip,
                 &peers_ips,
+                peer_ids_by_ip,
                 Some(cl_image.as_str()),
                 &follow_endpoint_urls,
             )?;
+
+            // Per-node CL upgrade image (override else global), mirroring
+            // `cl_image` above, so the upgraded flags target that image's schema.
+            let cl_upgrade_image = self
+                .nodes_metadata
+                .nodes
+                .get(&name)
+                .and_then(|n| n.consensus.upgrade_image.clone());
 
             let cli_flags_upgraded = setup::generate_consensus_cli_flags(
                 &name,
                 node_config,
                 &listen_ip,
                 &peers_ips,
-                self.images.cl_upgrade.as_deref(),
+                peer_ids_by_ip,
+                cl_upgrade_image.as_deref(),
                 &follow_endpoint_urls,
             )?;
 
@@ -1473,14 +1590,226 @@ impl Testnet {
         }
     }
 
-    /// All distinct images the running network references: each node's effective
-    /// CL and EL image plus the global upgrade images. Used for pull and existence
-    /// checks so per-node overrides are covered, not just the global images.
+    /// Images the running network references — delegates to
+    /// [`NodesMetadata::effective_images`].
     pub(crate) fn effective_images(&self) -> Vec<String> {
-        let (el, cl) = self.nodes_metadata.distinct_images();
-        let mut seen: IndexSet<String> = el.into_iter().chain(cl).collect();
-        seen.extend(self.images.cl_upgrade.clone());
-        seen.extend(self.images.el_upgrade.clone());
-        seen.into_iter().collect()
+        self.nodes_metadata.effective_images()
+    }
+}
+
+/// How long a started node's CL may take to serve RPC: covers the latency setup that runs before
+/// the node starts (bounded by [`crate::latency::LATENCY_SETUP_TIMEOUT_SECS`]) plus boot.
+const CL_RPC_STARTUP_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Returns the per-node-start stall timeout for a manifest height group: how long a node
+/// may sit without its block height advancing before start gives up.
+///
+/// Genesis groups (h=0) wait 30s for the first block; late-joining groups (h>0) wait 60s
+/// because the initial CL/EL peer-connection phase takes longer before catch-up sync
+/// begins. Emulated inter-region latency makes genesis take several consensus rounds
+/// (observed ~30s at ~90ms one-way latency), so add headroom that scales with the
+/// configured latency, capped so a genuinely dead stack still fails in bounded time.
+fn start_stall_timeout(manifest_height: u64, max_latency_ms: u32) -> Duration {
+    let base = if manifest_height > 0 { 60 } else { 30 };
+    let headroom = std::cmp::min(u64::from(max_latency_ms) / 3, 90);
+    Duration::from_secs(base + headroom)
+}
+
+/// Splits a group of nodes that share a start height into the rounds that
+/// `start_from_manifest` starts one after another. After each round it waits
+/// until every node in the round reaches block 1.
+///
+/// Nodes that start at h=0 are split into up to three rounds. Consensus nodes
+/// come first. Next come nodes that stay out of consensus and download
+/// finished blocks from their peers, so block 1 already exists on those peers
+/// when they start. Follow nodes come last, because they copy finished blocks
+/// over RPC from their `follow_endpoints`: started together with their only
+/// sources, they would sit at block 0 until the 30 second wait failed and
+/// aborted the start. Rounds with no nodes are left out.
+///
+/// Groups with a later start height join a network whose blocks already
+/// exist, so each is returned as a single round.
+fn start_batches_for_height_group<'a>(
+    nodes: &[&'a NodeMetadata],
+    // The start_at value shared by every node in `nodes`.
+    // It is the block height the network must reach before quake starts them.
+    manifest_height: u64,
+) -> Vec<Vec<&'a NodeMetadata>> {
+    if manifest_height != 0 {
+        return vec![nodes.to_vec()];
+    }
+
+    let mut consensus = Vec::new();
+    let mut nonconsensus = Vec::new();
+    let mut follow = Vec::new();
+    for &node in nodes {
+        if node.follow {
+            follow.push(node);
+        } else if node.consensus_enabled {
+            consensus.push(node);
+        } else {
+            nonconsensus.push(node);
+        }
+    }
+
+    vec![consensus, nonconsensus, follow]
+        .into_iter()
+        .filter(|batch| !batch.is_empty())
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use super::*;
+
+    fn metadata_from(manifest_toml: &str) -> NodesMetadata {
+        let manifest = Manifest::from_string(manifest_toml).unwrap();
+        let infra_data = InfraData::new_local("testnet".to_string(), &manifest.nodes);
+        let images = manifest.images.to_local().unwrap();
+        NodesMetadata::new(infra_data, &manifest, &images, &BTreeSet::new()).unwrap()
+    }
+
+    #[test]
+    fn h0_mixed_group_splits_consensus_before_nonconsensus() {
+        let md = metadata_from(
+            r#"
+            [nodes.validator1]
+            [nodes.validator2]
+            [nodes.full1]
+            cl.config.no_consensus = true
+            "#,
+        );
+        let all: Vec<&NodeMetadata> = md.nodes.values().collect();
+        let batches = start_batches_for_height_group(&all, 0);
+        assert_eq!(batches.len(), 2, "mixed h=0 group must produce two batches");
+        assert!(
+            batches[0].iter().all(|n| n.consensus_enabled),
+            "first batch must be all consensus"
+        );
+        assert!(
+            batches[1].iter().all(|n| !n.consensus_enabled),
+            "second batch must be all non-consensus"
+        );
+    }
+
+    #[test]
+    fn h0_consensus_only_group_stays_single_batch() {
+        let md = metadata_from(
+            r#"
+            [nodes.validator1]
+            [nodes.validator2]
+            "#,
+        );
+        let all: Vec<&NodeMetadata> = md.nodes.values().collect();
+        let batches = start_batches_for_height_group(&all, 0);
+        assert_eq!(
+            batches.len(),
+            1,
+            "all-consensus h=0 group must be one batch"
+        );
+    }
+
+    #[test]
+    fn h0_mixed_group_starts_follow_nodes_last() {
+        let md = metadata_from(
+            r#"
+            [nodes.validator1]
+            [nodes.validator2]
+            [nodes.full1]
+            cl.config.no_consensus = true
+            [nodes.follower1]
+            follow = true
+            follow_endpoints = ["full1"]
+            [nodes.follower2]
+            follow = true
+            follow_endpoints = ["validator1"]
+            cl.config.no_consensus = true
+            "#,
+        );
+        let all: Vec<&NodeMetadata> = md.nodes.values().collect();
+        let batches = start_batches_for_height_group(&all, 0);
+        let batch_names: Vec<Vec<&str>> = batches
+            .iter()
+            .map(|batch| batch.iter().map(|node| node.name.as_str()).collect())
+            .collect();
+
+        assert_eq!(
+            batch_names,
+            vec![
+                vec!["validator1", "validator2"],
+                vec!["full1"],
+                vec!["follower1", "follower2"],
+            ]
+        );
+    }
+
+    #[test]
+    fn h100_group_stays_single_batch_regardless_of_consensus_mix() {
+        let md = metadata_from(
+            r#"
+            [nodes.validator1]
+            [nodes.full1]
+            cl.config.no_consensus = true
+            "#,
+        );
+        let all: Vec<&NodeMetadata> = md.nodes.values().collect();
+        let batches = start_batches_for_height_group(&all, 100);
+        assert_eq!(batches.len(), 1, "h>0 group must never be split");
+    }
+
+    #[test]
+    fn stall_timeout_is_30s_for_genesis_and_60s_for_late_join_without_latency() {
+        assert_eq!(start_stall_timeout(0, 0), Duration::from_secs(30));
+        assert_eq!(start_stall_timeout(1, 0), Duration::from_secs(60));
+        assert_eq!(start_stall_timeout(100, 0), Duration::from_secs(60));
+    }
+
+    #[test]
+    fn stall_timeout_adds_latency_headroom_capped_at_90s() {
+        // ~90ms one-way latency (a clustered-region manifest) buys ~30s of genesis headroom.
+        assert_eq!(start_stall_timeout(0, 90), Duration::from_secs(60));
+        assert_eq!(start_stall_timeout(1, 90), Duration::from_secs(90));
+        // Headroom is capped so a dead stack still fails in bounded time.
+        assert_eq!(start_stall_timeout(0, 10_000), Duration::from_secs(120));
+    }
+
+    #[test]
+    fn local_image_builds_empty_when_all_images_are_ghcr() {
+        let md = metadata_from(
+            r#"
+            image_cl = "ghcr.io/org/repo/arc-consensus:quake-deadbeef-dev"
+            image_el = "ghcr.io/org/repo/arc-execution:quake-deadbeef-dev"
+            [nodes.validator1]
+            "#,
+        );
+        assert!(local_image_builds(&md).is_empty());
+    }
+
+    #[test]
+    fn local_image_builds_not_empty_for_local_base_images() {
+        // The default (unqualified) images are built locally, not pulled.
+        let md = metadata_from(
+            r#"
+            [nodes.validator1]
+            "#,
+        );
+        assert!(!local_image_builds(&md).is_empty());
+    }
+
+    #[test]
+    fn local_image_builds_not_empty_for_local_upgrade_over_ghcr_base() {
+        // ghcr base images are pulled, but a non-ghcr upgrade image must still build.
+        let md = metadata_from(
+            r#"
+            image_cl = "ghcr.io/org/repo/arc-consensus:quake-deadbeef-dev"
+            image_el = "ghcr.io/org/repo/arc-execution:quake-deadbeef-dev"
+            [nodes.validator1]
+            image_cl_upgrade = "arc_consensus:next"
+            image_el_upgrade = "arc_execution:next"
+            "#,
+        );
+        assert!(!local_image_builds(&md).is_empty());
     }
 }

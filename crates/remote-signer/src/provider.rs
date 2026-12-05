@@ -22,12 +22,16 @@ use async_trait::async_trait;
 use eyre::eyre;
 
 use malachitebft_core_types::{
-    Context, SignedExtension, SignedProposal, SignedVote, ValidatorProof, VoteExtensionScope,
+    Context, Round, SignedExtension, SignedProposal, SignedVote, ValidatorProof,
+    VoteExtensionScope, VoteType,
 };
 use malachitebft_signing::{Error as SigningError, Signer, VerificationResult, Verifier};
 
-use arc_consensus_types::signing::{PublicKey, Signature as ConsensusSignature, SigningProvider};
-use arc_consensus_types::{ArcContext, Proposal, Vote};
+use arc_consensus_types::signing::{
+    ArcVerifier, PublicKey, Signature as ConsensusSignature, SigningMetadata, SigningProvider,
+    WatermarkTuple,
+};
+use arc_consensus_types::{ArcContext, Height, Proposal, Vote, B256};
 use tokio::sync::RwLock;
 
 use crate::client::RemoteSignerClient;
@@ -59,14 +63,21 @@ pub fn bytes_to_signature(signature_bytes: &[u8]) -> Result<ConsensusSignature, 
 
 // Async methods implementation
 impl RemoteSigningProvider {
-    /// Create a new consensus remote signing provider
+    /// Create a new consensus remote signing provider.
+    ///
+    /// Fetches the public key from the signer and caches it. When the configuration sets
+    /// `expected_public_key`, a different key returns [`RemoteSigningError::PublicKeyMismatch`].
     pub async fn new(config: RemoteSigningConfig) -> Result<Self, RemoteSigningError> {
         let client = RemoteSignerClient::new(config).await?;
 
-        Ok(Self {
+        let provider = Self {
             client,
             public_key_cache: Arc::new(RwLock::new(None)),
-        })
+        };
+
+        provider.public_key().await?;
+
+        Ok(provider)
     }
 
     /// Get the public key, using cache if available
@@ -101,6 +112,15 @@ impl RemoteSigningProvider {
             ))
         })?;
 
+        if let Some(expected_public_key) = self.client.config().expected_public_key {
+            if public_key != expected_public_key {
+                return Err(RemoteSigningError::PublicKeyMismatch {
+                    expected: B256::from(*expected_public_key.as_bytes()),
+                    actual: B256::from(*public_key.as_bytes()),
+                });
+            }
+        }
+
         // Update cache
         *cache = Some(public_key);
 
@@ -122,6 +142,104 @@ impl RemoteSigningProvider {
     pub fn metrics(&self) -> &RemoteSigningMetrics {
         self.client.metrics()
     }
+
+    /// Sign bytes once without the production retry loop (telemetry best-effort path).
+    pub async fn sign_bytes_once(
+        &self,
+        bytes: &[u8],
+        metadata: SigningMetadata,
+    ) -> Result<ConsensusSignature, SigningError> {
+        let signature_bytes = self
+            .client
+            .sign_message_once(bytes, metadata)
+            .await
+            .map_err(SigningError::from_source)?;
+
+        bytes_to_signature(&signature_bytes)
+    }
+
+    /// The retrying signing path, for every kind. Its no-retry counterpart is
+    /// [`Self::sign_bytes_once`].
+    async fn sign_with_metadata(
+        &self,
+        bytes: &[u8],
+        metadata: SigningMetadata,
+    ) -> Result<ConsensusSignature, SigningError> {
+        let signature_bytes = self
+            .client
+            .sign_message(bytes, metadata)
+            .await
+            // Every variant collapses to an opaque SigningError here. The watermarked
+            // kinds take `sign_refusable` instead, which can report a refusal; the
+            // kinds left on this path have no way to express one.
+            .map_err(SigningError::from_source)?;
+
+        bytes_to_signature(&signature_bytes)
+    }
+
+    /// The signing path for a message consensus can abstain on.
+    ///
+    /// A [`SignerFailureClass::Watermark`] answer is a refusal, not a failure. It is
+    /// reported as `Ok(None)` so the driver abstains. Every other class keeps its
+    /// meaning and stays an `Err`.
+    ///
+    /// The three watermark codes are already counted apart by
+    /// [`RemoteSigningMetrics::record_watermark_outcome`] on the client path.
+    async fn sign_refusable(
+        &self,
+        bytes: &[u8],
+        metadata: SigningMetadata,
+    ) -> Result<Option<ConsensusSignature>, SigningError> {
+        match self.client.sign_message(bytes, metadata).await {
+            Ok(signature_bytes) => bytes_to_signature(&signature_bytes).map(Some),
+            Err(e) => refusal_or_failure(e),
+        }
+    }
+}
+
+/// Resolve a signing failure for a message consensus can abstain on.
+///
+/// Split from the I/O so the mapping can be tested without a signer.
+fn refusal_or_failure<T>(error: RemoteSigningError) -> Result<Option<T>, SigningError> {
+    if error.is_watermark() {
+        Ok(None)
+    } else {
+        Err(SigningError::from_source(error))
+    }
+}
+
+/// Build the watermark tuple for a consensus message.
+///
+/// Rejects a nil round and height 0, neither of which the contract can encode.
+/// Neither is reachable for a message consensus signs: consensus starts at height 1,
+/// and every round reaching here is a defined round — on the vote and proposal paths
+/// `to_sign_bytes` asserts that first, and a streamed proposal takes its round from
+/// the block being streamed.
+///
+/// Runs under V1 too, where the metadata is then discarded.
+fn watermark_tuple(height: Height, round: Round) -> Result<WatermarkTuple, SigningError> {
+    WatermarkTuple::new(height.as_u64(), round.as_i64()).map_err(SigningError::from_source)
+}
+
+/// Derive the signing metadata for a vote.
+///
+/// Split out so the kind mapping is testable: prevote and precommit have
+/// independent watermarks, so transposing them would make the signer refuse a
+/// validator's own precommit as an equivocation.
+fn metadata_for_vote(vote: &Vote) -> Result<SigningMetadata, SigningError> {
+    let tuple = watermark_tuple(vote.height, vote.round)?;
+
+    Ok(match vote.typ {
+        VoteType::Prevote => SigningMetadata::Prevote(tuple),
+        VoteType::Precommit => SigningMetadata::Precommit(tuple),
+    })
+}
+
+fn metadata_for_proposal(proposal: &Proposal) -> Result<SigningMetadata, SigningError> {
+    Ok(SigningMetadata::Proposal(watermark_tuple(
+        proposal.height,
+        proposal.round,
+    )?))
 }
 
 impl Clone for RemoteSigningProvider {
@@ -135,21 +253,29 @@ impl Clone for RemoteSigningProvider {
 
 #[async_trait]
 impl Signer<ArcContext> for RemoteSigningProvider {
-    async fn sign_vote(&self, vote: Vote) -> Result<SignedVote<ArcContext>, SigningError> {
+    async fn sign_vote(&self, vote: Vote) -> Result<Option<SignedVote<ArcContext>>, SigningError> {
+        // to_sign_bytes asserts on a nil round; keep it first so that stays a panic.
         let vote_bytes = vote.to_sign_bytes();
-        let signature = self.sign_bytes(&vote_bytes).await?;
+        let metadata = metadata_for_vote(&vote)?;
 
-        Ok(SignedVote::new(vote, signature))
+        Ok(self
+            .sign_refusable(&vote_bytes, metadata)
+            .await?
+            .map(|signature| SignedVote::new(vote, signature)))
     }
 
     async fn sign_proposal(
         &self,
         proposal: Proposal,
-    ) -> Result<SignedProposal<ArcContext>, SigningError> {
+    ) -> Result<Option<SignedProposal<ArcContext>>, SigningError> {
+        // to_sign_bytes asserts on a nil round; keep it first so that stays a panic.
         let proposal_bytes = proposal.to_sign_bytes();
+        let metadata = metadata_for_proposal(&proposal)?;
 
-        let signature = self.sign_bytes(&proposal_bytes).await?;
-        Ok(SignedProposal::new(proposal, signature))
+        Ok(self
+            .sign_refusable(&proposal_bytes, metadata)
+            .await?
+            .map(|signature| SignedProposal::new(proposal, signature)))
     }
 
     async fn sign_vote_extension(
@@ -165,12 +291,19 @@ impl Signer<ArcContext> for RemoteSigningProvider {
         public_key: Vec<u8>,
         peer_id: Vec<u8>,
     ) -> Result<ValidatorProof<ArcContext>, SigningError> {
+        // Binds a consensus key to a libp2p peer id at network setup. Not watermarked.
         let signing_bytes = ValidatorProof::<ArcContext>::signing_bytes(&public_key, &peer_id);
-        let signature = self.sign_bytes(&signing_bytes).await?;
+        let signature = self
+            .sign_with_metadata(&signing_bytes, SigningMetadata::ValidatorProof)
+            .await?;
+
         Ok(ValidatorProof::new(public_key, peer_id, signature))
     }
 }
 
+/// Verification needs no private key, so each method here uses [`ArcVerifier`] and never reaches the
+/// remote signer. A remote-signer validator then checks a signature exactly as a local-key one does,
+/// including the nil-round guard that keeps wire data away from the assert in `to_sign_bytes`.
 #[async_trait]
 impl Verifier<ArcContext> for RemoteSigningProvider {
     async fn verify_signed_vote(
@@ -179,7 +312,8 @@ impl Verifier<ArcContext> for RemoteSigningProvider {
         signature: &ConsensusSignature,
         public_key: &PublicKey,
     ) -> Result<VerificationResult, SigningError> {
-        self.verify_signed_bytes(&vote.to_sign_bytes(), signature, public_key)
+        ArcVerifier
+            .verify_signed_vote(vote, signature, public_key)
             .await
     }
 
@@ -189,45 +323,46 @@ impl Verifier<ArcContext> for RemoteSigningProvider {
         signature: &ConsensusSignature,
         public_key: &PublicKey,
     ) -> Result<VerificationResult, SigningError> {
-        self.verify_signed_bytes(&proposal.to_sign_bytes(), signature, public_key)
+        ArcVerifier
+            .verify_signed_proposal(proposal, signature, public_key)
             .await
     }
 
     async fn verify_signed_vote_extension(
         &self,
-        _scope: &VoteExtensionScope<ArcContext>,
-        _extension: &<ArcContext as Context>::Extension,
-        _signature: &ConsensusSignature,
-        _public_key: &PublicKey,
+        scope: &VoteExtensionScope<ArcContext>,
+        extension: &<ArcContext as Context>::Extension,
+        signature: &ConsensusSignature,
+        public_key: &PublicKey,
     ) -> Result<VerificationResult, SigningError> {
-        unreachable!("Vote extensions are not supported in Arc");
+        ArcVerifier
+            .verify_signed_vote_extension(scope, extension, signature, public_key)
+            .await
     }
 
     async fn verify_validator_proof(
         &self,
         proof: &ValidatorProof<ArcContext>,
     ) -> Result<VerificationResult, SigningError> {
-        let signing_bytes = proof.preimage();
-        let public_key = proof
-            .decoded_public_key()
-            .map_err(|e| SigningError::from_source(format!("Invalid public key: {e}")))?;
-        self.verify_signed_bytes(&signing_bytes, &proof.signature, &public_key)
-            .await
+        ArcVerifier.verify_validator_proof(proof).await
     }
 }
 
 #[async_trait]
 impl SigningProvider<ArcContext> for RemoteSigningProvider {
-    async fn sign_bytes(&self, bytes: &[u8]) -> Result<ConsensusSignature, SigningError> {
-        let signature_bytes = self
-            .client
-            .sign_message(bytes)
-            .await
-            .map_err(SigningError::from_source)?;
+    async fn sign_proposal_parts(
+        &self,
+        hash: &[u8],
+        height: Height,
+        round: Round,
+    ) -> Result<Option<ConsensusSignature>, SigningError> {
+        let metadata = SigningMetadata::ProposalParts(watermark_tuple(height, round)?);
 
-        bytes_to_signature(&signature_bytes)
+        self.sign_refusable(hash, metadata).await
     }
 
+    /// Verification is local — it needs only the public key, so it never involves
+    /// the remote signer.
     async fn verify_signed_bytes(
         &self,
         bytes: &[u8],
@@ -248,6 +383,126 @@ impl SigningProvider<ArcContext> for RemoteSigningProvider {
                 })
                 .is_ok(),
         ))
+    }
+}
+
+#[cfg(test)]
+mod metadata_derivation {
+    use super::*;
+
+    use arc_consensus_types::{Address, BlockHash, Value, ValueId};
+    use malachitebft_core_types::NilOrVal;
+
+    fn vote(typ: VoteType, height: u64, round: u32) -> Vote {
+        let value = NilOrVal::Val(ValueId::new(BlockHash::repeat_byte(0xAB)));
+        let address = Address::repeat_byte(0x01);
+
+        match typ {
+            VoteType::Prevote => {
+                Vote::new_prevote(Height::new(height), Round::new(round), value, address)
+            }
+            VoteType::Precommit => {
+                Vote::new_precommit(Height::new(height), Round::new(round), value, address)
+            }
+        }
+    }
+
+    /// Prevote and precommit have independent watermarks, so transposing these two
+    /// arms would make the signer answer a validator's own precommit at a tuple it
+    /// already prevoted with `WatermarkViolation` — equivocating against itself.
+    #[test]
+    fn vote_kinds_are_never_interchanged() {
+        let prevote = metadata_for_vote(&vote(VoteType::Prevote, 9, 2)).expect("valid vote");
+        let precommit = metadata_for_vote(&vote(VoteType::Precommit, 9, 2)).expect("valid vote");
+
+        assert!(matches!(prevote, SigningMetadata::Prevote(_)));
+        assert!(matches!(precommit, SigningMetadata::Precommit(_)));
+    }
+
+    #[test]
+    fn vote_metadata_takes_the_tuple_from_the_vote() {
+        let metadata = metadata_for_vote(&vote(VoteType::Prevote, 12, 4)).expect("valid vote");
+        let tuple = metadata.tuple().expect("prevote is watermarked");
+
+        assert_eq!(tuple.height(), 12);
+        assert_eq!(tuple.round(), 4);
+    }
+
+    #[test]
+    fn proposal_metadata_takes_the_tuple_from_the_proposal() {
+        let proposal = Proposal::new(
+            Height::new(15),
+            Round::new(0),
+            Value::new(BlockHash::repeat_byte(0xCD)),
+            Round::Nil,
+            Address::repeat_byte(0x02),
+        );
+
+        let metadata = metadata_for_proposal(&proposal).expect("valid proposal");
+        let tuple = metadata.tuple().expect("proposal is watermarked");
+
+        assert!(matches!(metadata, SigningMetadata::Proposal(_)));
+        assert_eq!(tuple.height(), 15);
+        assert_eq!(tuple.round(), 0);
+    }
+
+    #[test]
+    fn a_nil_round_cannot_be_watermarked() {
+        // Reached only if a caller bypasses `to_sign_bytes`, whose assert fires
+        // first on the real signing paths.
+        let mut nil_round_vote = vote(VoteType::Prevote, 9, 0);
+        nil_round_vote.round = Round::Nil;
+
+        assert!(metadata_for_vote(&nil_round_vote).is_err());
+    }
+}
+
+#[cfg(test)]
+mod refusal_mapping {
+    use super::*;
+
+    #[test]
+    fn every_watermark_code_resolves_to_a_refusal() {
+        // The signer answered, and declined. Consensus abstains for the round rather
+        // than failing the actor, so each of these must be `Ok(None)` and not an error.
+        for error in [
+            RemoteSigningError::WatermarkStale("below watermark".into()),
+            RemoteSigningError::WatermarkViolation("conflicting message".into()),
+            RemoteSigningError::OtherReplicaSigned("other node signed".into()),
+        ] {
+            let rendered = error.to_string();
+            let outcome = refusal_or_failure::<ConsensusSignature>(error);
+
+            assert!(
+                matches!(outcome, Ok(None)),
+                "{rendered} is a refusal, not a failure"
+            );
+        }
+    }
+
+    #[test]
+    fn a_signer_failure_is_not_a_refusal() {
+        // `WatermarkIndeterminate` is the trap: it names the watermark but classifies
+        // transient, because the signer gave no answer to abstain on.
+        for error in [
+            RemoteSigningError::Timeout("slow".into()),
+            RemoteSigningError::ServiceUnavailable("down".into()),
+            RemoteSigningError::WatermarkIndeterminate("no verdict".into()),
+            RemoteSigningError::WatermarkUnconfirmed {
+                retries: 3,
+                detail: "still unknown".into(),
+            },
+            RemoteSigningError::Configuration("bad endpoint".into()),
+            RemoteSigningError::Authentication("denied".into()),
+        ] {
+            let rendered = error.to_string();
+            let outcome = refusal_or_failure::<ConsensusSignature>(error);
+
+            assert!(
+                outcome.is_err(),
+                "{rendered} is a signer failure and must stay an error"
+            );
+        }
     }
 }
 
@@ -358,15 +613,10 @@ mod integration_tests {
         let config = RemoteSigningConfig::new("http://localhost:9999".to_string());
         let result = RemoteSigningProvider::new(config).await;
 
-        // With lazy connection, provider creation may succeed but operations will fail.
-        // If it failed outright, that is also acceptable.
-        if let Ok(provider) = result {
-            let public_key_result = provider.public_key().await;
-            assert!(
-                public_key_result.is_err(),
-                "Public key retrieval should fail with bad endpoint"
-            );
-        }
+        assert!(
+            result.is_err(),
+            "provider creation must validate the signer"
+        );
     }
 
     #[tokio::test]
@@ -377,7 +627,7 @@ mod integration_tests {
             .expect("Failed to create provider");
 
         let provider_config = provider.config();
-        assert_eq!(provider_config.endpoint, "http://0.0.0.0:10340");
+        assert_eq!(provider_config.endpoint, "http://127.0.0.1:10340");
     }
 
     #[tokio::test]
@@ -399,7 +649,7 @@ mod integration_tests {
     async fn public_key_caching() {
         let provider = create_provider().await.expect("Failed to create provider");
 
-        // First call should fetch from external service
+        // Construction fetches the key, so subsequent calls use the cache.
         let public_key1 = provider.public_key().await.unwrap();
 
         // Second call should use cache (we can't directly verify this in integration test,
@@ -428,7 +678,11 @@ mod integration_tests {
 
         let message = b"test message for validation";
 
-        let signature_bytes = provider.client.sign_message(message).await.unwrap();
+        let signature_bytes = provider
+            .client
+            .sign_message(message, SigningMetadata::ValidatorProof)
+            .await
+            .unwrap();
         let signature = bytes_to_signature(&signature_bytes).expect("Invalid signature");
 
         assert!(
@@ -487,7 +741,11 @@ mod integration_tests {
 
         // Use the client's async method through runtime
         let signature = rt
-            .block_on(provider.client.sign_message(message))
+            .block_on(
+                provider
+                    .client
+                    .sign_message(message, SigningMetadata::ValidatorProof),
+            )
             .expect("Failed to sign message");
 
         assert!(!signature.is_empty(), "Signature should not be empty");
@@ -510,7 +768,12 @@ mod integration_tests {
         let message = b"test message for validation";
 
         let signature_bytes = rt
-            .block_on(async { provider.client.sign_message(message).await })
+            .block_on(async {
+                provider
+                    .client
+                    .sign_message(message, SigningMetadata::ValidatorProof)
+                    .await
+            })
             .expect("Failed to sign message");
 
         let signature = bytes_to_signature(&signature_bytes).expect("Invalid signature");
@@ -536,7 +799,12 @@ mod integration_tests {
         let message = b"test message";
 
         let signature_bytes = rt
-            .block_on(async { provider.client.sign_message(message).await })
+            .block_on(async {
+                provider
+                    .client
+                    .sign_message(message, SigningMetadata::ValidatorProof)
+                    .await
+            })
             .expect("Failed to sign message");
 
         assert_eq!(signature_bytes.len(), 64, "Signature should be 64 bytes");
@@ -565,7 +833,10 @@ mod integration_tests {
                 thread::spawn(move || {
                     let message = format!("test message {i}");
                     rt_handle.block_on(async move {
-                        provider_clone.client.sign_message(message.as_bytes()).await
+                        provider_clone
+                            .client
+                            .sign_message(message.as_bytes(), SigningMetadata::ValidatorProof)
+                            .await
                     })
                 })
             })
@@ -604,7 +875,11 @@ mod integration_tests {
             validator_address: Address::new([2u8; 20]),
             extension: None,
         };
-        let signed_vote = provider.sign_vote(vote).await.unwrap();
+        let signed_vote = provider
+            .sign_vote(vote)
+            .await
+            .unwrap()
+            .expect("the mock signer does not refuse");
         let result = provider
             .verify_signed_vote(&signed_vote.message, &signed_vote.signature, &public_key)
             .await
@@ -619,7 +894,11 @@ mod integration_tests {
             pol_round: Round::Nil,
             validator_address: Address::new([4u8; 20]),
         };
-        let signed_proposal = provider.sign_proposal(proposal).await.unwrap();
+        let signed_proposal = provider
+            .sign_proposal(proposal)
+            .await
+            .unwrap()
+            .expect("the mock signer does not refuse");
         let result = provider
             .verify_signed_proposal(
                 &signed_proposal.message,
@@ -630,9 +909,13 @@ mod integration_tests {
             .unwrap();
         assert!(result.is_valid());
 
-        // Raw bytes
+        // Proposal-parts hash
         let bytes = b"test message";
-        let signature = provider.sign_bytes(bytes).await.unwrap();
+        let signature = provider
+            .sign_proposal_parts(bytes, Height::new(1), Round::new(0))
+            .await
+            .unwrap()
+            .expect("the mock signer does not refuse");
         let result = provider
             .verify_signed_bytes(bytes, &signature, &public_key)
             .await

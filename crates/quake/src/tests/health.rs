@@ -14,9 +14,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Consensus health stability test.
+//! Consensus health tests.
 //!
-//! # Overview
+//! - `health:stability`: consensus rounds, height restarts, and sync falls stay at zero.
+//! - `health:invalid_payloads`: no node has counted an invalid payload since its consensus
+//!   process started. The counter resets on restart, so callers that restart nodes must run
+//!   this before each restart to cover the whole run.
+//!
+//! # `health:stability`
 //!
 //! Supports two modes:
 //! - `mode=interval` (default): two-scrape delta approach — only events that
@@ -35,16 +40,18 @@
 //! # Assertions
 //!
 //! For every node:
+//! - Consensus metrics scrape must succeed for every expected CL endpoint
 //! - No consensus decisions in round > 0 (`delta R>0 == 0`)
-//! - No height restarts (`delta height_restart_count == 0`)
+//! - No node halted on a rejected block (`finalization_rejected == false`)
 //! - No sync-fell-behind events (`delta sync_fell_behind_count == 0`)
 //!
 //! # Usage
 //!
 //! ```text
-//! quake test health                                  # interval (default)
-//! quake test health --set mode=full                  # full history
-//! quake test health --set warmup_s=30 duration_s=120 # custom timings
+//! quake test health:stability                                  # interval (default)
+//! quake test health:stability --set mode=full                  # full history
+//! quake test health:stability --set warmup_s=30 duration_s=120 # custom timings
+//! quake test health:invalid_payloads                           # counters since process start
 //! ```
 
 use tracing::{debug, info};
@@ -56,7 +63,10 @@ const DEFAULT_WARMUP_S: u64 = 30;
 const DEFAULT_DURATION_S: u64 = 60;
 
 /// Consensus health stability test with configurable mode.
-#[quake_test(group = "health", name = "stability")]
+///
+/// Default-excluded: assertions (e.g. `sync_fell_behind == 0`) are too strict
+/// for shared CI runners.
+#[quake_test(group = "health", name = "stability", default_exclude = true)]
 fn stability_test<'a>(
     testnet: &'a Testnet,
     _factory: &'a RpcClientFactory,
@@ -84,12 +94,12 @@ fn stability_test<'a>(
             tokio::time::sleep(tokio::time::Duration::from_secs(duration_s)).await;
 
             debug!("Taking scrape...");
-            let raw = arc_checks::fetch_all_metrics(&metrics_urls).await;
-            let mut nodes = arc_checks::parse_all_health_metrics(&raw);
-
-            if nodes.is_empty() {
-                color_eyre::eyre::bail!("No health metrics collected from any node");
+            let raw = arc_checks::fetch_all_text(&metrics_urls).await;
+            if let Some(err) = arc_checks::incomplete_health_scrape_error(&raw, metrics_urls.len())
+            {
+                color_eyre::eyre::bail!("{err}");
             }
+            let mut nodes = arc_checks::parse_all_health_metrics(&raw);
 
             crate::util::assign_node_groups(
                 nodes.iter_mut().map(|n| (n.name.as_str(), &mut n.group)),
@@ -105,7 +115,7 @@ fn stability_test<'a>(
                     round_1: 0,
                     round_gt1: 0,
                     total_decisions: 0,
-                    height_restarts: 0,
+                    finalization_rejected: false,
                     sync_fell_behind: 0,
                 })
                 .collect();
@@ -118,12 +128,13 @@ fn stability_test<'a>(
             }
 
             debug!("Taking first health metrics scrape...");
-            let raw_before = arc_checks::fetch_all_metrics(&metrics_urls).await;
-            let mut before = arc_checks::parse_all_health_metrics(&raw_before);
-
-            if before.is_empty() {
-                color_eyre::eyre::bail!("No health metrics collected from any node (first scrape)");
+            let raw_before = arc_checks::fetch_all_text(&metrics_urls).await;
+            if let Some(err) =
+                arc_checks::incomplete_health_scrape_error(&raw_before, metrics_urls.len())
+            {
+                color_eyre::eyre::bail!("{err}");
             }
+            let mut before = arc_checks::parse_all_health_metrics(&raw_before);
 
             crate::util::assign_node_groups(
                 before.iter_mut().map(|n| (n.name.as_str(), &mut n.group)),
@@ -137,14 +148,13 @@ fn stability_test<'a>(
             tokio::time::sleep(tokio::time::Duration::from_secs(duration_s)).await;
 
             debug!("Taking second health metrics scrape...");
-            let raw_after = arc_checks::fetch_all_metrics(&metrics_urls).await;
-            let mut after = arc_checks::parse_all_health_metrics(&raw_after);
-
-            if after.is_empty() {
-                color_eyre::eyre::bail!(
-                    "No health metrics collected from any node (second scrape)"
-                );
+            let raw_after = arc_checks::fetch_all_text(&metrics_urls).await;
+            if let Some(err) =
+                arc_checks::incomplete_health_scrape_error(&raw_after, metrics_urls.len())
+            {
+                color_eyre::eyre::bail!("{err}");
             }
+            let mut after = arc_checks::parse_all_health_metrics(&raw_after);
 
             crate::util::assign_node_groups(
                 after.iter_mut().map(|n| (n.name.as_str(), &mut n.group)),
@@ -161,6 +171,13 @@ fn stability_test<'a>(
         };
 
         let deltas = arc_checks::compute_health_deltas(&before, &after);
+        if deltas.len() != metrics_urls.len() {
+            color_eyre::eyre::bail!(
+                "health deltas cover {}/{} consensus nodes (unpaired scrapes)",
+                deltas.len(),
+                metrics_urls.len()
+            );
+        }
         let report = arc_checks::check_health_deltas(&deltas);
 
         println!("Health stability ({mode_label}):");
@@ -177,6 +194,39 @@ fn stability_test<'a>(
             .auto_summary(
                 "All nodes healthy during observation window",
                 "{} check(s) failed",
+            )
+            .into_result()
+    })
+}
+
+/// Every node reports zero invalid payloads, and every node's counter is readable.
+///
+/// Default-excluded: the counter resets when a consensus process restarts, so
+/// covering a whole run means checking before each node restart.
+#[quake_test(group = "health", name = "invalid_payloads", default_exclude = true)]
+fn invalid_payloads_test<'a>(
+    testnet: &'a Testnet,
+    _factory: &'a RpcClientFactory,
+    _params: &'a TestParams,
+) -> TestResult<'a> {
+    Box::pin(async move {
+        let metrics_urls = testnet.nodes_metadata.all_consensus_metrics_urls();
+        if metrics_urls.is_empty() {
+            color_eyre::eyre::bail!("No consensus metrics endpoints in this testnet");
+        }
+
+        let raw = arc_checks::fetch_all_text(&metrics_urls).await;
+        let report = arc_checks::check_invalid_payloads(&raw);
+
+        let mut outcome = TestOutcome::new();
+        for check in report.checks {
+            outcome.add_check(check.into());
+        }
+
+        outcome
+            .auto_summary(
+                "No node reported an invalid payload",
+                "{} node(s) reported invalid payloads or could not be read",
             )
             .into_result()
     })

@@ -133,6 +133,41 @@ describe('NativeFiatToken upgrade simulation', () => {
 
         console.log('Upgrade + Mint + Transfer simulation passed')
       })
+
+      it('should revert blacklist(owner) with the owner-guard message', async () => {
+        const { client } = await clients()
+        const proxyAdmin = genesisConfig.NativeFiatToken.proxy.admin
+        const owner = genesisConfig.NativeFiatToken.owner
+        const blacklister = genesisConfig.NativeFiatToken.blacklister
+
+        const result = await client.simulateBlocks({
+          blocks: [
+            {
+              calls: [
+                {
+                  account: proxyAdmin,
+                  to: PROXY_ADDRESS,
+                  abi: parseAbi(['function upgradeTo(address)']),
+                  functionName: 'upgradeTo',
+                  args: [newImplementation],
+                },
+                {
+                  account: blacklister,
+                  to: PROXY_ADDRESS,
+                  abi: parseAbi(['function blacklist(address)']),
+                  functionName: 'blacklist',
+                  args: [owner],
+                },
+              ],
+            },
+          ],
+        })
+
+        const calls = result[0].calls
+        expect(calls[0].status).to.equal('success', 'Upgrade failed')
+        expect(calls[1].status).to.equal('failure', 'blacklist(owner) should revert')
+        expect(calls[1].error?.message).to.contain('cannot blacklist owner')
+      })
     },
   )
 })

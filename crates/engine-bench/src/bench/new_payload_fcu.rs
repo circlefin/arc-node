@@ -26,9 +26,10 @@ use super::{
 use crate::cli::NewPayloadFcuArgs;
 use alloy_rpc_types_eth::BlockNumberOrTag;
 use arc_eth_engine::{
-    json_structures::ExecutionBlock, rpc::ethereum_rpc::EthereumRPC,
-    ENGINE_FORKCHOICE_UPDATED_TIMEOUT, ENGINE_NEW_PAYLOAD_TIMEOUT,
+    json_structures::ExecutionBlock, ENGINE_FORKCHOICE_UPDATED_TIMEOUT, ENGINE_NEW_PAYLOAD_TIMEOUT,
 };
+
+use crate::rpc::ethereum_rpc::EthereumRPC;
 use eyre::{bail, Context};
 use std::time::Instant;
 use tracing::info;
@@ -65,11 +66,11 @@ pub async fn run(args: NewPayloadFcuArgs) -> eyre::Result<()> {
     let mut cumulative_txs = 0_u64;
 
     while let Some(payload) = payload_fixture.next_payload()? {
-        let block_hash = payload.payload_inner.payload_inner.block_hash;
-        let parent_hash = payload.payload_inner.payload_inner.parent_hash;
-        let tx_count = payload.payload_inner.payload_inner.transactions.len() as u64;
-        let gas_used = payload.payload_inner.payload_inner.gas_used;
-        let block_number = payload.payload_inner.payload_inner.block_number;
+        let block_hash = payload.block_hash();
+        let parent_hash = payload.parent_hash();
+        let tx_count = payload.transactions().len() as u64;
+        let gas_used = payload.gas_used();
+        let block_number = payload.execution_block_number();
 
         let start = Instant::now();
         let status = engine

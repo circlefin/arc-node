@@ -23,16 +23,20 @@ alloy-rpc-types-trace.workspace = true
 alloy-serde.workspace = true
 alloy-signer-local.workspace = true
 alloy-sol-types.workspace = true
+arc-consensus-types = { path = "../types" }
 arc-evm-node = { path = "../evm-node" }
 # Arc crates
 arc-execution-config = { path = "../execution-config", features = ["test-utils"] }
+arc-execution-payload.workspace = true
 arc-execution-txpool = { path = "../execution-txpool" }
+arc-precompiles.workspace = true
 
 # Error handling
 eyre.workspace = true
 futures-util.workspace = true
 jsonrpsee = { workspace = true, features = ["http-client"] }
 reth-chainspec.workspace = true
+reth-db-api.workspace = true
 
 # Reth test utilities
 reth-e2e-test-utils.workspace = true
@@ -57,7 +61,13 @@ tokio = { workspace = true, features = ["full"] }
 tracing.workspace = true
 
 [dev-dependencies]
+alloy-signer.workspace = true
+arc-execution-validation = { path = "../execution-validation" }
 arc-precompiles = { path = "../precompiles", features = ["integration", "test-utils"] }
+arc-primitives.workspace = true
+arc-shared = { workspace = true, features = ["test-utils"] }
+reth-execution-cache.workspace = true
+reth-node-metrics.workspace = true
 reth-tracing.workspace = true
 revm-bytecode.workspace = true
 rstest.workspace = true

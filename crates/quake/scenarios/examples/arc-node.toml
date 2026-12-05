@@ -15,12 +15,12 @@
 #
 # Pruning profiles:
 #   - Validators: --minimal preset + bodies.distance=100 for short test runs
-#   - full-p2p:   default (archive) — serves as follow target and tx forwarder
+#   - full-p2p:   default (archive) — serves as follow target and transaction relay
 #   - snapshot:   --full preset + bodies.distance=100 (serves queries + snapshots)
 #   - arc-node:   --full preset + bodies.distance=100 (serves RPC queries after recovery)
 #
 # bodies.distance=100 gives ~50s at 0.5s blocks — enough for snapshot operations.
-# Production would use the preset default (237600 / ~33hr).
+# Preset defaults: --minimal uses 10064 (~1.4hr); --full uses 237600 (~33hr).
 
 # Global defaults: --minimal preset with short bodies retention for testing
 el.config.prune.preset = "minimal"
@@ -42,8 +42,8 @@ el.config.tx_propagation_policy = "Trusted"
 
 # full-p2p is the only externally-exposed node; narrow the RPC surface to
 # the safe set for MEV protection. Pending-tx hiding is the default, so no
-# explicit flag is needed. arc-node forwards transactions here via
-# --rpc.forwarder.
+# explicit flag is needed. arc-node relays transactions here via
+# --arc.tx.relays.
 [nodes.full-p2p]
 el.config.tx_propagation_policy = "Trusted"
 el.config.http.api = ["eth", "net", "web3"]
@@ -57,11 +57,11 @@ el.config.prune.preset = "full"
 
 # RPC follow node — quake starts it at block 11, script stops it immediately,
 # restores from snapshot, then restarts via docker compose.
-# Transactions submitted to arc-node are forwarded to full-p2p via --rpc.forwarder.
+# Transactions submitted to arc-node are relayed to full-p2p via --arc.tx.relays.
 [nodes.arc-node]
 follow = true
 start_at = 11
 follow_endpoints = ["full-p2p"]
 el.config.trusted_peers = []
 el.config.prune.preset = "full"
-el.config.rpc.forwarder = "http://full-p2p_el:8545"
+el.config.arc.tx.relays = ["http://full-p2p_el:8545"]

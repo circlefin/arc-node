@@ -22,13 +22,16 @@
 pub mod client;
 pub mod config;
 pub mod error;
+pub mod metadata;
 pub mod metrics;
+pub mod proto;
 pub mod provider;
 
 // Re-export the main types for easy access
+pub use arc_consensus_types::config::SignerProtocolVersion;
 pub use client::RemoteSignerClient;
 pub use config::{RemoteSigningConfig, RetryConfig};
-pub use error::RemoteSigningError;
+pub use error::{RemoteSigningError, SignerFailureClass};
 pub use metrics::RemoteSigningMetrics;
 pub use provider::RemoteSigningProvider;
 

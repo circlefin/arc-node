@@ -14,6 +14,7 @@ byzantine = [
     "malachitebft-app-channel/byzantine",
     "dep:malachitebft-engine-byzantine",
 ]
+payload-v1 = []
 pprof = ["dep:pprof_hyper_server"]
 
 # allocator
@@ -39,6 +40,7 @@ arc-node-consensus-cli.workspace = true
 arc-shared.workspace = true
 arc-signer.workspace = true
 arc-version.workspace = true
+async-trait.workspace = true
 atomic-time.workspace = true
 axum = { workspace = true, features = ["macros"] }
 backon.workspace = true
@@ -62,16 +64,20 @@ malachitebft-peer.workspace = true
 malachitebft-sync.workspace = true
 multihash.workspace = true
 oneline-eyre.workspace = true
+parking_lot.workspace = true
 pprof_hyper_server = { version = "0.2", features = ["pprof"], optional = true }
+prometheus-client.workspace = true
 ractor.workspace = true
 rand.workspace = true
 redb.workspace = true
-reqwest = { workspace = true, features = ["json"] }
+reqwest = { workspace = true, features = ["json", "rustls", "stream"] }
 schnellru.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 serde_with = { workspace = true, features = ["macros", "base64"] }
+sha2.workspace = true
 sha3.workspace = true
+strum = { workspace = true, features = ["derive"] }
 thiserror.workspace = true
 tokio.workspace = true
 tokio-tungstenite.workspace = true
@@ -85,27 +91,35 @@ tower-http = { workspace = true, features = [
 ] }
 tracing.workspace = true
 url.workspace = true
+zstd.workspace = true
 
 [dev-dependencies]
+alloy-eips = { workspace = true }
 alloy-primitives = { workspace = true }
 alloy-rpc-types-engine = { workspace = true, features = ["arbitrary"] }
 arbitrary = { workspace = true }
 arc-consensus-db = { workspace = true, features = ["mock"] }
 arc-consensus-types = { workspace = true, features = ["arbitrary"] }
 arc-eth-engine = { workspace = true, features = ["mocks"] }
+arc-shared = { workspace = true, features = ["test-utils"] }
 assert_cmd = "2.0"
 brotli = "8"
 flate2 = "1"
+goldie.workspace = true
+libp2p-gossipsub = { workspace = true }
 malachitebft-network = { workspace = true }
 malachitebft-peer = { workspace = true, features = ["rand"] }
 mockall = { workspace = true }
 predicates = "3.0"
 proptest = { workspace = true }
 reqwest = { workspace = true, features = ["json"] }
+rstest = { workspace = true }
 serial_test = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
-zstd = "0.13"
+tonic = { workspace = true }
+wiremock = { workspace = true }
+zstd = { workspace = true }
 
 [lints]
 workspace = true

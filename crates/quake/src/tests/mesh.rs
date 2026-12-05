@@ -112,7 +112,7 @@ pub(crate) fn categorize_node(
         return NodeCategory::Excluded;
     }
 
-    // Check consensus_enabled from node metadata (already resolved from cl_config)
+    // Metadata reports consensus as disabled for no_consensus and follow nodes.
     let name = node_name.to_string();
     if let Some(metadata) = testnet.nodes_metadata.get(&name) {
         if !metadata.consensus_enabled {

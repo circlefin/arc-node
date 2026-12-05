@@ -17,13 +17,15 @@
 //! Arc transaction validator implementation with blocklist and addresses denylist support
 
 use crate::error::ArcTransactionValidatorError;
-use alloy_primitives::{Address, TxHash};
+use alloy_primitives::{Address, TxHash, TxKind, U256};
 use arc_execution_config::addresses_denylist::AddressesDenylistConfig;
 use arc_execution_validation::{is_denylisted, DenylistError};
 use arc_precompiles::{
     native_coin_control::{compute_is_blocklisted_storage_slot, UNBLOCKLISTED_STATUS},
     NATIVE_COIN_CONTROL_ADDRESS,
 };
+use arc_primitives::SYSTEM_TX_TYPE;
+use arc_shared::metrics::blocklist::record_blocklist_rejection;
 use arc_shared::metrics::denylist::record_denylist_rejection;
 use parking_lot::RwLock;
 use reth_chainspec::{ChainSpecProvider, EthereumHardforks};
@@ -32,9 +34,9 @@ use reth_evm::ConfigureEvm;
 use reth_primitives_traits::{BlockTy, SealedBlock};
 use reth_provider::StateProviderFactory;
 use reth_storage_api::errors::provider::ProviderResult;
-use reth_storage_api::AccountInfoReader;
 use reth_storage_api::BlockNumReader;
 use reth_storage_api::StateProvider;
+use reth_storage_api::StateProviderBox;
 use reth_transaction_pool::{
     error::InvalidPoolTransactionError, EthPoolTransaction, TransactionOrigin,
     TransactionValidationOutcome, TransactionValidator,
@@ -190,28 +192,74 @@ where
     Tx: EthPoolTransaction,
     Evm: ConfigureEvm,
 {
-    /// Validates a single transaction.
-    ///
-    /// This behaves the same as [`ArcTransactionValidator::validate_one_with_state`], but creates
-    /// a new state provider internally.
+    /// Validates a single transaction against the latest state.
     pub async fn validate_one(
         &self,
         origin: TransactionOrigin,
         transaction: Tx,
     ) -> TransactionValidationOutcome<Tx> {
-        self.validate_one_with_state(origin, transaction, &mut None)
+        let mut state: Option<StateProviderBox> = None;
+        self.validate_one_with_state(origin, transaction, &mut state)
             .await
     }
 
-    /// Validates a single transaction with a provided state provider.
-    /// This behaves the same as [`EthTransactionValidator::validate_one_with_state`], but in
-    /// addition applies blocklist and addresses denylist checks:
+    /// Validates a single transaction, reusing the provider in `state` when it is populated and
+    /// otherwise opening one on the latest state and storing it there.
+    ///
+    /// The slot holds a [`StateProviderBox`] rather than the `dyn AccountInfoReader` upstream
+    /// erases to, because the blocklist and denylist checks read storage slots.
     pub async fn validate_one_with_state(
         &self,
         origin: TransactionOrigin,
         transaction: Tx,
-        state: &mut Option<Box<dyn AccountInfoReader + Send>>,
+        state: &mut Option<StateProviderBox>,
     ) -> TransactionValidationOutcome<Tx> {
+        self.validate_one_with_provider(origin, transaction, state, || self.inner.client().latest())
+    }
+
+    /// Validates a batch of transactions against a single head, so the balances and nonces
+    /// recorded for the batch are mutually consistent.
+    fn validate_batch(
+        &self,
+        transactions: impl IntoIterator<Item = (TransactionOrigin, Tx)>,
+    ) -> Vec<TransactionValidationOutcome<Tx>> {
+        let mut state: Option<StateProviderBox> = None;
+        self.validate_batch_with_provider(transactions, &mut state, || self.inner.client().latest())
+    }
+
+    /// Validates all given transactions against the provider in `state`, opening one via
+    /// `state_provider` only if the slot is empty.
+    fn validate_batch_with_provider<P, F>(
+        &self,
+        transactions: impl IntoIterator<Item = (TransactionOrigin, Tx)>,
+        state: &mut Option<P>,
+        state_provider: F,
+    ) -> Vec<TransactionValidationOutcome<Tx>>
+    where
+        P: StateProvider,
+        F: Fn() -> ProviderResult<P>,
+    {
+        transactions
+            .into_iter()
+            .map(|(origin, transaction)| {
+                self.validate_one_with_provider(origin, transaction, state, &state_provider)
+            })
+            .collect()
+    }
+
+    /// Validates a single transaction using the provider cached in `state`, falling back to
+    /// `state_provider` to open one when the slot is empty.
+    fn validate_one_with_provider<P, F>(
+        &self,
+        origin: TransactionOrigin,
+        transaction: Tx,
+        maybe_state: &mut Option<P>,
+        state_provider: F,
+    ) -> TransactionValidationOutcome<Tx>
+    where
+        P: StateProvider,
+        F: FnOnce() -> ProviderResult<P>,
+    {
         // ✅ invalid tx list pre-check: refuse tx by hash immediately
         if let Some(invalid_tx_list) = &self.invalid_tx_list {
             if invalid_tx_list.contains(transaction.hash()) {
@@ -229,6 +277,15 @@ where
                     ),
                 );
             }
+        }
+
+        if transaction.ty() == SYSTEM_TX_TYPE {
+            return TransactionValidationOutcome::Invalid(
+                transaction,
+                InvalidPoolTransactionError::other(
+                    ArcTransactionValidatorError::SystemTransactionError,
+                ),
+            );
         }
 
         if let Err(err) = self.inner.validate_stateless(origin, &transaction) {
@@ -261,86 +318,87 @@ where
             );
         }
 
-        match self.inner.client().latest() {
-            Ok(state_provider) => {
-                match self.check_for_blocklisted_addresses(&transaction, &state_provider) {
-                    Ok(Some(address)) => {
-                        info!(
-                            "Rejecting {:?} transaction {} - blocklisted address: {}",
-                            origin,
-                            transaction.hash(),
-                            address
-                        );
-                        return TransactionValidationOutcome::Invalid(
-                            transaction,
-                            InvalidPoolTransactionError::other(
-                                ArcTransactionValidatorError::BlocklistedError,
-                            ),
-                        );
-                    }
-                    Ok(None) => {}
-                    Err(err) => {
-                        warn!(
-                            %err,
-                            "blocklist storage read failed — rejecting transaction"
-                        );
-                        return TransactionValidationOutcome::Error(
-                            *transaction.hash(),
-                            Box::new(err),
-                        );
-                    }
+        // A failed open leaves the slot empty so the next transaction retries, rather than one
+        // transient error failing the batch; every transaction that is validated shares one head.
+        if maybe_state.is_none() {
+            match state_provider() {
+                Ok(new_state) => *maybe_state = Some(new_state),
+                Err(err) => {
+                    return TransactionValidationOutcome::Error(*transaction.hash(), Box::new(err))
                 }
-
-                // check if transaction's to/from addresses are denylisted
-                match self.check_for_denylisted_addresses(&transaction, &state_provider) {
-                    Ok(Some(address)) => {
-                        record_denylist_rejection();
-                        warn!(
-                            origin = ?origin,
-                            address = %address,
-                            reason = "denylisted",
-                            location = "mempool",
-                            "transaction rejected due to denylisted address"
-                        );
-                        return TransactionValidationOutcome::Invalid(
-                            transaction,
-                            InvalidPoolTransactionError::other(
-                                ArcTransactionValidatorError::DenylistedAddressError(address),
-                            ),
-                        );
-                    }
-                    Ok(None) => {}
-                    Err(err) => {
-                        return TransactionValidationOutcome::Error(
-                            *transaction.hash(),
-                            Box::new(err),
-                        );
-                    }
-                };
-
-                let outcome = self
-                    .inner
-                    .validate_stateful(origin, transaction, &state_provider);
-
-                // Store the provider for reuse across subsequent validations.
-                *state = Some(Box::new(state_provider));
-                outcome
             }
-            Err(err) => TransactionValidationOutcome::Error(*transaction.hash(), Box::new(err)),
         }
+        let state = maybe_state.as_ref().expect("provider is set");
+
+        match self.check_for_blocklisted_addresses(&transaction, state) {
+            Ok(Some(address)) => {
+                record_blocklist_rejection();
+                info!(
+                    "Rejecting {:?} transaction {} - blocklisted address: {}",
+                    origin,
+                    transaction.hash(),
+                    address
+                );
+                return TransactionValidationOutcome::Invalid(
+                    transaction,
+                    InvalidPoolTransactionError::other(
+                        ArcTransactionValidatorError::BlocklistedError,
+                    ),
+                );
+            }
+            Ok(None) => {}
+            Err(err) => {
+                warn!(
+                    %err,
+                    "blocklist storage read failed — rejecting transaction"
+                );
+                return TransactionValidationOutcome::Error(*transaction.hash(), Box::new(err));
+            }
+        }
+
+        // check if transaction's to/from addresses are denylisted
+        match self.check_for_denylisted_addresses(&transaction, state) {
+            Ok(Some(address)) => {
+                record_denylist_rejection();
+                warn!(
+                    origin = ?origin,
+                    address = %address,
+                    reason = "denylisted",
+                    location = "mempool",
+                    "transaction not selected due to denylisted address"
+                );
+                return TransactionValidationOutcome::Invalid(
+                    transaction,
+                    InvalidPoolTransactionError::other(
+                        ArcTransactionValidatorError::DenylistedAddressError(address),
+                    ),
+                );
+            }
+            Ok(None) => {}
+            Err(err) => {
+                return TransactionValidationOutcome::Error(*transaction.hash(), Box::new(err));
+            }
+        };
+
+        self.inner.validate_stateful(origin, transaction, state)
     }
 
     /// If the transaction has a denylisted address, returns Ok(Some(address)); otherwise Ok(None).
     /// If an error occurs, returns Err(boxed TransactionValidationOutcome).
+    ///
+    /// Checks only authorities whose authorization applies on this chain (chain ID 0 or local),
+    /// matching the authorities the inner pool validator tracks.
     fn check_for_denylisted_addresses(
         &self,
         transaction: &Tx,
         state_provider: &dyn StateProvider,
     ) -> ProviderResult<Option<Address>> {
+        let chain_id = U256::from(self.inner.chain_id());
         let auth_authorities: Vec<Address> = transaction
             .authorization_list()
             .into_iter()
             .flatten()
+            .filter(|auth| auth.chain_id().is_zero() || auth.chain_id() == &chain_id)
             .filter_map(|auth| auth.recover_authority().ok())
             .collect();
 
@@ -360,7 +418,8 @@ where
     }
 
     /// Returns Ok(Some(address)) if any checked address is blocklisted, Ok(None) if all clear.
-    /// Checks the sender unconditionally and the recipient only for value-bearing transactions.
+    /// Checks the sender unconditionally and the value recipient only for value-bearing
+    /// transactions: the `to` address of a call, or the address a contract creation deploys to.
     fn check_for_blocklisted_addresses(
         &self,
         transaction: &Tx,
@@ -368,8 +427,12 @@ where
     ) -> ProviderResult<Option<Address>> {
         let has_value = !transaction.value().is_zero();
 
-        let addresses =
-            std::iter::once(transaction.sender()).chain(transaction.to().filter(|_| has_value));
+        let recipient = has_value.then(|| match transaction.kind() {
+            TxKind::Call(to) => to,
+            TxKind::Create => transaction.sender().create(transaction.nonce()),
+        });
+
+        let addresses = std::iter::once(transaction.sender()).chain(recipient);
 
         for address in addresses {
             if self.is_address_blocklisted(address, state_provider)? {
@@ -420,6 +483,14 @@ where
         self.validate_one(origin, transaction).await
     }
 
+    async fn validate_transactions(
+        &self,
+        transactions: impl IntoIterator<Item = (TransactionOrigin, Self::Transaction), IntoIter: Send>
+            + Send,
+    ) -> Vec<TransactionValidationOutcome<Self::Transaction>> {
+        self.validate_batch(transactions)
+    }
+
     fn on_new_head_block(&self, new_tip_block: &SealedBlock<Self::Block>) {
         self.inner.on_new_head_block(new_tip_block);
     }
@@ -429,13 +500,14 @@ where
 mod tests {
     use super::*;
     use alloy_consensus::Transaction;
-    use alloy_primitives::{Address, B256, U256};
+    use alloy_primitives::{address, Address, Bytes, TxKind, B256, U256};
     use arc_execution_config::addresses_denylist::compute_denylist_storage_slot;
     use arc_execution_config::addresses_denylist::{
         AddressesDenylistConfig, DEFAULT_DENYLIST_ERC7201_BASE_SLOT,
     };
     use arc_precompiles::native_coin_control::BLOCKLISTED_STATUS;
     use reth_evm_ethereum::EthEvmConfig;
+    use reth_primitives_traits::Recovered;
     use reth_provider::test_utils::{ExtendedAccount, MockEthProvider};
     use reth_storage_api::errors::provider::ProviderError;
     use reth_transaction_pool::blobstore::InMemoryBlobStore;
@@ -443,7 +515,7 @@ mod tests {
         test_utils::MockTransaction, validate::EthTransactionValidatorBuilder, PoolTransaction,
     };
     use serial_test::serial;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
     /// A denylist config whose contract has no denylisted entries in the mock provider, so every
     /// lookup returns "not denylisted". Used by tests that are not about the denylist itself.
@@ -455,12 +527,19 @@ mod tests {
         )
     }
 
+    /// Tip block for `MockEthProvider`; the pool reads its block gas limit from the tip header.
+    fn tip_block() -> reth_ethereum_primitives::Block {
+        let mut block = reth_ethereum_primitives::Block::default();
+        block.header.gas_limit = 30_000_000;
+        block
+    }
+
     /// Helper function
     fn create_arc_validator_for_test(
         provider: MockEthProvider,
     ) -> ArcTransactionValidator<MockEthProvider, MockTransaction, EthEvmConfig> {
         // MockEthProvider needs at least one header for best_block_number() to succeed
-        provider.add_block(B256::ZERO, reth_ethereum_primitives::Block::default());
+        provider.add_block(B256::ZERO, tip_block());
         let blob_store = InMemoryBlobStore::default();
         let eth_validator = EthTransactionValidatorBuilder::new(provider, EthEvmConfig::mainnet())
             .no_eip4844()
@@ -535,7 +614,7 @@ mod tests {
             let transaction = test_case.tx;
 
             let provider = MockEthProvider::default();
-            provider.add_block(B256::ZERO, reth_ethereum_primitives::Block::default());
+            provider.add_block(B256::ZERO, tip_block());
             provider.add_account(transaction.sender(), ExtendedAccount::new(0, U256::MAX));
             if let Some(to_address) = transaction.to() {
                 provider.add_account(to_address, ExtendedAccount::new(0, U256::MAX));
@@ -580,6 +659,181 @@ mod tests {
         }
     }
 
+    /// Returns the blocklist rejection count in `snapshotter`; zero when never incremented.
+    fn blocklist_rejections(snapshotter: &metrics_util::debugging::Snapshotter) -> u64 {
+        snapshotter
+            .snapshot()
+            .into_vec()
+            .into_iter()
+            .find_map(|(key, _, _, value)| match value {
+                metrics_util::debugging::DebugValue::Counter(n)
+                    if key.key().name() == arc_shared::metrics::blocklist::BLOCKLIST_REJECTION =>
+                {
+                    Some(n)
+                }
+                _ => None,
+            })
+            .unwrap_or(0)
+    }
+
+    #[test]
+    fn blocklist_rejection_increments_counter() {
+        for (sender_blocklisted, expected) in [(false, 0), (true, 1)] {
+            let transaction = MockTransaction::legacy()
+                .with_gas_limit(21_000)
+                .with_gas_price(1_000_000_000)
+                .with_value(U256::from(1000));
+
+            let provider = MockEthProvider::default();
+            provider.add_account(transaction.sender(), ExtendedAccount::new(0, U256::MAX));
+            if sender_blocklisted {
+                let slot = compute_is_blocklisted_storage_slot(transaction.sender());
+                provider.add_account(
+                    NATIVE_COIN_CONTROL_ADDRESS,
+                    ExtendedAccount::new(0, U256::ZERO).extend_storage([(slot, U256::from(1))]),
+                );
+            }
+            let arc_validator = create_arc_validator_for_test(provider);
+
+            let recorder = metrics_util::debugging::DebuggingRecorder::new();
+            let snapshotter = recorder.snapshotter();
+            metrics::with_local_recorder(&recorder, || {
+                arc_validator.validate_one_with_provider(
+                    TransactionOrigin::External,
+                    transaction,
+                    &mut None,
+                    || arc_validator.inner.client().latest(),
+                );
+            });
+
+            assert_eq!(
+                blocklist_rejections(&snapshotter),
+                expected,
+                "sender_blocklisted = {sender_blocklisted}"
+            );
+        }
+    }
+
+    fn into_create(mut tx: MockTransaction) -> MockTransaction {
+        let MockTransaction::Legacy { to, .. } = &mut tx else {
+            panic!("expected a legacy mock transaction");
+        };
+        *to = TxKind::Create;
+        tx
+    }
+
+    /// A value-bearing CREATE is checked against the address it deploys to.
+    #[tokio::test]
+    async fn create_to_blocklisted_derived_address() {
+        // Derived addresses checked by hand with `cast compute-address <SENDER> --nonce <n>`.
+        const SENDER: Address = address!("6ac7ea33f8831ea9dcc53393aaa88b25a785dbf0");
+        const CREATED_AT_NONCE_0: Address = address!("cd234a471b72ba2f1ccf0a70fcaba648a5eecd8d");
+        const CREATED_AT_NONCE_1: Address = address!("343c43a37d37dff08ae8c4a11544c718abb4fcf8");
+
+        struct Case {
+            name: &'static str,
+            value: U256,
+            tx_nonce: u64,
+            blocklisted: Address,
+            rejected: bool,
+        }
+
+        let cases = [
+            Case {
+                name: "value_create_to_blocklisted_address",
+                value: U256::from(1000),
+                tx_nonce: 0,
+                blocklisted: CREATED_AT_NONCE_0,
+                rejected: true,
+            },
+            Case {
+                // Like a call recipient, the created address is checked only when value is sent.
+                name: "zero_value_create_to_blocklisted_address",
+                value: U256::ZERO,
+                tx_nonce: 0,
+                blocklisted: CREATED_AT_NONCE_0,
+                rejected: false,
+            },
+            Case {
+                // The account nonce stays 0, so the address must come from the transaction nonce.
+                name: "queued_create_to_blocklisted_address",
+                value: U256::from(1000),
+                tx_nonce: 1,
+                blocklisted: CREATED_AT_NONCE_1,
+                rejected: true,
+            },
+            Case {
+                name: "create_to_address_of_other_nonce",
+                value: U256::from(1000),
+                tx_nonce: 1,
+                blocklisted: CREATED_AT_NONCE_0,
+                rejected: false,
+            },
+        ];
+
+        for case in cases {
+            let tx = into_create(
+                MockTransaction::legacy()
+                    .with_sender(SENDER)
+                    .with_nonce(case.tx_nonce)
+                    .with_gas_limit(100_000)
+                    .with_gas_price(1_000_000_000)
+                    .with_value(case.value),
+            );
+
+            let provider = MockEthProvider::default();
+            provider.add_account(SENDER, ExtendedAccount::new(0, U256::MAX));
+            blocklist_addresses(&provider, &[case.blocklisted]);
+            let arc_validator = create_arc_validator_for_test(provider);
+
+            let outcome = arc_validator
+                .validate_one_with_state(TransactionOrigin::External, tx, &mut None)
+                .await;
+
+            if case.rejected {
+                assert_blocklist_rejected(&outcome, case.name);
+            } else {
+                assert_outcome_valid(&outcome, case.name);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn system_transaction_type_is_rejected() {
+        let provider = MockEthProvider::default();
+        provider.add_block(B256::ZERO, tip_block());
+        let eth_validator = EthTransactionValidatorBuilder::new(provider, EthEvmConfig::mainnet())
+            .no_eip4844()
+            .build(InMemoryBlobStore::default());
+        let arc_validator = ArcTransactionValidator::new(
+            eth_validator,
+            Some(InvalidTxList::new(ARC_INVALID_TX_LIST_DEFAULT_CAP)),
+            denylist_config_empty(),
+        );
+        let envelope = arc_primitives::ArcTxEnvelope::new_system_tx(
+            1337,
+            0,
+            TxKind::Call(Address::repeat_byte(0x22)),
+            Bytes::new(),
+        );
+        let tx = crate::ArcPooledTransaction::new(
+            Recovered::new_unchecked(envelope, Address::repeat_byte(0x11)),
+            0,
+        );
+
+        let outcome = arc_validator
+            .validate_one_with_state(TransactionOrigin::External, tx, &mut None)
+            .await;
+        let TransactionValidationOutcome::Invalid(_, err) = outcome else {
+            panic!("expected system transaction rejection");
+        };
+
+        assert!(
+            err.to_string().contains("System transaction"),
+            "unexpected error: {err}"
+        );
+    }
+
     #[tokio::test]
     async fn invalid_tx_list_disabled_allows_tx() {
         // Build a validator with invalid_tx_list None and ensure tx is not rejected for invalid_tx reason.
@@ -588,7 +842,7 @@ mod tests {
             .with_gas_price(1_000_000_000)
             .with_value(U256::from(777));
         let provider = MockEthProvider::default();
-        provider.add_block(B256::ZERO, reth_ethereum_primitives::Block::default());
+        provider.add_block(B256::ZERO, tip_block());
         provider.add_account(tx.sender(), ExtendedAccount::new(0, U256::MAX));
         if let Some(to) = tx.to() {
             provider.add_account(to, ExtendedAccount::new(0, U256::MAX));
@@ -662,7 +916,7 @@ mod tests {
             .with_gas_price(1_000_000_000)
             .with_value(U256::from(100));
         let provider = MockEthProvider::default();
-        provider.add_block(B256::ZERO, reth_ethereum_primitives::Block::default());
+        provider.add_block(B256::ZERO, tip_block());
         provider.add_account(tx.sender(), ExtendedAccount::new(0, U256::MAX));
         if let Some(to) = tx.to() {
             provider.add_account(to, ExtendedAccount::new(0, U256::MAX));
@@ -697,7 +951,7 @@ mod tests {
             vec![sender],
         );
         let provider = MockEthProvider::default();
-        provider.add_block(B256::ZERO, reth_ethereum_primitives::Block::default());
+        provider.add_block(B256::ZERO, tip_block());
         provider.add_account(sender, ExtendedAccount::new(0, U256::MAX));
         if let Some(to) = tx.to() {
             provider.add_account(to, ExtendedAccount::new(0, U256::MAX));
@@ -717,6 +971,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[tracing_test::traced_test]
     async fn addresses_denylist_denylisted_address_rejected() {
         // When denylist is enabled and sender or recipient is denylisted in contract storage, tx is rejected.
         let tx = MockTransaction::legacy()
@@ -735,7 +990,7 @@ mod tests {
             ),
         ] {
             let provider = MockEthProvider::default();
-            provider.add_block(B256::ZERO, reth_ethereum_primitives::Block::default());
+            provider.add_block(B256::ZERO, tip_block());
             provider.add_account(tx.sender(), ExtendedAccount::new(0, U256::MAX));
             if let Some(to) = tx.to() {
                 provider.add_account(to, ExtendedAccount::new(0, U256::MAX));
@@ -769,6 +1024,52 @@ mod tests {
                 "expected DenylistedAddressError({denylisted_address}) for {name}, got {inner:?}"
             );
         }
+        assert!(logs_contain(
+            "transaction not selected due to denylisted address"
+        ));
+        assert!(!logs_contain("transaction rejected"));
+    }
+
+    #[tokio::test]
+    async fn addresses_denylist_denylisted_to_with_zero_value_rejected() {
+        // Denylist is unconditional: a zero-value tx to a denylisted recipient must still be rejected.
+        // Unlike the blocklist (which gates the `to` check on has_value), the denylist chains `to`
+        // unconditionally — this test pins that asymmetry so a value-gate regression would be caught.
+        let tx = MockTransaction::legacy()
+            .with_gas_limit(21_000)
+            .with_gas_price(1_000_000_000)
+            .with_value(U256::ZERO);
+        let to = tx.to().expect("MockTransaction::legacy has a to address");
+        let contract = Address::from([0x36u8; 20]);
+        let config =
+            AddressesDenylistConfig::new(contract, DEFAULT_DENYLIST_ERC7201_BASE_SLOT, Vec::new());
+        let provider = MockEthProvider::default();
+        provider.add_block(B256::ZERO, tip_block());
+        provider.add_account(tx.sender(), ExtendedAccount::new(0, U256::MAX));
+        provider.add_account(to, ExtendedAccount::new(0, U256::MAX));
+        let slot = compute_denylist_storage_slot(to, DEFAULT_DENYLIST_ERC7201_BASE_SLOT);
+        let mut denylist_storage = std::collections::HashMap::new();
+        denylist_storage.insert(slot, U256::from(1));
+        let denylist_account = ExtendedAccount::new(0, U256::ZERO).extend_storage(denylist_storage);
+        provider.add_account(contract, denylist_account);
+        let blob_store = InMemoryBlobStore::default();
+        let eth_validator = EthTransactionValidatorBuilder::new(provider, EthEvmConfig::mainnet())
+            .no_eip4844()
+            .build(blob_store);
+        let arc_validator = ArcTransactionValidator::new(eth_validator, None, config);
+        let outcome = arc_validator
+            .validate_one_with_state(TransactionOrigin::External, tx, &mut None)
+            .await;
+        let TransactionValidationOutcome::Invalid(_, err) = &outcome else {
+            panic!("expected Invalid outcome for zero-value tx to denylisted to, got {outcome:?}");
+        };
+        let inner: &ArcTransactionValidatorError = err
+            .downcast_other_ref::<ArcTransactionValidatorError>()
+            .unwrap();
+        assert!(
+            matches!(inner, ArcTransactionValidatorError::DenylistedAddressError(addr) if *addr == to),
+            "expected DenylistedAddressError({to}), got {inner:?}"
+        );
     }
 
     /// Creates a signed EIP-7702 authorization with a fresh key.
@@ -826,7 +1127,7 @@ mod tests {
     fn provider_with_funded_accounts(tx: &MockTransaction) -> MockEthProvider {
         let provider = MockEthProvider::default();
         // Post-Prague timestamp so the inner validator accepts EIP-7702 transactions
-        let mut block = reth_ethereum_primitives::Block::default();
+        let mut block = tip_block();
         block.header.timestamp = 2_000_000_000;
         provider.add_block(B256::ZERO, block);
         provider.add_account(tx.sender(), ExtendedAccount::new(0, U256::MAX));
@@ -929,6 +1230,47 @@ mod tests {
 
         let outcome = validate_eip7702(tx, provider, denylist_config(Vec::new())).await;
         assert_denylist_rejected(&outcome, denylisted);
+    }
+
+    #[tokio::test]
+    async fn eip7702_denylist_checks_only_authorizations_valid_on_this_chain() {
+        // `EthEvmConfig::mainnet()` validates as chain 1.
+        let (universal, universal_auth) =
+            create_signed_authorization(0, Address::from([0xA0; 20]), 0);
+        let (local, local_auth) = create_signed_authorization(1, Address::from([0xB0; 20]), 0);
+        let (foreign, foreign_auth) = create_signed_authorization(2, Address::from([0xC0; 20]), 0);
+        let auth_list = vec![universal_auth, local_auth, foreign_auth];
+
+        for (denylisted, rejected) in [(universal, true), (local, true), (foreign, false)] {
+            let tx = eip7702_tx_with_auths(auth_list.clone());
+            let provider = provider_with_funded_accounts(&tx);
+            add_denylisted_address(&provider, denylisted);
+
+            let outcome = validate_eip7702(tx, provider, denylist_config(Vec::new())).await;
+            if rejected {
+                assert_denylist_rejected(&outcome, denylisted);
+            } else {
+                assert_valid(&outcome);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn eip7702_foreign_chain_authority_is_not_tracked_as_delegated() {
+        // `EthEvmConfig::mainnet()` validates as chain 1.
+        let (universal, universal_auth) =
+            create_signed_authorization(0, Address::from([0xA0; 20]), 0);
+        let (local, local_auth) = create_signed_authorization(1, Address::from([0xB0; 20]), 0);
+        let (_foreign, foreign_auth) = create_signed_authorization(2, Address::from([0xC0; 20]), 0);
+        let tx = eip7702_tx_with_auths(vec![universal_auth, local_auth, foreign_auth]);
+        let provider = provider_with_funded_accounts(&tx);
+        provider.add_account(DENYLIST_CONTRACT, ExtendedAccount::new(0, U256::ZERO));
+
+        let outcome = validate_eip7702(tx, provider, denylist_config(Vec::new())).await;
+        let TransactionValidationOutcome::Valid { authorities, .. } = outcome else {
+            panic!("expected Valid outcome, got {outcome:?}");
+        };
+        assert_eq!(authorities, Some(vec![universal, local]));
     }
 
     #[tokio::test]
@@ -1530,5 +1872,257 @@ mod tests {
                 "non-zero value {status} should be treated as blocklisted"
             );
         }
+    }
+
+    /// Three legacy transactions with distinct senders, all funded in the returned mock.
+    fn funded_batch() -> (MockEthProvider, Vec<MockTransaction>) {
+        let provider = MockEthProvider::default();
+        let transactions: Vec<MockTransaction> = (0..3)
+            .map(|_| {
+                MockTransaction::legacy()
+                    .with_gas_limit(21_000)
+                    .with_gas_price(1_000_000_000)
+                    .with_value(U256::from(1000))
+            })
+            .collect();
+        for transaction in &transactions {
+            provider.add_account(transaction.sender(), ExtendedAccount::new(0, U256::MAX));
+            if let Some(to) = transaction.to() {
+                provider.add_account(to, ExtendedAccount::new(0, U256::MAX));
+            }
+        }
+        (provider, transactions)
+    }
+
+    /// A frozen copy of `base`'s accounts.
+    ///
+    /// `MockEthProvider::latest()` hands out a clone that shares the account map, i.e. a live view,
+    /// so a snapshot is what makes "the head moved between opens" observable at all.
+    fn snapshot(base: &MockEthProvider) -> MockEthProvider {
+        let frozen = MockEthProvider::default();
+        frozen.extend_accounts(base.accounts.lock().clone());
+        frozen
+    }
+
+    fn blocklist_addresses(provider: &MockEthProvider, addresses: &[Address]) {
+        let storage = addresses
+            .iter()
+            .map(|address| {
+                (
+                    compute_is_blocklisted_storage_slot(*address),
+                    BLOCKLISTED_STATUS,
+                )
+            })
+            .collect::<std::collections::HashMap<_, _>>();
+        provider.add_account(
+            NATIVE_COIN_CONTROL_ADDRESS,
+            ExtendedAccount::new(0, U256::ZERO).extend_storage(storage),
+        );
+    }
+
+    /// Counts how many times validation opened a state provider, and optionally moves the head
+    /// after the first open by blocklisting `blocklisted_after_first_open` in later snapshots.
+    struct OpenCounter {
+        base: MockEthProvider,
+        opens: AtomicUsize,
+        blocklisted_after_first_open: Vec<Address>,
+    }
+
+    impl OpenCounter {
+        fn new(base: MockEthProvider) -> Self {
+            Self {
+                base,
+                opens: AtomicUsize::new(0),
+                blocklisted_after_first_open: Vec::new(),
+            }
+        }
+
+        fn moving_head(base: MockEthProvider, blocklisted_after_first_open: Vec<Address>) -> Self {
+            Self {
+                base,
+                opens: AtomicUsize::new(0),
+                blocklisted_after_first_open,
+            }
+        }
+
+        fn open(&self) -> ProviderResult<StateProviderBox> {
+            let previous = self.opens.fetch_add(1, Ordering::Relaxed);
+            let state = snapshot(&self.base);
+            if previous > 0 {
+                blocklist_addresses(&state, &self.blocklisted_after_first_open);
+            }
+            Ok(Box::new(state))
+        }
+
+        fn opens(&self) -> usize {
+            self.opens.load(Ordering::Relaxed)
+        }
+    }
+
+    fn assert_blocklist_rejected(
+        outcome: &TransactionValidationOutcome<MockTransaction>,
+        context: &str,
+    ) {
+        let TransactionValidationOutcome::Invalid(_, err) = outcome else {
+            panic!("{context}: expected Invalid, got {outcome:?}");
+        };
+        let inner: &ArcTransactionValidatorError = err
+            .downcast_other_ref::<ArcTransactionValidatorError>()
+            .unwrap();
+        assert!(
+            matches!(inner, ArcTransactionValidatorError::BlocklistedError),
+            "{context}: expected BlocklistedError, got {inner:?}"
+        );
+    }
+
+    fn assert_outcome_valid(
+        outcome: &TransactionValidationOutcome<MockTransaction>,
+        context: &str,
+    ) {
+        assert!(
+            matches!(outcome, TransactionValidationOutcome::Valid { .. }),
+            "{context}: expected Valid, got {outcome:?}"
+        );
+    }
+
+    fn origin_batch(
+        transactions: Vec<MockTransaction>,
+    ) -> Vec<(TransactionOrigin, MockTransaction)> {
+        transactions
+            .into_iter()
+            .map(|tx| (TransactionOrigin::External, tx))
+            .collect()
+    }
+
+    /// The property this ticket exists for: a batch opens one provider and every transaction in it
+    /// is validated against that head, even when the chain moves on mid-batch.
+    #[tokio::test]
+    async fn batch_validates_every_transaction_against_one_head() {
+        let (client_state, transactions) = funded_batch();
+        // Blocklisted only from the second open onwards, so a transaction that opened its own
+        // provider would be rejected while one riding the batch's provider stays valid.
+        let moved_head = vec![transactions[1].sender(), transactions[2].sender()];
+        let opener = OpenCounter::moving_head(client_state.clone(), moved_head);
+        let validator = create_arc_validator_for_test(client_state);
+
+        let mut state = None;
+        let outcomes =
+            validator.validate_batch_with_provider(origin_batch(transactions), &mut state, || {
+                opener.open()
+            });
+
+        assert_eq!(outcomes.len(), 3);
+        for (index, outcome) in outcomes.iter().enumerate() {
+            assert_outcome_valid(outcome, &format!("transaction {index}"));
+        }
+        assert_eq!(opener.opens(), 1, "batch must open exactly one provider");
+        assert!(state.is_some(), "the opened provider must be stored");
+    }
+
+    /// A single validation opens exactly one provider, and a second call reusing the slot opens
+    /// none — the store is load-bearing rather than dead.
+    #[tokio::test]
+    async fn populated_slot_is_reused_instead_of_reopening() {
+        let (client_state, transactions) = funded_batch();
+        let opener = OpenCounter::new(client_state.clone());
+        let validator = create_arc_validator_for_test(client_state);
+
+        let mut state = None;
+        let first = validator.validate_one_with_provider(
+            TransactionOrigin::External,
+            transactions[0].clone(),
+            &mut state,
+            || opener.open(),
+        );
+        assert_outcome_valid(&first, "first transaction");
+        assert_eq!(opener.opens(), 1);
+
+        let second = validator.validate_one_with_provider(
+            TransactionOrigin::External,
+            transactions[1].clone(),
+            &mut state,
+            || opener.open(),
+        );
+        assert_outcome_valid(&second, "second transaction");
+        assert_eq!(
+            opener.opens(),
+            1,
+            "a populated slot must not open another provider"
+        );
+    }
+
+    /// The blocklist check reads the provider in the slot, not one it opens itself.
+    #[tokio::test]
+    async fn blocklist_check_reads_the_supplied_state() {
+        let (client_state, transactions) = funded_batch();
+        let transaction = transactions[0].clone();
+        // The client's own state blocklists nobody; the supplied state blocklists the sender.
+        let supplied = snapshot(&client_state);
+        blocklist_addresses(&supplied, &[transaction.sender()]);
+        let opener = OpenCounter::new(client_state.clone());
+        let validator = create_arc_validator_for_test(client_state);
+
+        let mut state: Option<StateProviderBox> = Some(Box::new(supplied));
+        let outcome = validator.validate_one_with_provider(
+            TransactionOrigin::External,
+            transaction,
+            &mut state,
+            || opener.open(),
+        );
+
+        assert_blocklist_rejected(&outcome, "supplied state");
+        assert_eq!(opener.opens(), 0, "a populated slot must not be replaced");
+    }
+
+    /// The denylist check reads the provider in the slot too.
+    #[tokio::test]
+    async fn denylist_check_reads_the_supplied_state() {
+        let (client_state, transactions) = funded_batch();
+        let transaction = transactions[0].clone();
+        let supplied = snapshot(&client_state);
+        add_denylisted_address(&supplied, transaction.sender());
+
+        client_state.add_block(B256::ZERO, tip_block());
+        let eth_validator =
+            EthTransactionValidatorBuilder::new(client_state, EthEvmConfig::mainnet())
+                .no_eip4844()
+                .build(InMemoryBlobStore::default());
+        let validator = ArcTransactionValidator::new(
+            eth_validator,
+            Some(InvalidTxList::new(ARC_INVALID_TX_LIST_DEFAULT_CAP)),
+            denylist_config(Vec::new()),
+        );
+
+        let mut state: Option<StateProviderBox> = Some(Box::new(supplied));
+        let outcome = validator
+            .validate_one_with_state(TransactionOrigin::External, transaction.clone(), &mut state)
+            .await;
+
+        assert_denylist_rejected(&outcome, transaction.sender());
+    }
+
+    /// Both batch entry points on the `TransactionValidator` impl route through the shared
+    /// provider path and preserve input order.
+    #[tokio::test]
+    async fn trait_batch_paths_return_one_ordered_outcome_per_transaction() {
+        let (client_state, transactions) = funded_batch();
+        blocklist_addresses(&client_state, &[transactions[1].sender()]);
+        let validator = create_arc_validator_for_test(client_state);
+
+        let outcomes = validator
+            .validate_transactions(origin_batch(transactions.clone()))
+            .await;
+        assert_eq!(outcomes.len(), 3);
+        assert_outcome_valid(&outcomes[0], "validate_transactions[0]");
+        assert_blocklist_rejected(&outcomes[1], "validate_transactions[1]");
+        assert_outcome_valid(&outcomes[2], "validate_transactions[2]");
+
+        let outcomes = validator
+            .validate_transactions_with_origin(TransactionOrigin::Local, transactions)
+            .await;
+        assert_eq!(outcomes.len(), 3);
+        assert_outcome_valid(&outcomes[0], "validate_transactions_with_origin[0]");
+        assert_blocklist_rejected(&outcomes[1], "validate_transactions_with_origin[1]");
+        assert_outcome_valid(&outcomes[2], "validate_transactions_with_origin[2]");
     }
 }

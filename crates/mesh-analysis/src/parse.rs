@@ -88,20 +88,21 @@ fn extract_gauge_value(samples: &[Sample], metric: &str) -> i64 {
         .unwrap_or(0)
 }
 
-/// Find the first sample matching `metric` with a specific label value,
-/// and return its value as i64.
-fn extract_gauge_value_with_label(
-    samples: &[Sample],
-    metric: &str,
-    label_key: &str,
-    label_value: &str,
-) -> i64 {
+/// Mesh peer count for `topic`. Gossipsub 0.50 splits the gauge by `supports_partial` under a
+/// `topic_hash` label; earlier versions export a single series under `hash`.
+fn extract_mesh_peer_count(samples: &[Sample], topic: &str) -> i64 {
     samples
         .iter()
-        .find(|s| s.metric == metric && s.labels.get(label_key).is_some_and(|v| v == label_value))
-        .and_then(|s| value_as_f64(&s.value))
+        .filter(|s| s.metric == "malachitebft_network_gossipsub_mesh_peer_counts")
+        .filter(|s| {
+            s.labels
+                .get("topic_hash")
+                .or_else(|| s.labels.get("hash"))
+                .is_some_and(|v| v == topic)
+        })
+        .filter_map(|s| value_as_f64(&s.value))
         .map(|f| f as i64)
-        .unwrap_or(0)
+        .sum()
 }
 
 /// Collect `peer_moniker` labels from `malachitebft_network_peer_mesh_membership`
@@ -253,12 +254,7 @@ pub fn parse_all_metrics(raw_metrics: &[(String, String)]) -> Vec<NodeMetricsDat
             let mut mesh_counts = BTreeMap::new();
             let mut mesh_peers = BTreeMap::new();
             for &topic in &TOPICS {
-                let count = extract_gauge_value_with_label(
-                    samples,
-                    "malachitebft_network_gossipsub_mesh_peer_counts",
-                    "hash",
-                    topic,
-                );
+                let count = extract_mesh_peer_count(samples, topic);
                 mesh_counts.insert(topic.to_string(), count);
 
                 let peers: Vec<String> = extract_peer_monikers(samples, topic)
@@ -302,4 +298,39 @@ pub fn parse_all_metrics(raw_metrics: &[(String, String)]) -> Vec<NodeMetricsDat
             }
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const HEADER: &str = "# TYPE malachitebft_network_gossipsub_mesh_peer_counts gauge\n";
+
+    #[test]
+    fn mesh_peer_count_reads_the_hash_label() {
+        let raw = format!(
+            "{HEADER}malachitebft_network_gossipsub_mesh_peer_counts{{hash=\"/consensus\"}} 4\n\
+             malachitebft_network_gossipsub_mesh_peer_counts{{hash=\"/liveness\"}} 2\n"
+        );
+        let samples = parse_metrics(&raw);
+
+        assert_eq!(extract_mesh_peer_count(&samples, "/consensus"), 4);
+        assert_eq!(extract_mesh_peer_count(&samples, "/liveness"), 2);
+        assert_eq!(extract_mesh_peer_count(&samples, "/proposal_parts"), 0);
+    }
+
+    #[test]
+    fn mesh_peer_count_sums_the_supports_partial_series_under_topic_hash() {
+        let raw = format!(
+            "{HEADER}malachitebft_network_gossipsub_mesh_peer_counts{{supports_partial=\"true\",topic_hash=\"/consensus\"}} 1\n\
+             malachitebft_network_gossipsub_mesh_peer_counts{{supports_partial=\"false\",topic_hash=\"/consensus\"}} 3\n\
+             malachitebft_network_gossipsub_mesh_peer_counts{{supports_partial=\"true\",topic_hash=\"/liveness\"}} 0\n\
+             malachitebft_network_gossipsub_mesh_peer_counts{{supports_partial=\"false\",topic_hash=\"/liveness\"}} 2\n"
+        );
+        let samples = parse_metrics(&raw);
+
+        assert_eq!(extract_mesh_peer_count(&samples, "/consensus"), 4);
+        assert_eq!(extract_mesh_peer_count(&samples, "/liveness"), 2);
+        assert_eq!(extract_mesh_peer_count(&samples, "/proposal_parts"), 0);
+    }
 }

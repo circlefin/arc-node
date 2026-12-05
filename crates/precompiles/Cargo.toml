@@ -25,6 +25,8 @@ alloy-primitives.workspace = true
 alloy-sol-types.workspace = true
 arc-execution-config.workspace = true
 arc-pq-precompile.workspace = true
+arc-shared.workspace = true
+ed25519-consensus.workspace = true
 
 # local crates
 reth-ethereum = { workspace = true, features = ["evm"] }
@@ -42,14 +44,21 @@ thiserror.workspace = true
 
 [dev-dependencies]
 alloy-consensus.workspace = true
+arc-consensus-types.workspace = true
 arc-evm.workspace = true
 arc-execution-config = { workspace = true, features = ["test-utils"] }
+arc-shared = { workspace = true, features = ["test-utils"] }
 criterion.workspace = true
 reth-chainspec.workspace = true
 reth-ethereum-forks.workspace = true
 revm-context-interface.workspace = true
+rstest.workspace = true
 serde_with.workspace = true
 sha2.workspace = true
+
+[[bench]]
+name = "ed25519"
+harness = false
 
 [[bench]]
 name = "pq"
