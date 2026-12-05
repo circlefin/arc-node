@@ -14,20 +14,20 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-extern crate alloc;
-
+use crate::ed25519::{ed25519_enabled, run_ed25519, ED25519_ADDRESS};
 use crate::native_coin_authority::{run_native_coin_authority, NATIVE_COIN_AUTHORITY_ADDRESS};
 use crate::native_coin_control::{run_native_coin_control, NATIVE_COIN_CONTROL_ADDRESS};
 use crate::pq::{run_pq, PQ_ADDRESS};
 use crate::system_accounting::{run_system_accounting, SYSTEM_ACCOUNTING_ADDRESS};
 use alloy_evm::precompiles::PrecompilesMap;
 use alloy_primitives::Address;
-use arc_execution_config::hardforks::{ArcHardfork, ArcHardforkFlags};
+use arc_execution_config::hardforks::ArcHardforkFlags;
 use reth_ethereum::evm::revm::precompile::PrecompileSpecId;
 use reth_ethereum::evm::revm::precompile::Precompiles;
 use reth_evm::precompiles::DynPrecompile;
 use revm::precompile::PrecompileId;
 use revm::primitives::hardfork::SpecId;
+use revm_context_interface::{Cfg, ContextTr};
 use revm_primitives::address;
 
 /// Custom precompile provider that extends Ethereum's standard precompiles
@@ -39,11 +39,15 @@ use revm_primitives::address;
 pub struct ArcPrecompileProvider;
 
 impl ArcPrecompileProvider {
-    /// Creates a precompiles map based on the spec and hardfork flags
-    pub fn create_precompiles_map(
-        spec: SpecId,
+    /// Creates a precompiles map from the execution context.
+    pub fn create_precompiles_map<CTX: ContextTr>(
+        ctx: &CTX,
         hardfork_flags: ArcHardforkFlags,
     ) -> PrecompilesMap {
+        Self::build_precompiles_map(ctx.cfg().spec().into(), hardfork_flags)
+    }
+
+    fn build_precompiles_map(spec: SpecId, hardfork_flags: ArcHardforkFlags) -> PrecompilesMap {
         let base_precompiles = Precompiles::new(PrecompileSpecId::from_spec_id(spec));
         let mut precompile_map = PrecompilesMap::from_static(base_precompiles);
         precompile_map.ensure_dynamic_precompiles();
@@ -60,10 +64,12 @@ impl ArcPrecompileProvider {
                 PrecompileId::Custom("SYSTEM_ACCOUNTING".into()),
                 move |input| run_system_accounting(input, hardfork_flags),
             )),
-            PQ_ADDRESS if hardfork_flags.is_active(ArcHardfork::Zero6) => Some(
-                DynPrecompile::new_stateful(PrecompileId::Custom("PQ".into()), move |input| {
-                    run_pq(input, hardfork_flags)
-                }),
+            PQ_ADDRESS => Some(DynPrecompile::new_stateful(
+                PrecompileId::Custom("PQ".into()),
+                move |input| run_pq(input, hardfork_flags),
+            )),
+            ED25519_ADDRESS if ed25519_enabled(hardfork_flags) => Some(
+                DynPrecompile::new_stateful(PrecompileId::Custom("ED25519".into()), run_ed25519),
             ),
             _ => handle_unknown_precompile(address),
         });
@@ -100,13 +106,18 @@ fn match_e2e_precompile(address: &Address) -> Option<DynPrecompile> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use arc_execution_config::hardforks::ArcHardfork;
+    use reth_evm::eth::EthEvmContext;
+    use revm::database::InMemoryDB;
+
+    fn precompiles(spec: SpecId, hardfork_flags: ArcHardforkFlags) -> PrecompilesMap {
+        let ctx = EthEvmContext::new(InMemoryDB::default(), spec);
+        ArcPrecompileProvider::create_precompiles_map(&ctx, hardfork_flags)
+    }
 
     #[test]
     fn test_p256_precompile_available_with_osaka() {
-        let precompiles = ArcPrecompileProvider::create_precompiles_map(
-            SpecId::OSAKA,
-            ArcHardforkFlags::default(),
-        );
+        let precompiles = precompiles(SpecId::OSAKA, ArcHardforkFlags::default());
 
         // Verify P256 precompile exists at address 0x100 with Osaka
         assert!(
@@ -118,37 +129,31 @@ mod tests {
     }
 
     #[test]
-    fn test_pq_precompile_not_available_before_zero6() {
-        let precompiles = ArcPrecompileProvider::create_precompiles_map(
-            SpecId::PRAGUE,
-            ArcHardforkFlags::default(),
-        );
+    fn test_pq_precompile_available() {
+        let precompiles = precompiles(SpecId::PRAGUE, ArcHardforkFlags::default());
 
         assert!(
-            precompiles.get(&PQ_ADDRESS).is_none(),
-            "PQ precompile should not be available before Zero6"
+            precompiles.get(&PQ_ADDRESS).is_some(),
+            "PQ precompile should be available"
         );
     }
 
     #[test]
-    fn test_pq_precompile_available_with_zero6() {
-        let precompiles = ArcPrecompileProvider::create_precompiles_map(
-            SpecId::PRAGUE,
-            ArcHardforkFlags::with(&[ArcHardfork::Zero6]),
-        );
-
-        assert!(
-            precompiles.get(&PQ_ADDRESS).is_some(),
-            "PQ precompile should be available with Zero6"
-        );
+    fn ed25519_precompile_registered_exactly_from_zero9() {
+        for hardfork_flags in ArcHardforkFlags::all_combinations() {
+            assert_eq!(
+                precompiles(SpecId::OSAKA, hardfork_flags)
+                    .get(&ED25519_ADDRESS)
+                    .is_some(),
+                hardfork_flags.is_active(ArcHardfork::Zero9),
+                "{hardfork_flags:?}"
+            );
+        }
     }
 
     #[test]
     fn test_p256_precompile_not_available_with_prague() {
-        let precompiles = ArcPrecompileProvider::create_precompiles_map(
-            SpecId::PRAGUE,
-            ArcHardforkFlags::default(),
-        );
+        let precompiles = precompiles(SpecId::PRAGUE, ArcHardforkFlags::default());
 
         // P256 precompile should NOT be available with Prague
         assert!(
