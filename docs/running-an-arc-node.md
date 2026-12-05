@@ -244,6 +244,15 @@ A database read transaction held longer than `--db.read-transaction-timeout` sec
 
 On nodes that serve RPC traffic, consider adding `--consensus-ipcpath $ARC_RUN/consensus.ipc`. It starts a second IPC server reserved for the consensus layer. That server runs its own `eth` API instance, with its own blocking-IO permits and state cache (sized by `--rpc.max-blocking-io-requests` and `--rpc-cache.*`, like the public one), so `eth_call`, `eth_getLogs`, and similar calls on HTTP, WS, or `--ipcpath` cannot use up the permits the consensus layer's calls need. It serves only `eth_chainId`, `eth_getBlockByNumber`, and `eth_call`, and its path must differ from `--ipcpath` and `--auth-ipc.path`.
 
+For `eth_getLogs`, `--rpc.max-blocks-per-filter` limits the block range scanned
+by one filter (default `100000`), while `--rpc.max-logs-per-response` limits the
+number of logs returned by one response (default `20000`). These inherited Reth
+limits apply to the node itself. The Arc public mainnet RPC currently rejects
+ranges above 10,000 blocks with JSON-RPC error `-32600`
+(`Query exceeds max block range of 10000`), so clients using the public gateway
+should paginate below that limit. Other gateways or reverse proxies may enforce
+different stricter limits independently.
+
 ### Start consensus layer
 
 After starting the [execution layer](#start-execution-layer), in a different terminal, start the consensus layer:
