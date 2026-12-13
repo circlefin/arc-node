@@ -27,22 +27,22 @@ import {Addresses} from "./Addresses.sol";
  * @dev Usage: 
  * 
  * Print the active validator set
- *  forge script script/ValidatorManagement.s.sol --rpc-url <network> --sig "printActiveValidatorSet()"
+ *  forge script contracts/scripts/ValidatorManagement.s.sol --rpc-url <network> --sig "printActiveValidatorSet()"
  * 
  * Register a new validator public key 
- *  forge script scrips/ValidatorManagement.s.sol --rpc-url <network> --sig "registerValidator()"
+ *  forge script contracts/scripts/ValidatorManagement.s.sol --rpc-url <network> --sig "registerValidator()"
  * 
  * Configure controller
- *  forge script scrips/ValidatorManagement.s.sol --rpc-url <network> --sig "configureController()"
+ *  forge script contracts/scripts/ValidatorManagement.s.sol --rpc-url <network> --sig "configureController()"
  * 
  * Activate validator
- *  forge script scrips/ValidatorManagement.s.sol --rpc-url <network> --sig "activateValidator()"
+ *  forge script contracts/scripts/ValidatorManagement.s.sol --rpc-url <network> --sig "activateValidator()"
  * 
  * Update voting power (no safety checks)
- *  forge script scrips/ValidatorManagement.s.sol --rpc-url <network> --sig "updateVotingPowerUnsafe(10000)"
+ *  forge script contracts/scripts/ValidatorManagement.s.sol --rpc-url <network> --sig "updateVotingPowerUnsafe(10000)"
  * 
  * Update voting power (with safety checks)
- *  forge script scrips/ValidatorManagement.s.sol --rpc-url <network> --sig "updateVotingPower(10000)"
+ *  forge script contracts/scripts/ValidatorManagement.s.sol --rpc-url <network> --sig "updateVotingPower(10000)"
  */
 contract ValidatorManagement is Script {
     

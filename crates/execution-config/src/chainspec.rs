@@ -2546,7 +2546,7 @@ Post-merge hard forks (timestamp based):
             let prev_filter = prev_spec.fork_filter(prev_head);
             let mut filter = spec.fork_filter(prev_head);
 
-            // make sure when we add the next hardfork, it could still valid for previos version.
+            // make sure when we add the next hardfork, it could still valid for previous version.
             let prev_fork_id = prev_filter.current();
             let fork_id = filter.current();
 
@@ -2557,12 +2557,12 @@ Post-merge hard forks (timestamp based):
             assert_eq!(
                 filter.validate(prev_fork_id),
                 Ok(()),
-                "[{msg}] fork id for the prev verions should validate by new version"
+                "[{msg}] fork id for the prev versions should validate by new version"
             );
             assert_eq!(
                 prev_filter.validate(fork_id),
                 Ok(()),
-                "[{msg}] fork id for the new verions should validate by previous version"
+                "[{msg}] fork id for the new versions should validate by previous version"
             );
 
             // fork_id() use a different compute path, verify the value is the same as filter
