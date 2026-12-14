@@ -1,7 +1,10 @@
 name: Finalize Public Release
 
+# The jobs act only on release sync PRs from branches of this repository.
+# For those, pull_request gives a write-capable token and the repository
+# secrets, so the workflow does not need pull_request_target.
 on:
-  pull_request_target:
+  pull_request:
     types: [opened, edited, synchronize, reopened, labeled, unlabeled, closed]
     branches:
       - main

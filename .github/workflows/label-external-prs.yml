@@ -1,40 +1,69 @@
-# SECURITY: This workflow uses pull_request_target. Do NOT add actions/checkout
-# with a PR-controlled ref: that would execute attacker code with write access
-# to secrets. Only read pull_request metadata.
+# Adds the pending-import label to each PR that a push to main merges. The
+# import workflow reads this label. The workflow runs from main and reads only
+# PR metadata through the API.
 name: Label External PRs for Import
 
 on:
-  pull_request_target:
-    types: [closed]
+  push:
     branches: [main]
 
 permissions:
+  contents: read
   pull-requests: write
-
-concurrency:
-  group: label-external-pr-${{ github.event.pull_request.number }}
-  cancel-in-progress: false
-  # Partial cancellation could leave a PR unlabeled; label application is
-  # idempotent so letting both runs finish is safe.
 
 jobs:
   label:
-    # Skip unmerged closes and the automated upstream-sync squash PRs.
-    # Bot author AND sync branch are both checked as belt-and-suspenders;
-    # either alone is sufficient to identify a sync PR.
-    if: >-
-      github.repository == 'circlefin/arc-node' &&
-      github.event.pull_request.merged == true &&
-      !(github.event.pull_request.user.login == 'circle-github-action-bot' &&
-        github.event.pull_request.head.ref == 'sync/copybara-export')
+    if: github.repository == 'circlefin/arc-node'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - name: Apply pending-import label
-        env:
-          GH_TOKEN: ${{ github.token }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-          REPO: ${{ github.repository }}
-        run: |
-          set -euo pipefail
-          gh pr edit "${PR_NUMBER}" --repo "${REPO}" --add-label pending-import
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            // Same rule as the import workflow: release sync PRs from the bot
+            // are not imported.
+            const releaseSyncBranch =
+              /^sync\/(copybara-export(-.*)?|[A-Za-z0-9._-]*v[0-9]+_[0-9]+_[0-9]+(-rc[0-9]+)?)$/;
+
+            // The API can link a commit to its PR a few seconds after the
+            // push, so retry before giving up on a commit.
+            async function mergedPullRequests(sha) {
+              for (let attempt = 1; attempt <= 5; attempt++) {
+                const { data: prs } = await github.rest.repos.listPullRequestsAssociatedWithCommit({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  commit_sha: sha,
+                });
+                const merged = prs.filter(pr => pr.merged_at && pr.base.ref === 'main');
+                if (merged.length > 0) return merged;
+                if (attempt < 5) await new Promise(resolve => setTimeout(resolve, 10000));
+              }
+              return [];
+            }
+
+            const done = new Set();
+            const orphans = [];
+            for (const commit of context.payload.commits) {
+              const prs = await mergedPullRequests(commit.id);
+              if (prs.length === 0) orphans.push(commit.id);
+              for (const pr of prs) {
+                if (done.has(pr.number)) continue;
+                done.add(pr.number);
+                if (pr.user.login === 'circle-github-action-bot' && releaseSyncBranch.test(pr.head.ref)) {
+                  core.info(`#${pr.number}: release sync PR, not labeled`);
+                  continue;
+                }
+                await github.rest.issues.addLabels({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  issue_number: pr.number,
+                  labels: ['pending-import'],
+                });
+                core.info(`#${pr.number}: labeled pending-import`);
+              }
+            }
+
+            if (orphans.length > 0) {
+              core.setFailed(`No merged PR found for these commits; label their PRs by hand if needed:\n${orphans.join('\n')}`);
+            }
