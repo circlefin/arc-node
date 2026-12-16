@@ -39,6 +39,7 @@ use arc_eth_engine::json_structures::ExecutionBlock;
 use arc_signer::ArcSigningProvider;
 use malachitebft_core_types::HeightParams;
 
+use crate::admission::NonCanonicalInvalidTombstones;
 use crate::env_config::EnvConfig;
 use crate::handlers::finalized::FinalizationTask;
 use crate::metrics::app::AppMetrics;
@@ -316,6 +317,9 @@ pub struct State {
     store: Store,
     stream_nonce: u32,
     streams_map: PartStreamsMap,
+    /// Invalid non-canonical proposals already validated at the current height,
+    /// so they keep counting toward consensus's per-round admission cap.
+    non_canonical_invalid_tombstones: NonCanonicalInvalidTombstones,
     config: Config,
     env_config: EnvConfig,
     stats: Stats,
@@ -444,6 +448,7 @@ impl State {
             store,
             stream_nonce: 0,
             streams_map: PartStreamsMap::new(initial_height, 0, max_pending_proposals),
+            non_canonical_invalid_tombstones: NonCanonicalInvalidTombstones::default(),
             config,
             env_config,
             stats: Stats::default(),
@@ -539,9 +544,15 @@ impl State {
         self.consensus_params = consensus_params;
     }
 
-    /// Get mutable reference to the streams map
-    pub fn streams_map_mut(&mut self) -> &mut PartStreamsMap {
-        &mut self.streams_map
+    /// Get mutable access to the streams map together with the tombstones of
+    /// invalid non-canonical proposals already validated at the current height.
+    pub fn streams_map_and_tombstones_mut(
+        &mut self,
+    ) -> (&mut PartStreamsMap, &NonCanonicalInvalidTombstones) {
+        (
+            &mut self.streams_map,
+            &self.non_canonical_invalid_tombstones,
+        )
     }
 
     /// Get the fee recipient address

@@ -29,7 +29,7 @@ use arc_eth_engine::engine::Engine;
 use arc_eth_engine::json_structures::ExecutionBlock;
 
 use super::skew_gate;
-use crate::admission::{AdmissionSource, ValueGate};
+use crate::admission::{AdmissionSource, NonCanonicalInvalidTombstones, ValueGate};
 use crate::block::ConsensusBlock;
 use crate::metrics::{
     AppMetrics, InvalidPayloadSource, SkewNilVoteSource, ValueAdmissionRefusalSource,
@@ -71,12 +71,16 @@ pub async fn handle(
     let proposer_selector = state.ctx.proposer_selector;
     let previous_block = state.previous_block;
 
+    let store = state.store().clone();
+    let metrics = state.metrics().clone();
+    let (streams_map, tombstones) = state.streams_map_and_tombstones_mut();
     let context = HandlerContext {
         engine,
         admission,
-        store: state.store().clone(),
-        metrics: state.metrics().clone(),
-        streams_map: state.streams_map_mut(),
+        store,
+        metrics,
+        streams_map,
+        tombstones,
         current_height,
         current_round,
         current_validator_set,
@@ -204,6 +208,9 @@ struct HandlerContext<'a, 'b> {
     store: Store,
     metrics: AppMetrics,
     streams_map: &'b mut PartStreamsMap,
+    /// Invalid non-canonical proposals already validated at the current height,
+    /// so they keep counting toward the per-round admission cap.
+    tombstones: &'a NonCanonicalInvalidTombstones,
     current_height: Height,
     current_round: Round,
     current_validator_set: ValidatorSet,
@@ -331,14 +338,39 @@ async fn handle_complete_parts(
         _ => return Ok(Disposition::Deferred),
     };
 
+    let block_hash = block.self_reported_block_hash();
     let mut gate = ValueGate::seeded(context.admission.check(), &context.store, block.height)
         .await
         .wrap_err("Failed to list the undecided values held for the height")?;
-    if !gate.admit(block.round, block.self_reported_block_hash()) {
+    let enforce_cap = gate.tracks_cap();
+    if enforce_cap {
+        // Invalid non-canonical proposals are never stored, so seed the round's
+        // tombstones into the gate; each one already consumed an admission slot.
+        for (round, hash) in context.tombstones.at_height(block.height) {
+            let _ = gate.admit(round, hash);
+        }
+        if context
+            .tombstones
+            .contains(block.height, block.round, &block_hash)
+        {
+            debug!(
+                height = %block.height,
+                round = %block.round,
+                block_hash = %block_hash,
+                %from,
+                "Invalid non-canonical value already cost an admission slot; not validating it again",
+            );
+            context.metrics.inc_value_admission_refused_count(
+                ValueAdmissionRefusalSource::ReceivedProposalPart,
+            );
+            return Ok(Disposition::Terminal);
+        }
+    }
+    if !gate.admit(block.round, block_hash) {
         debug!(
             height = %block.height,
             round = %block.round,
-            block_hash = %block.self_reported_block_hash(),
+            block_hash = %block_hash,
             %from,
             "Consensus would not keep this value at its per-round cap; not validating or storing it",
         );
@@ -360,12 +392,18 @@ async fn handle_complete_parts(
     .await?;
 
     // Don't key a non-canonical block into the undecided table; its invalid
-    // record was already persisted by `establish_block_validity`.
+    // record was already persisted by `establish_block_validity`. Record its
+    // tombstone so it keeps counting toward the round's admission cap.
     if !block.may_be_stored_as_undecided() {
+        if enforce_cap {
+            context
+                .tombstones
+                .insert(block.height, block.round, block_hash);
+        }
         warn!(
             height = %block.height,
             round = %block.round,
-            block_hash = %block.self_reported_block_hash(),
+            block_hash = %block_hash,
             "Proposal block self-reported hash is not canonical; not storing as undecided",
         );
         return Ok(Disposition::Terminal);
@@ -396,8 +434,6 @@ async fn handle_complete_parts(
     );
 
     // Store the full undecided block in the store
-    let block_hash = block.self_reported_block_hash();
-
     context.store.store_undecided_block(block).await.wrap_err_with(||
         format!(
             "Failed to store undecided block {} built from parts received from {} for height={}, round={}, proposer={}",
@@ -888,6 +924,8 @@ mod tests {
         signing_key: PrivateKey,
         /// Admits every value unless a test replaces it.
         admission: Box<dyn AdmissionSource>,
+        /// Invalid non-canonical proposals already validated at the current height.
+        tombstones: NonCanonicalInvalidTombstones,
         /// Round 0 unless a test replaces it.
         current_round: Round,
     }
@@ -916,6 +954,7 @@ mod tests {
             validator_set,
             signing_key,
             admission: Box::new(CapCheck::default()),
+            tombstones: NonCanonicalInvalidTombstones::default(),
             current_round: Round::new(0),
         }
     }
@@ -1203,6 +1242,7 @@ mod tests {
             store: f.store.clone(),
             metrics: f.metrics.clone(),
             streams_map,
+            tombstones: &f.tombstones,
             current_height,
             current_round: f.current_round,
             current_validator_set: f.validator_set.clone(),
@@ -1754,6 +1794,78 @@ mod tests {
             .await
             .unwrap()
             .is_none());
+    }
+
+    /// Six distinct invalid non-canonical proposals at a round cap of two: the
+    /// first two consume the round's admission slots and are validated; the
+    /// remaining four are refused without an engine call or a forensic record.
+    #[tokio::test]
+    async fn on_received_proposal_part_caps_invalid_non_canonical_proposals() {
+        use crate::store::repositories::UndecidedBlocksRepository;
+
+        let mut f = fixtures().await;
+        let (height, round) = (Height::new(5), Round::new(0));
+        f.admission = Box::new(CapCheck::at(height, 2));
+
+        let mut engine_mock = MockEngineAPI::new();
+        engine_mock
+            .expect_new_payload()
+            .times(2)
+            .returning(|_, _, _, _| {
+                Ok(PayloadStatus {
+                    status: PayloadStatusEnum::Invalid {
+                        validation_error: "block hash mismatch".into(),
+                    },
+                    latest_valid_hash: None,
+                })
+            });
+        let engine = Engine::new(Box::new(engine_mock), Box::new(MockEthereumAPI::new()));
+        let from = PeerId::random();
+        let mut streams_map = PartStreamsMap::new(height, 1, 10);
+
+        let mut results = Vec::new();
+        for nonce in 0..6u32 {
+            let mut block = block_from(&f, height, round);
+            // Distinct non-canonical self-reported hash per proposal.
+            legacy_payload_mut(&mut block.execution_payload)
+                .payload_inner
+                .payload_inner
+                .block_hash = BlockHash::repeat_byte(0x80 + nonce as u8);
+            assert!(!block.self_reported_hash_is_canonical());
+            let (messages, _sig) =
+                prepare_stream(new_stream_id(height, round, nonce), &f.provider, &block)
+                    .await
+                    .unwrap()
+                    .expect("the test signer does not refuse");
+            let result = feed_stream(
+                &f,
+                &engine,
+                &RoundRobin,
+                &mut streams_map,
+                height,
+                10,
+                from,
+                &messages,
+            )
+            .await
+            .unwrap();
+            results.push(result);
+        }
+
+        assert!(results.iter().all(|result| result.is_none()));
+        assert!(f
+            .store
+            .get_by_round(height, round)
+            .await
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            f.metrics.get_value_admission_refused_count(
+                ValueAdmissionRefusalSource::ReceivedProposalPart
+            ),
+            4
+        );
+        assert_eq!(f.metrics.get_invalid_payloads_count(), 2);
     }
 
     /// A current-height proposal whose self-reported hash is not canonical and is
