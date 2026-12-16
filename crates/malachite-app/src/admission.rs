@@ -17,6 +17,9 @@
 //! Checks proposed values against what consensus would keep at its per-round cap,
 //! so Arc skips validating and storing values consensus would drop.
 
+use std::collections::{BTreeSet, HashMap};
+use std::sync::Mutex;
+
 use malachitebft_app_channel::app::consensus::ValueAdmission;
 use malachitebft_app_channel::app::engine::util::value_admission::ValueAdmissionReader;
 
@@ -68,6 +71,67 @@ pub(crate) struct ValueGate {
     height: Height,
 }
 
+/// Per-height, per-round hashes of invalid proposals whose self-reported hash is
+/// not canonical.
+///
+/// Such a proposal can never be stored as an undecided block (consensus must not
+/// see a non-canonical value), so the store cannot seed it back into the next
+/// admission gate. Without this record each fresh stream id at the same round
+/// would bypass the per-round admission cap, costing one engine validation and
+/// one forensic record every time. Recording the hash keeps it counted toward
+/// the cap and makes an exact retry free.
+#[derive(Default)]
+pub(crate) struct NonCanonicalInvalidTombstones {
+    by_height: Mutex<HashMap<Height, HashMap<Round, BTreeSet<BlockHash>>>>,
+}
+
+impl NonCanonicalInvalidTombstones {
+    /// Records `hash` as an invalid non-canonical proposal at `height`/`round`.
+    /// Entries for earlier heights are dropped so the map stays bounded.
+    pub(crate) fn insert(&self, height: Height, round: Round, hash: BlockHash) {
+        let mut by_height = self
+            .by_height
+            .lock()
+            .expect("non-canonical tombstone lock poisoned");
+        by_height.retain(|h, _| *h >= height);
+        by_height
+            .entry(height)
+            .or_default()
+            .entry(round)
+            .or_default()
+            .insert(hash);
+    }
+
+    /// Whether `hash` was already recorded at `height`/`round`.
+    pub(crate) fn contains(&self, height: Height, round: Round, hash: &BlockHash) -> bool {
+        let by_height = self
+            .by_height
+            .lock()
+            .expect("non-canonical tombstone lock poisoned");
+        by_height
+            .get(&height)
+            .and_then(|rounds| rounds.get(&round))
+            .is_some_and(|hashes| hashes.contains(hash))
+    }
+
+    /// Every recorded `(round, hash)` at `height`, for seeding an admission gate.
+    pub(crate) fn at_height(&self, height: Height) -> Vec<(Round, BlockHash)> {
+        let by_height = self
+            .by_height
+            .lock()
+            .expect("non-canonical tombstone lock poisoned");
+        by_height
+            .get(&height)
+            .map(|rounds| {
+                rounds
+                    .iter()
+                    .flat_map(|(round, hashes)| hashes.iter().map(move |hash| (*round, *hash)))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+}
+
 impl ValueGate {
     /// The snapshot can lag behind consensus and miss values Arc already handed
     /// over, so every undecided value held for `height` is admitted first and
@@ -100,6 +164,12 @@ impl ValueGate {
     /// later calls.
     pub(crate) fn admit(&mut self, round: Round, hash: BlockHash) -> bool {
         self.check.admit(self.height, round, &ValueId::new(hash))
+    }
+
+    /// Whether this gate enforces the per-round cap for its height, i.e. consensus
+    /// has published a snapshot that covers it. Before that, every value is admitted.
+    pub(crate) fn tracks_cap(&self) -> bool {
+        self.check.height() == Some(self.height)
     }
 
     /// Whether [`Self::admit`] would keep the value, without counting it.
