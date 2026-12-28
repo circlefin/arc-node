@@ -279,7 +279,7 @@ impl Spammer {
             config.max_rate,
             config.max_num_txs,
             config.num_generators,
-        ));
+        )?);
 
         let chain_id = match config.chain_id {
             Some(id) => id,
@@ -723,7 +723,7 @@ impl Spammer {
             config.max_rate,
             config.max_num_txs,
             num_generators,
-        ));
+        )?);
 
         let mut tx_generators = Vec::new();
         let mut tx_senders = Vec::new();
